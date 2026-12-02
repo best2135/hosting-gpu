@@ -120,11 +120,24 @@ export function isSafeRelPath(relPath: string): boolean {
 }
 
 const PREVIEWABLE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"])
+const VIDEO_EXTENSIONS = new Set([".mp4", ".webm"])
+const TEXT_EXTENSIONS = new Set([".txt", ".json", ".csv", ".log"])
+
+function fileExt(relPath: string): string {
+  const dot = relPath.lastIndexOf(".")
+  return dot >= 0 ? relPath.slice(dot).toLowerCase() : ""
+}
 
 export function isPreviewableImage(relPath: string): boolean {
-  const dot = relPath.lastIndexOf(".")
-  if (dot < 0) return false
-  return PREVIEWABLE_EXTENSIONS.has(relPath.slice(dot).toLowerCase())
+  return PREVIEWABLE_EXTENSIONS.has(fileExt(relPath))
+}
+
+export function isPreviewableVideo(relPath: string): boolean {
+  return VIDEO_EXTENSIONS.has(fileExt(relPath))
+}
+
+export function isPreviewableText(relPath: string): boolean {
+  return TEXT_EXTENSIONS.has(fileExt(relPath))
 }
 
 export function artifactFileName(relPath: string): string {

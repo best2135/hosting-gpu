@@ -3,13 +3,15 @@ import type { BlobList } from "@/gen/BlobList"
 import type { CreateJob } from "@/gen/CreateJob"
 import type { CyclesDevice } from "@/gen/CyclesDevice"
 import type { HostId } from "@/gen/HostId"
+import type { InputFile } from "@/gen/InputFile"
 import type { Job } from "@/gen/Job"
+import type { JobSpec } from "@/gen/JobSpec"
 import { hashBlob } from "./hash-file.ts"
 
 export type UploadProgress =
-  | { stage: "hashing"; bytes: number; total: number }
-  | { stage: "checking" }
-  | { stage: "uploading"; bytes: number; total: number }
+  | { stage: "hashing"; bytes: number; total: number; fileIndex?: number; fileCount?: number }
+  | { stage: "checking"; fileCount?: number }
+  | { stage: "uploading"; bytes: number; total: number; fileIndex?: number; fileCount?: number }
   | { stage: "submitting"; skippedUpload: boolean }
 
 export class JobSubmitError extends Error {
@@ -23,6 +25,26 @@ export class JobSubmitError extends Error {
   }
 }
 
+export type InputBlobCandidate = {
+  file: Blob
+  /** Relative POSIX path placed inside the task's work directory. */
+  relPath: string
+}
+
+export type SubmitJobInput = {
+  name: string
+  spec: JobSpec
+  files: readonly InputBlobCandidate[]
+  targetHosts: HostId[]
+}
+
+export type SubmitJobResult = {
+  job: Job
+  inputs: InputFile[]
+  uploadedCount: number
+  skippedUpload: boolean
+}
+
 export type SubmitBlendInput = {
   file: Blob & { name: string }
   name: string
@@ -32,6 +54,11 @@ export type SubmitBlendInput = {
   format: string
   device: CyclesDevice
   targetHosts: HostId[]
+  renderEngine?: string | null
+  samples?: number | null
+  resolution?: [number, number] | null
+  pythonScript?: string | null
+  encodeVideo?: boolean
 }
 
 export type SubmitBlendResult = {
@@ -136,61 +163,150 @@ const DEFAULT_DEPS: UploadDeps = {
   createJob: defaultCreateJob,
 }
 
+export type SubmitOptions = {
+  onProgress?: (progress: UploadProgress) => void
+  signal?: AbortSignal
+  deps?: Partial<UploadDeps>
+}
+
 /**
- * Hashes the `.blend`, checks `POST /api/blobs/missing`, uploads via `PUT /api/blobs/{hash}`
- * only if the coordinator does not already hold the hash, and creates the job with `POST /api/jobs`.
+ * Hashes 0, 1, or many input files, deduplicates unique hashes with a single
+ * `POST /api/blobs/missing`, uploads missing blobs with aggregate byte progress
+ * and `AbortSignal` cancellation, and submits `POST /api/jobs` for any `JobSpec`.
  */
-export async function submitBlendJob(
-  input: SubmitBlendInput,
-  options?: {
-    onProgress?: (progress: UploadProgress) => void
-    signal?: AbortSignal
-    deps?: Partial<UploadDeps>
-  },
-): Promise<SubmitBlendResult> {
+export async function submitJob(
+  input: SubmitJobInput,
+  options?: SubmitOptions,
+): Promise<SubmitJobResult> {
   const deps: UploadDeps = { ...DEFAULT_DEPS, ...options?.deps }
   const { onProgress, signal } = options ?? {}
 
-  onProgress?.({ stage: "hashing", bytes: 0, total: input.file.size })
-  const hash = await deps.hashFile(
-    input.file,
-    (bytes, total) => onProgress?.({ stage: "hashing", bytes, total }),
-    signal,
-  )
+  const files = input.files
+  const inputs: InputFile[] = []
+  let uploadedCount = 0
 
-  onProgress?.({ stage: "checking" })
-  const missing = await deps.checkMissing([hash], signal)
-  const needsUpload = missing.hashes.includes(hash)
+  if (files.length > 0) {
+    const totalHashBytes = files.reduce((sum, item) => sum + item.file.size, 0)
+    let hashedBefore = 0
+    const uniqueBlobs = new Map<BlobHash, Blob>()
 
-  if (needsUpload) {
-    onProgress?.({ stage: "uploading", bytes: 0, total: input.file.size })
-    await deps.uploadBlob(
-      hash,
-      input.file,
-      (bytes, total) => onProgress?.({ stage: "uploading", bytes, total }),
-      signal,
-    )
+    onProgress?.({ stage: "hashing", bytes: 0, total: totalHashBytes, fileIndex: 1, fileCount: files.length })
+
+    for (let index = 0; index < files.length; index += 1) {
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError")
+      }
+      const candidate = files[index]
+      const baseBytes = hashedBefore
+      const hash = await deps.hashFile(
+        candidate.file,
+        (bytes) =>
+          onProgress?.({
+            stage: "hashing",
+            bytes: Math.min(totalHashBytes, baseBytes + bytes),
+            total: totalHashBytes,
+            fileIndex: index + 1,
+            fileCount: files.length,
+          }),
+        signal,
+      )
+      hashedBefore += candidate.file.size
+      inputs.push({ rel_path: candidate.relPath, hash, size_bytes: candidate.file.size })
+      if (!uniqueBlobs.has(hash)) {
+        uniqueBlobs.set(hash, candidate.file)
+      }
+    }
+
+    onProgress?.({ stage: "checking", fileCount: uniqueBlobs.size })
+    const missing = await deps.checkMissing([...uniqueBlobs.keys()], signal)
+    const missingHashes = [...new Set(missing.hashes)].filter((hash) => uniqueBlobs.has(hash))
+
+    if (missingHashes.length > 0) {
+      const totalUploadBytes = missingHashes.reduce((sum, hash) => sum + (uniqueBlobs.get(hash)?.size ?? 0), 0)
+      let uploadedBefore = 0
+
+      onProgress?.({
+        stage: "uploading",
+        bytes: 0,
+        total: totalUploadBytes,
+        fileIndex: 1,
+        fileCount: missingHashes.length,
+      })
+
+      for (let index = 0; index < missingHashes.length; index += 1) {
+        if (signal?.aborted) {
+          throw new DOMException("The operation was aborted.", "AbortError")
+        }
+        const hash = missingHashes[index]
+        const blob = uniqueBlobs.get(hash)!
+        const baseBytes = uploadedBefore
+        await deps.uploadBlob(
+          hash,
+          blob,
+          (bytes) =>
+            onProgress?.({
+              stage: "uploading",
+              bytes: Math.min(totalUploadBytes, baseBytes + bytes),
+              total: totalUploadBytes,
+              fileIndex: index + 1,
+              fileCount: missingHashes.length,
+            }),
+          signal,
+        )
+        uploadedBefore += blob.size
+        uploadedCount += 1
+      }
+    }
   }
 
-  const skippedUpload = !needsUpload
+  const skippedUpload = uploadedCount === 0
   onProgress?.({ stage: "submitting", skippedUpload })
 
-  const relPath = input.file.name
   const body: CreateJob = {
     name: input.name.trim(),
-    spec: {
-      engine: "blender",
-      blend_file: relPath,
-      scene: input.scene?.trim() ? input.scene.trim() : null,
-      frames: input.frames.trim(),
-      chunk_size: input.chunkSize,
-      format: input.format,
-      device: input.device,
-    },
-    inputs: [{ rel_path: relPath, hash, size_bytes: input.file.size }],
+    spec: input.spec,
+    inputs,
     target_hosts: input.targetHosts,
   }
 
   const job = await deps.createJob(body, signal)
-  return { job, hash, skippedUpload }
+  return { job, inputs, uploadedCount, skippedUpload }
+}
+
+/**
+ * Convenience wrapper for single-file Blender submission (preserves Phase 2 API & tests).
+ */
+export async function submitBlendJob(
+  input: SubmitBlendInput,
+  options?: SubmitOptions,
+): Promise<SubmitBlendResult> {
+  const relPath = input.file.name
+  const result = await submitJob(
+    {
+      name: input.name,
+      spec: {
+        engine: "blender",
+        blend_file: relPath,
+        scene: input.scene?.trim() ? input.scene.trim() : null,
+        frames: input.frames.trim(),
+        chunk_size: input.chunkSize,
+        format: input.format,
+        device: input.device,
+        render_engine: input.renderEngine ?? null,
+        samples: input.samples ?? null,
+        resolution: input.resolution ?? null,
+        python_script: input.pythonScript ?? null,
+        encode_video: input.encodeVideo ?? false,
+      },
+      files: [{ file: input.file, relPath }],
+      targetHosts: input.targetHosts,
+    },
+    options,
+  )
+
+  return {
+    job: result.job,
+    hash: result.inputs[0].hash,
+    skippedUpload: result.skippedUpload,
+  }
 }
