@@ -5,16 +5,18 @@ import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { JobStatusBadge } from "@/components/job-status-badge"
+import { WorkloadBadge } from "@/components/workload-badge"
 import { buttonVariants } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import type { HostId } from "@/gen/HostId"
 import type { Job } from "@/gen/Job"
 import type { JobStatus } from "@/gen/JobStatus"
 import { formatAgo, formatDuration } from "@/lib/format"
-import { activeHostsForJob, sortedJobs } from "@/lib/jobs-store"
+import { activeHostsForJob, sortedJobs, tasksForJob } from "@/lib/jobs-store"
 import { sampleJobs } from "@/lib/samples"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
+import { jobProgress, jobSpecSummaryParts, WORKLOAD_META } from "@/lib/workloads"
 
 function JobAge({ at }: { at: number }) {
   const now = useNow(15_000)
@@ -63,8 +65,11 @@ function progressTone(status: JobStatus): string {
 function JobRow({ job }: { job: Job }) {
   const { hosts, jobs: jobsState } = useDashboard()
   const activeHostIds = useMemo(() => activeHostsForJob(jobsState, job.id), [jobsState, job.id])
+  const jobTasks = useMemo(() => tasksForJob(jobsState, job.id), [jobsState, job.id])
   const hostName = (id: HostId) => hosts?.get(id)?.host.spec.hostname ?? id.slice(0, 8)
-  const pct = job.frames_total > 0 ? Math.min(100, Math.round((job.frames_done / job.frames_total) * 100)) : 0
+  const progress = useMemo(() => jobProgress(job, jobTasks), [job, jobTasks])
+  const specParts = useMemo(() => jobSpecSummaryParts(job.spec), [job.spec])
+  const meta = WORKLOAD_META[job.spec.engine]
   const duration = job.finished_at != null ? formatDuration(job.finished_at - job.created_at) : null
 
   return (
@@ -81,18 +86,25 @@ function JobRow({ job }: { job: Job }) {
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="truncate text-base font-semibold tracking-tight">{job.name}</h2>
+            <WorkloadBadge engine={job.spec.engine} />
             <JobStatusBadge status={job.status} />
           </div>
-          <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+          <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
             <span className="font-medium text-foreground/85">{job.submitter}</span>
-            <span aria-hidden>·</span>
-            <span>Blender · {job.spec.format}</span>
-            <span aria-hidden>·</span>
-            <span className="tabular">frames {job.spec.frames}</span>
-            <span aria-hidden>·</span>
-            <span className="tabular">
-              {job.tasks_succeeded}/{job.tasks_total} {job.tasks_total === 1 ? "task" : "tasks"}
-            </span>
+            {specParts.map((part) => (
+              <Fragment key={part}>
+                <span aria-hidden>·</span>
+                <span className="truncate tabular">{part}</span>
+              </Fragment>
+            ))}
+            {job.frames_total > 0 && (
+              <>
+                <span aria-hidden>·</span>
+                <span className="tabular">
+                  {job.tasks_succeeded}/{job.tasks_total} {job.tasks_total === 1 ? "task" : "tasks"}
+                </span>
+              </>
+            )}
           </p>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground tabular">
@@ -102,14 +114,14 @@ function JobRow({ job }: { job: Job }) {
 
       <div className="flex flex-col gap-1.5" skullet-block="">
         <Progress
-          value={pct}
-          getAriaValueText={() => `${job.frames_done} of ${job.frames_total} frames`}
+          value={progress.pct}
+          getAriaValueText={() => progress.ariaText}
           className={cn("gap-1.5 [&_[data-slot=progress-track]]:h-1.5", progressTone(job.status))}
         >
           <span className="text-xs font-medium text-muted-foreground tabular">
-            {job.frames_done} / {job.frames_total} {job.frames_total === 1 ? "frame" : "frames"}
+            {progress.label}
           </span>
-          <span className="ml-auto text-xs font-semibold tabular">{pct}%</span>
+          <span className="ml-auto text-xs font-semibold tabular">{progress.pct}%</span>
         </Progress>
       </div>
 
@@ -119,7 +131,7 @@ function JobRow({ job }: { job: Job }) {
             <>
               <span className="inline-flex items-center gap-1 text-muted-foreground">
                 <Server aria-hidden className="size-3.5" />
-                Rendering on
+                {meta.activeVerb} on
               </span>
               {activeHostIds.map((id) => (
                 <span
@@ -134,7 +146,7 @@ function JobRow({ job }: { job: Job }) {
             <span>
               {job.target_hosts.length > 0
                 ? `Waiting for ${job.target_hosts.map(hostName).join(", ")}`
-                : "Waiting for an available Blender host"}
+                : `Waiting for ${meta.emptyWaitLabel}`}
             </span>
           ) : job.status === "running" ? (
             <span>Scheduling tasks…</span>
@@ -162,10 +174,9 @@ function EmptyState() {
         <Clapperboard className="size-7" aria-hidden />
       </div>
       <div className="space-y-2">
-        <h1 className="text-2xl font-semibold tracking-tight">No render jobs yet</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">No jobs yet</h1>
         <p className="text-sm text-balance text-muted-foreground">
-          Drop a Blender file to split its frames across online GPU hosts. Watch live progress and download finished
-          frames here.
+          Launch Blender renders, distributed scripts, Docker AI containers, UE5 MRQ, or Unity builds across your online GPU hosts.
         </p>
       </div>
       <Link to="/jobs/new" className={buttonVariants({ size: "lg" })}>

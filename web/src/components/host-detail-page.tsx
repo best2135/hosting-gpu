@@ -1,4 +1,4 @@
-import { ArrowLeft, Clapperboard, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
+import { ArrowLeft, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
 import { Skeleton } from "skullet/react"
@@ -7,6 +7,7 @@ import { MetricChart } from "@/components/charts/metric-chart"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
+import { WorkloadIcon } from "@/components/workload-badge"
 import { Button } from "@/components/ui/button"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { Engine } from "@/gen/Engine"
@@ -22,6 +23,7 @@ import { historyRows, liveRows, METRICS, seriesColor, seriesFor, type Metric } f
 import { gpuSummary } from "@/lib/telemetry"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
+import { hostCapabilityPills, jobProgress, WORKLOAD_META } from "@/lib/workloads"
 
 const RANGES = [
   { id: "1h", label: "1h", minutes: 60 },
@@ -333,6 +335,32 @@ function SpecPanel({ host, latest }: { host: Host; latest: Telemetry | undefined
         ))}
       </Section>
 
+      <Section title="Runtime capabilities">
+        <Panel className="flex flex-col gap-2.5">
+          {hostCapabilityPills(host).length === 0 ? (
+            <p className="text-sm text-muted-foreground">No optional runtimes detected.</p>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {hostCapabilityPills(host).map((pill) => (
+                <span
+                  key={pill.id}
+                  className="inline-flex items-center rounded-md bg-muted px-2 py-1 text-xs font-medium text-foreground ring-1 ring-border ring-inset"
+                >
+                  {pill.label}
+                </span>
+              ))}
+            </div>
+          )}
+          {spec.capabilities?.tailscale_ip && (
+            <dl className="border-t border-border pt-1.5">
+              <SpecRow label="Tailscale IP">
+                <span className="font-mono text-xs">{spec.capabilities.tailscale_ip}</span>
+              </SpecRow>
+            </dl>
+          )}
+        </Panel>
+      </Section>
+
       <Section title="Installed engines">
         <Panel className="py-2">
           {spec.engines.length === 0 ? (
@@ -391,20 +419,21 @@ function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: b
 
       {activeJobs.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          {activeJobs.map((job) => (
-            <Link
-              key={job.id}
-              to={`/jobs/${job.id}`}
-              className="inline-flex items-center gap-2 rounded-xl bg-status-busy/10 px-3.5 py-2 text-sm text-status-busy-fg ring-1 ring-status-busy/25 ring-inset transition-colors hover:bg-status-busy/15"
-            >
-              <Clapperboard aria-hidden className="size-4 shrink-0" />
-              <span>Rendering</span>
-              <span className="font-semibold">{job.name}</span>
-              <span className="text-xs opacity-80 tabular">
-                ({job.frames_done}/{job.frames_total} frames)
-              </span>
-            </Link>
-          ))}
+          {activeJobs.map((job) => {
+            const progress = jobProgress(job)
+            return (
+              <Link
+                key={job.id}
+                to={`/jobs/${job.id}`}
+                className="inline-flex items-center gap-2 rounded-xl bg-status-busy/10 px-3.5 py-2 text-sm text-status-busy-fg ring-1 ring-status-busy/25 ring-inset transition-colors hover:bg-status-busy/15"
+              >
+                <WorkloadIcon engine={job.spec.engine} className="size-4" />
+                <span>{WORKLOAD_META[job.spec.engine].activeVerb}</span>
+                <span className="font-semibold">{job.name}</span>
+                <span className="text-xs opacity-80 tabular">({progress.label})</span>
+              </Link>
+            )
+          })}
         </div>
       )}
 

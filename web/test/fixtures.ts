@@ -17,6 +17,13 @@ export function host(id: string, status: Host["status"] = "idle"): Host {
       disks: [],
       gpus: [],
       engines: [],
+      capabilities: {
+        docker: false,
+        docker_gpu: false,
+        ffmpeg: false,
+        python: null,
+        tailscale_ip: null,
+      },
     },
   }
 }

@@ -1,33 +1,72 @@
 import {
   ArrowLeft,
   Check,
+  CheckCircle2,
   FileBox,
+  FileCode2,
+  FolderUp,
   LoaderCircle,
+  Plus,
+  Server,
+  Sparkles,
+  Trash2,
   TriangleAlert,
   Upload,
   X,
 } from "lucide-react"
-import { useMemo, useRef, useState, type DragEvent, type FormEvent } from "react"
+import { useMemo, useRef, useState, type DragEvent, type FormEvent, type InputHTMLAttributes } from "react"
 import { Link, useNavigate } from "react-router"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { StatusBadge } from "@/components/status-badge"
+import { WorkloadIcon } from "@/components/workload-badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { CyclesDevice } from "@/gen/CyclesDevice"
-import type { Host } from "@/gen/Host"
+import type { EnvVar } from "@/gen/EnvVar"
 import type { HostId } from "@/gen/HostId"
+import type { JobSpec } from "@/gen/JobSpec"
 import { formatBytes } from "@/lib/format"
 import { chunkFrames, isSafeRelPath, parseFrames } from "@/lib/frames"
 import { gpuSummary } from "@/lib/telemetry"
-import { JobSubmitError, submitBlendJob, type UploadProgress } from "@/lib/upload"
+import {
+  JobSubmitError,
+  submitJob,
+  type InputBlobCandidate,
+  type UploadProgress,
+} from "@/lib/upload"
 import { cn } from "@/lib/utils"
+import {
+  hostCapabilityPills,
+  hostMatchesWorkload,
+  parseCudaVersion,
+  parseShellArgs,
+  WORKLOAD_META,
+  type HostMatchQuery,
+  type WorkloadEngine,
+} from "@/lib/workloads"
+
+const GiB = 1024 ** 3
+
+const WORKLOAD_TABS: ReadonlyArray<{ id: WorkloadEngine; label: string; subtitle: string }> = [
+  { id: "blender", label: "Blender", subtitle: "Cycles / EEVEE frame render" },
+  { id: "command", label: "Script", subtitle: "Distributed shell & Python" },
+  { id: "container", label: "Container / AI", subtitle: "Docker & GPU batch inference" },
+  { id: "unreal", label: "Unreal Engine 5", subtitle: "Movie Render Queue" },
+  { id: "unity", label: "Unity", subtitle: "Headless batchmode builds" },
+]
 
 const FORMATS = [
   { id: "PNG", label: "PNG" },
   { id: "JPEG", label: "JPEG" },
   { id: "OPEN_EXR", label: "OpenEXR" },
+] as const
+
+const RENDER_ENGINES = [
+  { id: "DEFAULT", label: "File default" },
+  { id: "CYCLES", label: "Cycles" },
+  { id: "BLENDER_EEVEE", label: "EEVEE" },
 ] as const
 
 const DEVICES: ReadonlyArray<{ id: CyclesDevice; label: string }> = [
@@ -39,117 +78,946 @@ const DEVICES: ReadonlyArray<{ id: CyclesDevice; label: string }> = [
   { id: "cpu", label: "CPU" },
 ]
 
+type ScriptPreset = {
+  id: string
+  label: string
+  jobName: string
+  script: string
+  tasks: number
+  minVramGb: string
+  minCuda: string
+  wholeHost: boolean
+  env: EnvRow[]
+}
+
+type ContainerPreset = {
+  id: string
+  label: string
+  jobName: string
+  image: string
+  command: string
+  tasks: number
+  useGpu: boolean
+  minVramGb: string
+  minCuda: string
+  wholeHost: boolean
+  env: EnvRow[]
+}
+
+type EnvRow = { id: number; key: string; value: string }
+
+const SCRIPT_PRESETS: readonly ScriptPreset[] = [
+  {
+    id: "gpu-check",
+    label: "GPU & CUDA Check",
+    jobName: "GPU & CUDA Diagnostics",
+    script: [
+      "set -euo pipefail",
+      "echo '=== Host & GPU Report ===' > \"$OUT_DIR/gpu_check.txt\"",
+      "hostname >> \"$OUT_DIR/gpu_check.txt\"",
+      "echo \"TASK_INDEX=$TASK_INDEX TASK_COUNT=$TASK_COUNT CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-none}\" >> \"$OUT_DIR/gpu_check.txt\"",
+      "if command -v nvidia-smi >/dev/null 2>&1; then",
+      "  nvidia-smi >> \"$OUT_DIR/gpu_check.txt\"",
+      "else",
+      "  echo 'nvidia-smi not installed' >> \"$OUT_DIR/gpu_check.txt\"",
+      "fi",
+      "echo 'PROGRESS: 100'",
+    ].join("\n"),
+    tasks: 1,
+    minVramGb: "",
+    minCuda: "",
+    wholeHost: false,
+    env: [],
+  },
+  {
+    id: "python-fanout",
+    label: "N-Way Python Fan-Out",
+    jobName: "Distributed Python Shards",
+    script: [
+      "python3 - <<'PY'",
+      "import json, os, socket, time",
+      "idx = int(os.environ['TASK_INDEX'])",
+      "count = int(os.environ['TASK_COUNT'])",
+      "out_dir = os.environ['OUT_DIR']",
+      "total = 0",
+      "for step in range(1, 6):",
+      "    total += (idx + 1) * step * 100",
+      "    print(f'PROGRESS: {step * 20}', flush=True)",
+      "    time.sleep(0.2)",
+      "with open(os.path.join(out_dir, f'shard_{idx}.json'), 'w') as fh:",
+      "    json.dump({'shard': idx, 'of': count, 'host': socket.gethostname(), 'total': total}, fh, indent=2)",
+      "PY",
+    ].join("\n"),
+    tasks: 4,
+    minVramGb: "",
+    minCuda: "",
+    wholeHost: false,
+    env: [{ id: 1, key: "PYTHONUNBUFFERED", value: "1" }],
+  },
+  {
+    id: "ffmpeg-video",
+    label: "FFmpeg Video Process",
+    jobName: "FFmpeg Video Transcode",
+    script: [
+      "set -euo pipefail",
+      "INPUT=$(ls *.mp4 *.mov *.mkv 2>/dev/null | head -n 1 || true)",
+      "if [ -z \"$INPUT\" ]; then",
+      "  echo 'No input video found; generating 3s test pattern...'",
+      "  ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30 -t 3 -c:v libx264 -pix_fmt yuv420p -movflags +faststart \"$OUT_DIR/output.mp4\"",
+      "else",
+      "  ffmpeg -y -i \"$INPUT\" -c:v libx264 -crf 20 -pix_fmt yuv420p -movflags +faststart \"$OUT_DIR/output.mp4\"",
+      "fi",
+      "echo 'PROGRESS: 100'",
+    ].join("\n"),
+    tasks: 1,
+    minVramGb: "",
+    minCuda: "",
+    wholeHost: false,
+    env: [],
+  },
+]
+
+const CONTAINER_PRESETS: readonly ContainerPreset[] = [
+  {
+    id: "pytorch-cuda",
+    label: "PyTorch CUDA",
+    jobName: "PyTorch CUDA Batch",
+    image: "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+    command: `python3 -c "import json, os, torch; idx=os.environ['TASK_INDEX']; print('PROGRESS: 50', flush=True); info={'cuda': torch.cuda.is_available(), 'device': torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu', 'task': idx}; open(os.path.join(os.environ['OUT_DIR'], f'torch_{idx}.json'), 'w').write(json.dumps(info, indent=2)); print('PROGRESS: 100', flush=True)"`,
+    tasks: 2,
+    useGpu: true,
+    minVramGb: "8",
+    minCuda: "12.0",
+    wholeHost: false,
+    env: [{ id: 1, key: "PYTHONUNBUFFERED", value: "1" }],
+  },
+  {
+    id: "comfyui-batch",
+    label: "ComfyUI Batch",
+    jobName: "ComfyUI Workflow Batch",
+    image: "yanwk/comfyui-boot:cu124-slim",
+    command: `sh -c "python3 run_workflow.py --workflow /work/workflow_api.json --shard $TASK_INDEX/$TASK_COUNT --output $OUT_DIR"`,
+    tasks: 4,
+    useGpu: true,
+    minVramGb: "12",
+    minCuda: "12.0",
+    wholeHost: false,
+    env: [{ id: 1, key: "COMFYUI_OUTPUT_DIR", value: "/outputs" }],
+  },
+  {
+    id: "whisper-audio",
+    label: "Whisper Audio",
+    jobName: "Whisper Transcription",
+    image: "ghcr.io/systran/faster-whisper:latest-cuda12",
+    command: `python3 -c "import os, glob; print('Files:', glob.glob('/work/*')); print('PROGRESS: 100')"`,
+    tasks: 1,
+    useGpu: true,
+    minVramGb: "6",
+    minCuda: "12.0",
+    wholeHost: false,
+    env: [{ id: 1, key: "WHISPER_MODEL", value: "large-v3" }],
+  },
+  {
+    id: "alpine-quick",
+    label: "Alpine Quick Test",
+    jobName: "Alpine Smoke Test",
+    image: "alpine:3.20",
+    command: `sh -c "echo 'Hello from task '$TASK_INDEX' of '$TASK_COUNT > $OUT_DIR/task_$TASK_INDEX.txt && echo 'PROGRESS: 100'"`,
+    tasks: 2,
+    useGpu: false,
+    minVramGb: "",
+    minCuda: "",
+    wholeHost: false,
+    env: [],
+  },
+]
+
 const INPUT_CLASS =
   "h-9 w-full rounded-lg border border-input bg-background px-3 text-sm outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:bg-input/30"
 
-function hasBlender(host: Host): boolean {
-  return host.spec.engines.some((engine) => engine.engine === "blender")
+const TEXTAREA_CLASS =
+  "min-h-36 w-full rounded-lg border border-input bg-background p-3 font-mono text-xs leading-relaxed outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:bg-input/30"
+
+const DIRECTORY_INPUT_ATTRS = {
+  webkitdirectory: "",
+  directory: "",
+} as unknown as InputHTMLAttributes<HTMLInputElement>
+
+function normalizeCandidatePath(raw: string): string {
+  return raw.replace(/\\/g, "/").replace(/^\/+/, "")
 }
 
-function blenderVersion(host: Host): string | null {
-  return host.spec.engines.find((engine) => engine.engine === "blender")?.version ?? null
+function fileToCandidate(file: File): InputBlobCandidate {
+  const withRel = file as File & { webkitRelativePath?: string }
+  const rawPath = withRel.webkitRelativePath && withRel.webkitRelativePath.length > 0
+    ? withRel.webkitRelativePath
+    : file.name
+  return { file, relPath: normalizeCandidatePath(rawPath) }
+}
+
+function mergeCandidates(
+  existing: readonly InputBlobCandidate[],
+  incoming: readonly InputBlobCandidate[],
+): InputBlobCandidate[] {
+  const byPath = new Map<string, InputBlobCandidate>()
+  for (const item of existing) byPath.set(item.relPath, item)
+  for (const item of incoming) byPath.set(item.relPath, item)
+  return [...byPath.values()].sort((a, b) => a.relPath.localeCompare(b.relPath))
 }
 
 function progressLabel(progress: UploadProgress): { title: string; detail: string; pct: number | null } {
   switch (progress.stage) {
     case "hashing": {
       const pct = progress.total > 0 ? Math.min(100, Math.round((progress.bytes / progress.total) * 100)) : 100
+      const countSuffix =
+        progress.fileCount && progress.fileCount > 1
+          ? ` (${progress.fileIndex ?? 1}/${progress.fileCount})`
+          : ""
       return {
-        title: "Hashing file (SHA-256)…",
+        title: `Hashing files (SHA-256)${countSuffix}…`,
         detail: `${formatBytes(progress.bytes)} / ${formatBytes(progress.total)}`,
         pct,
       }
     }
     case "checking":
-      return { title: "Checking coordinator blob cache…", detail: "Deduplicating input bytes", pct: null }
+      return {
+        title: "Checking coordinator blob cache…",
+        detail:
+          progress.fileCount && progress.fileCount > 1
+            ? `Deduplicating ${progress.fileCount} unique blobs`
+            : "Deduplicating input bytes",
+        pct: null,
+      }
     case "uploading": {
       const pct = progress.total > 0 ? Math.min(100, Math.round((progress.bytes / progress.total) * 100)) : 100
+      const countSuffix =
+        progress.fileCount && progress.fileCount > 1
+          ? ` (${progress.fileIndex ?? 1}/${progress.fileCount})`
+          : ""
       return {
-        title: "Uploading .blend blob…",
+        title: `Uploading missing blobs${countSuffix}…`,
         detail: `${formatBytes(progress.bytes)} / ${formatBytes(progress.total)}`,
         pct,
       }
     }
     case "submitting":
       return {
-        title: "Creating render job…",
-        detail: progress.skippedUpload ? "Blob already cached on coordinator" : "Scheduling tasks",
+        title: "Creating job…",
+        detail: progress.skippedUpload ? "All inputs ready on coordinator" : "Scheduling tasks",
         pct: 100,
       }
   }
 }
 
-export function NewJobPage() {
-  const dashboard = useDashboard()
-  const { hosts, retryNow } = dashboard
-  const navigate = useNavigate()
+function ToggleRow({
+  id,
+  checked,
+  disabled,
+  onChange,
+  title,
+  description,
+}: {
+  id: string
+  checked: boolean
+  disabled?: boolean
+  onChange: (next: boolean) => void
+  title: string
+  description: string
+}) {
+  return (
+    <label
+      htmlFor={id}
+      className={cn(
+        "flex cursor-pointer items-start gap-3 rounded-lg bg-muted/35 p-3 ring-1 ring-border/70 transition-colors hover:bg-muted/55",
+        disabled && "cursor-not-allowed opacity-60",
+      )}
+    >
+      <input
+        id={id}
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+        className="mt-0.5 size-4 rounded border-input accent-brand"
+      />
+      <div className="min-w-0">
+        <p className="text-xs font-medium text-foreground">{title}</p>
+        <p className="text-xs text-muted-foreground">{description}</p>
+      </div>
+    </label>
+  )
+}
+
+function FileDropzone({
+  title,
+  hint,
+  accept,
+  files,
+  busy,
+  error,
+  onAddFiles,
+  onRemoveFile,
+  onClearAll,
+}: {
+  title: string
+  hint: string
+  accept?: string
+  files: readonly InputBlobCandidate[]
+  busy: boolean
+  error?: string | null
+  onAddFiles: (added: InputBlobCandidate[]) => void
+  onRemoveFile: (relPath: string) => void
+  onClearAll: () => void
+}) {
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const abortRef = useRef<AbortController | null>(null)
-
-  const [file, setFile] = useState<File | null>(null)
-  const [autoName, setAutoName] = useState("")
-  const [name, setName] = useState("")
-  const [scene, setScene] = useState("")
-  const [frames, setFrames] = useState("1-250")
-  const [chunkSizeInput, setChunkSizeInput] = useState("10")
-  const [format, setFormat] = useState<string>("PNG")
-  const [device, setDevice] = useState<CyclesDevice>("auto")
-  const [targetMode, setTargetMode] = useState<"any" | "specific">("any")
-  const [selectedHosts, setSelectedHosts] = useState<HostId[]>([])
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
-  const [touched, setTouched] = useState(false)
 
-  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null)
-  const [submitError, setSubmitError] = useState<string | null>(null)
+  const totalBytes = files.reduce((sum, item) => sum + item.file.size, 0)
 
-  const block = coordinatorBlock(dashboard)
-
-  const eligibleHosts = useMemo(() => {
-    if (!hosts) return []
-    const order = { idle: 0, busy: 1, paused: 2, offline: 3 }
-    return [...hosts.values()]
-      .map((entry) => entry.host)
-      .filter((host) => host.status !== "offline" && hasBlender(host))
-      .sort((a, b) => order[a.status] - order[b.status] || a.spec.hostname.localeCompare(b.spec.hostname))
-  }, [hosts])
-
-  const parsedFrames = useMemo(() => parseFrames(frames), [frames])
-  const chunkSize = Number(chunkSizeInput)
-  const chunkSizeValid = /^\d+$/.test(chunkSizeInput.trim()) && Number.isInteger(chunkSize) && chunkSize >= 1
-  const taskCount = parsedFrames.ok && chunkSizeValid ? chunkFrames(parsedFrames.frames, chunkSize).length : null
-
-  const fileError = !file
-    ? "Choose a .blend file to render."
-    : !isSafeRelPath(file.name)
-      ? "File name contains invalid path characters."
-      : null
-  const nameError = name.trim().length === 0 ? "Enter a job name." : null
-  const framesError = parsedFrames.ok ? null : parsedFrames.error
-  const chunkError = chunkSizeValid ? null : "Chunk size must be a whole number of at least 1."
-  const hostsError = targetMode === "specific" && selectedHosts.length === 0
-    ? "Select at least one host, or switch to Any available host."
-    : null
-
-  const busy = uploadProgress !== null
-  const canSubmit = !fileError && !nameError && !framesError && !chunkError && !hostsError && !busy
-
-  const pickFile = (picked: File | null) => {
-    setSubmitError(null)
-    setFile(picked)
-    if (picked) {
-      if (name.trim() === "" || name === autoName) {
-        setName(picked.name)
-        setAutoName(picked.name)
-      }
+  const handleFileList = (list: FileList | null) => {
+    if (!list || list.length === 0) return
+    const added: InputBlobCandidate[] = []
+    for (let i = 0; i < list.length; i += 1) {
+      const f = list.item(i)
+      if (f) added.push(fileToCandidate(f))
     }
+    if (added.length > 0) onAddFiles(added)
   }
 
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
     setDragging(false)
     if (busy) return
-    const dropped = event.dataTransfer.files[0]
-    if (dropped) pickFile(dropped)
+    handleFileList(event.dataTransfer.files)
+  }
+
+  return (
+    <section className="flex flex-col gap-2.5 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
+          <p className="text-xs text-muted-foreground">{hint}</p>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={busy}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Plus data-icon="inline-start" />
+            Add files
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={busy}
+            onClick={() => folderInputRef.current?.click()}
+          >
+            <FolderUp data-icon="inline-start" />
+            Add folder
+          </Button>
+          {files.length > 0 && (
+            <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={onClearAll}>
+              Clear
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={accept}
+        disabled={busy}
+        className="sr-only"
+        onChange={(event) => {
+          handleFileList(event.target.files)
+          event.target.value = ""
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        disabled={busy}
+        className="sr-only"
+        {...DIRECTORY_INPUT_ATTRS}
+        onChange={(event) => {
+          handleFileList(event.target.files)
+          event.target.value = ""
+        }}
+      />
+
+      <div
+        onDragOver={(event) => {
+          event.preventDefault()
+          if (!busy) setDragging(true)
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+        onClick={() => {
+          if (files.length === 0 && !busy) fileInputRef.current?.click()
+        }}
+        role={files.length === 0 ? "button" : undefined}
+        tabIndex={files.length === 0 ? 0 : undefined}
+        onKeyDown={(event) => {
+          if (files.length === 0 && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault()
+            fileInputRef.current?.click()
+          }
+        }}
+        className={cn(
+          "rounded-xl border border-dashed transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+          files.length === 0 ? "cursor-pointer px-4 py-6 text-center" : "p-3",
+          dragging
+            ? "border-brand bg-brand/8"
+            : error
+              ? "border-destructive/60 bg-destructive/5"
+              : "border-border bg-muted/25 hover:border-foreground/30",
+        )}
+      >
+        {files.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-1.5">
+            <div className="grid size-9 place-items-center rounded-xl bg-muted text-muted-foreground">
+              <Upload aria-hidden className="size-4" />
+            </div>
+            <p className="text-sm font-medium">Drop files or a project folder here</p>
+            <p className="text-xs text-muted-foreground">
+              SHA-256 deduplicated — unchanged files are skipped automatically.
+            </p>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between px-1 text-[11px] text-muted-foreground tabular">
+              <span>
+                {files.length} {files.length === 1 ? "file" : "files"} staged
+              </span>
+              <span>{formatBytes(totalBytes)} total</span>
+            </div>
+            <ul className="max-h-44 divide-y divide-border/70 overflow-y-auto rounded-lg bg-background/70 ring-1 ring-border/70">
+              {files.map((item) => {
+                const invalid = !isSafeRelPath(item.relPath)
+                return (
+                  <li key={item.relPath} className="flex items-center gap-2.5 px-3 py-1.5 text-xs">
+                    {item.relPath.endsWith(".py") ? (
+                      <FileCode2 aria-hidden className="size-3.5 shrink-0 text-emerald-500" />
+                    ) : (
+                      <FileBox aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <span className={cn("min-w-0 flex-1 truncate font-mono", invalid && "text-destructive")}>
+                      {item.relPath}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground tabular">
+                      {formatBytes(item.file.size)}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      disabled={busy}
+                      aria-label={`Remove ${item.relPath}`}
+                      onClick={() => onRemoveFile(item.relPath)}
+                    >
+                      <X />
+                    </Button>
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <p role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+    </section>
+  )
+}
+
+function EnvEditor({
+  rows,
+  busy,
+  onChange,
+}: {
+  rows: readonly EnvRow[]
+  busy: boolean
+  onChange: (next: EnvRow[]) => void
+}) {
+  const nextId = useRef(100)
+
+  const addRow = () => {
+    nextId.current += 1
+    onChange([...rows, { id: nextId.current, key: "", value: "" }])
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-muted-foreground">Environment variables</span>
+        <Button type="button" variant="outline" size="xs" disabled={busy} onClick={addRow}>
+          <Plus data-icon="inline-start" />
+          Add variable
+        </Button>
+      </div>
+      {rows.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          No custom env vars. <code className="font-mono">OUT_DIR</code>, <code className="font-mono">WORK_DIR</code>,{" "}
+          <code className="font-mono">TASK_INDEX</code>, and <code className="font-mono">TASK_COUNT</code> are always injected.
+        </p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {rows.map((row) => {
+            const invalidKey = row.key.length > 0 && (row.key.includes("=") || row.key.includes("\0"))
+            return (
+              <div key={row.id} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={row.key}
+                  disabled={busy}
+                  placeholder="KEY"
+                  aria-label="Environment variable key"
+                  aria-invalid={invalidKey}
+                  onChange={(event) =>
+                    onChange(rows.map((r) => (r.id === row.id ? { ...r, key: event.target.value } : r)))
+                  }
+                  className={cn(INPUT_CLASS, "w-2/5 font-mono text-xs")}
+                />
+                <span aria-hidden className="text-xs text-muted-foreground">=</span>
+                <input
+                  type="text"
+                  value={row.value}
+                  disabled={busy}
+                  placeholder="value"
+                  aria-label="Environment variable value"
+                  onChange={(event) =>
+                    onChange(rows.map((r) => (r.id === row.id ? { ...r, value: event.target.value } : r)))
+                  }
+                  className={cn(INPUT_CLASS, "flex-1 font-mono text-xs")}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={busy}
+                  aria-label="Remove variable"
+                  onClick={() => onChange(rows.filter((r) => r.id !== row.id))}
+                >
+                  <Trash2 />
+                </Button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function NewJobPage() {
+  const dashboard = useDashboard()
+  const { hosts, retryNow } = dashboard
+  const navigate = useNavigate()
+  const abortRef = useRef<AbortController | null>(null)
+
+  const [engine, setEngine] = useState<WorkloadEngine>("blender")
+  const [name, setName] = useState("")
+  const [autoName, setAutoName] = useState("")
+  const [files, setFiles] = useState<InputBlobCandidate[]>([])
+
+  // Blender state
+  const [blendFile, setBlendFile] = useState("")
+  const [pythonScript, setPythonScript] = useState("")
+  const [scene, setScene] = useState("")
+  const [blenderFrames, setBlenderFrames] = useState("1-250")
+  const [blenderChunkInput, setBlenderChunkInput] = useState("10")
+  const [format, setFormat] = useState<string>("PNG")
+  const [device, setDevice] = useState<CyclesDevice>("auto")
+  const [renderEngine, setRenderEngine] = useState<string>("DEFAULT")
+  const [samplesInput, setSamplesInput] = useState("")
+  const [resWidthInput, setResWidthInput] = useState("")
+  const [resHeightInput, setResHeightInput] = useState("")
+  const [encodeVideo, setEncodeVideo] = useState(false)
+
+  // Command / Script state
+  const [script, setScript] = useState(SCRIPT_PRESETS[0].script)
+  const [commandTasksInput, setCommandTasksInput] = useState("1")
+  const [commandEnv, setCommandEnv] = useState<EnvRow[]>([])
+  const [commandMinVramGb, setCommandMinVramGb] = useState("")
+  const [commandMinCuda, setCommandMinCuda] = useState("")
+  const [commandWholeHost, setCommandWholeHost] = useState(false)
+
+  // Container / AI state
+  const [containerImage, setContainerImage] = useState(CONTAINER_PRESETS[0].image)
+  const [containerCmd, setContainerCmd] = useState(CONTAINER_PRESETS[0].command)
+  const [containerTasksInput, setContainerTasksInput] = useState("1")
+  const [containerEnv, setContainerEnv] = useState<EnvRow[]>([])
+  const [containerUseGpu, setContainerUseGpu] = useState(true)
+  const [containerMinVramGb, setContainerMinVramGb] = useState("")
+  const [containerMinCuda, setContainerMinCuda] = useState("")
+  const [containerWholeHost, setContainerWholeHost] = useState(false)
+
+  // Unreal Engine 5 state
+  const [ueProjectFile, setUeProjectFile] = useState("")
+  const [ueMap, setUeMap] = useState("/Game/Maps/MainLevel")
+  const [ueSequence, setUeSequence] = useState("/Game/Cinematics/Shot01")
+  const [ueConfig, setUeConfig] = useState("/Game/Cinematics/MRQ_HighQuality")
+  const [ueVersion, setUeVersion] = useState("")
+  const [ueFrames, setUeFrames] = useState("1-120")
+  const [ueChunkInput, setUeChunkInput] = useState("10")
+
+  // Unity state
+  const [unityProjectDir, setUnityProjectDir] = useState(".")
+  const [unityExecuteMethod, setUnityExecuteMethod] = useState("BuildScript.PerformBuild")
+  const [unityBuildTarget, setUnityBuildTarget] = useState("StandaloneLinux64")
+  const [unityVersion, setUnityVersion] = useState("")
+  const [unityExtraArgs, setUnityExtraArgs] = useState("")
+
+  // Target host selection & submission state
+  const [targetMode, setTargetMode] = useState<"any" | "specific">("any")
+  const [selectedHosts, setSelectedHosts] = useState<HostId[]>([])
+  const [touched, setTouched] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+
+  const block = coordinatorBlock(dashboard)
+
+  const maybeAutoSetName = (suggested: string) => {
+    if (name.trim() === "" || name === autoName) {
+      setName(suggested)
+      setAutoName(suggested)
+    }
+  }
+
+  const handleAddFiles = (added: InputBlobCandidate[]) => {
+    setSubmitError(null)
+    const next = mergeCandidates(files, added)
+    setFiles(next)
+
+    const blendCandidates = next.filter((f) => f.relPath.toLowerCase().endsWith(".blend"))
+    if (blendCandidates.length > 0 && (!blendFile || !blendCandidates.some((c) => c.relPath === blendFile))) {
+      setBlendFile(blendCandidates[0].relPath)
+      if (engine === "blender") maybeAutoSetName(blendCandidates[0].relPath.split("/").pop() || blendCandidates[0].relPath)
+    }
+
+    const uproject = next.find((f) => f.relPath.toLowerCase().endsWith(".uproject"))
+    if (uproject && !ueProjectFile.trim()) {
+      setUeProjectFile(uproject.relPath)
+      if (engine === "unreal") maybeAutoSetName(uproject.relPath.split("/").pop() || uproject.relPath)
+    }
+
+    if (engine !== "blender" && added.length > 0 && name.trim() === "") {
+      maybeAutoSetName(added[0].relPath.split("/").pop() || added[0].relPath)
+    }
+  }
+
+  const handleRemoveFile = (relPath: string) => {
+    const next = files.filter((f) => f.relPath !== relPath)
+    setFiles(next)
+    if (blendFile === relPath) {
+      const fallback = next.find((f) => f.relPath.toLowerCase().endsWith(".blend"))
+      setBlendFile(fallback?.relPath ?? "")
+    }
+    if (pythonScript === relPath) {
+      setPythonScript("")
+    }
+  }
+
+  const handleClearFiles = () => {
+    setFiles([])
+    setBlendFile("")
+    setPythonScript("")
+  }
+
+  const applyScriptPreset = (preset: ScriptPreset) => {
+    setScript(preset.script)
+    setCommandTasksInput(String(preset.tasks))
+    setCommandMinVramGb(preset.minVramGb)
+    setCommandMinCuda(preset.minCuda)
+    setCommandWholeHost(preset.wholeHost)
+    setCommandEnv(preset.env)
+    setName(preset.jobName)
+    setAutoName(preset.jobName)
+    setSubmitError(null)
+  }
+
+  const applyContainerPreset = (preset: ContainerPreset) => {
+    setContainerImage(preset.image)
+    setContainerCmd(preset.command)
+    setContainerTasksInput(String(preset.tasks))
+    setContainerUseGpu(preset.useGpu)
+    setContainerMinVramGb(preset.minVramGb)
+    setContainerMinCuda(preset.minCuda)
+    setContainerWholeHost(preset.wholeHost)
+    setContainerEnv(preset.env)
+    setName(preset.jobName)
+    setAutoName(preset.jobName)
+    setSubmitError(null)
+  }
+
+  const blendFiles = useMemo(
+    () => files.filter((f) => f.relPath.toLowerCase().endsWith(".blend")),
+    [files],
+  )
+  const pyFiles = useMemo(
+    () => files.filter((f) => f.relPath.toLowerCase().endsWith(".py")),
+    [files],
+  )
+
+  // Parse scheduling constraints for live Matching Hosts preview
+  const activeVramGb = engine === "command" ? commandMinVramGb : engine === "container" ? containerMinVramGb : ""
+  const activeCuda = engine === "command" ? commandMinCuda : engine === "container" ? containerMinCuda : ""
+  const parsedVramGb = activeVramGb.trim() === "" ? 0 : Number(activeVramGb)
+  const vramValid = activeVramGb.trim() === "" || (Number.isFinite(parsedVramGb) && parsedVramGb >= 0)
+  const minVramBytes = vramValid && parsedVramGb > 0 ? Math.round(parsedVramGb * GiB) : 0
+  const cudaValid = activeCuda.trim() === "" || parseCudaVersion(activeCuda) !== null
+
+  const matchQuery = useMemo<HostMatchQuery>(() => {
+    switch (engine) {
+      case "blender":
+        return { engine: "blender" }
+      case "command":
+        return {
+          engine: "command",
+          minVramBytes,
+          minCuda: cudaValid && commandMinCuda.trim() ? commandMinCuda.trim() : null,
+          wholeHost: commandWholeHost,
+        }
+      case "container":
+        return {
+          engine: "container",
+          useGpu: containerUseGpu,
+          minVramBytes,
+          minCuda: cudaValid && containerMinCuda.trim() ? containerMinCuda.trim() : null,
+          wholeHost: containerWholeHost,
+        }
+      case "unreal":
+        return { engine: "unreal", engineVersion: ueVersion.trim() || null }
+      case "unity":
+        return { engine: "unity", engineVersion: unityVersion.trim() || null }
+    }
+  }, [
+    engine,
+    minVramBytes,
+    cudaValid,
+    commandMinCuda,
+    commandWholeHost,
+    containerUseGpu,
+    containerMinCuda,
+    containerWholeHost,
+    ueVersion,
+    unityVersion,
+  ])
+
+  const { onlineCount, matchingHosts, readyMatchingCount } = useMemo(() => {
+    if (!hosts) return { onlineCount: 0, matchingHosts: [], readyMatchingCount: 0 }
+    const order = { idle: 0, busy: 1, paused: 2, offline: 3 }
+    const online = [...hosts.values()]
+      .map((entry) => entry.host)
+      .filter((host) => host.status !== "offline")
+    const matching = online
+      .filter((host) => hostMatchesWorkload(host, matchQuery))
+      .sort((a, b) => order[a.status] - order[b.status] || a.spec.hostname.localeCompare(b.spec.hostname))
+    const ready = matching.filter((host) => host.status !== "paused").length
+    return { onlineCount: online.length, matchingHosts: matching, readyMatchingCount: ready }
+  }, [hosts, matchQuery])
+
+  // Validation per engine
+  const parsedBlenderFrames = useMemo(() => parseFrames(blenderFrames), [blenderFrames])
+  const blenderChunk = Number(blenderChunkInput)
+  const blenderChunkValid = /^\d+$/.test(blenderChunkInput.trim()) && Number.isInteger(blenderChunk) && blenderChunk >= 1
+
+  const parsedUeFrames = useMemo(() => parseFrames(ueFrames), [ueFrames])
+  const ueChunk = Number(ueChunkInput)
+  const ueChunkValid = /^\d+$/.test(ueChunkInput.trim()) && Number.isInteger(ueChunk) && ueChunk >= 1
+
+  const commandTasks = Number(commandTasksInput)
+  const commandTasksValid =
+    /^\d+$/.test(commandTasksInput.trim()) && Number.isInteger(commandTasks) && commandTasks >= 1 && commandTasks <= 1000
+
+  const containerTasks = Number(containerTasksInput)
+  const containerTasksValid =
+    /^\d+$/.test(containerTasksInput.trim()) && Number.isInteger(containerTasks) && containerTasks >= 1 && containerTasks <= 1000
+
+  const samplesVal = samplesInput.trim() === "" ? null : Number(samplesInput)
+  const samplesValid =
+    samplesInput.trim() === "" || (/^\d+$/.test(samplesInput.trim()) && Number.isInteger(samplesVal) && (samplesVal ?? 0) >= 1)
+
+  const resBothEmpty = resWidthInput.trim() === "" && resHeightInput.trim() === ""
+  const resW = Number(resWidthInput)
+  const resH = Number(resHeightInput)
+  const resolutionValid =
+    resBothEmpty ||
+    (/^\d+$/.test(resWidthInput.trim()) &&
+      /^\d+$/.test(resHeightInput.trim()) &&
+      resW >= 1 &&
+      resH >= 1)
+
+  const unsafeFile = files.find((f) => !isSafeRelPath(f.relPath))
+  const nameError = name.trim().length === 0 ? "Enter a job name." : null
+
+  const activeEnvRows = engine === "command" ? commandEnv : engine === "container" ? containerEnv : []
+  const envError = activeEnvRows.some((r) => (r.key.trim().length === 0 && r.value.length > 0) || r.key.includes("=") || r.key.includes("\0"))
+    ? "Environment variable keys must be non-empty and cannot contain '='."
+    : null
+
+  const filesError = unsafeFile
+    ? `Unsafe file path: ${unsafeFile.relPath}`
+    : engine === "blender" && blendFiles.length === 0
+      ? "Add at least one .blend file to render."
+      : null
+
+  let engineError: string | null = null
+  if (engine === "blender") {
+    if (!parsedBlenderFrames.ok) engineError = parsedBlenderFrames.error
+    else if (!blenderChunkValid) engineError = "Chunk size must be a whole number of at least 1."
+    else if (!samplesValid) engineError = "Samples override must be a positive whole number."
+    else if (!resolutionValid) engineError = "Enter both width and height as positive integers, or leave both blank."
+    else if (!blendFile) engineError = "Select a .blend file."
+  } else if (engine === "command") {
+    if (!script.trim()) engineError = "Enter a shell script to execute."
+    else if (!commandTasksValid) engineError = "Tasks must be a whole number between 1 and 1000."
+    else if (!vramValid) engineError = "Min VRAM must be 0 or greater."
+    else if (!cudaValid) engineError = "Min CUDA must look like 12.0 or 12.6."
+    else if (envError) engineError = envError
+  } else if (engine === "container") {
+    if (!containerImage.trim() || /\s/.test(containerImage.trim())) {
+      engineError = "Enter a valid Docker image name (no spaces)."
+    } else if (!containerTasksValid) engineError = "Tasks must be a whole number between 1 and 1000."
+    else if (!vramValid) engineError = "Min VRAM must be 0 or greater."
+    else if (!cudaValid) engineError = "Min CUDA must look like 12.0 or 12.6."
+    else if (envError) engineError = envError
+  } else if (engine === "unreal") {
+    if (!ueProjectFile.trim()) engineError = "Enter the .uproject path."
+    else if (!ueMap.trim()) engineError = "Enter a Map path (e.g. /Game/Maps/MainLevel)."
+    else if (!ueSequence.trim()) engineError = "Enter a Level Sequence path."
+    else if (!ueConfig.trim()) engineError = "Enter a MoviePipelineConfig path."
+    else if (!parsedUeFrames.ok) engineError = parsedUeFrames.error
+    else if (!ueChunkValid) engineError = "Chunk size must be a whole number of at least 1."
+  } else if (engine === "unity") {
+    const dir = unityProjectDir.trim()
+    if (!dir || (dir !== "." && !isSafeRelPath(dir))) {
+      engineError = "Project dir must be '.' or a safe relative path."
+    } else if (!unityExecuteMethod.trim()) {
+      engineError = "Enter an -executeMethod (e.g. BuildScript.PerformBuild)."
+    }
+  }
+
+  const effectiveSelectedHosts = useMemo(
+    () => selectedHosts.filter((id) => matchingHosts.some((h) => h.id === id)),
+    [selectedHosts, matchingHosts],
+  )
+  const hostsError =
+    targetMode === "specific" && effectiveSelectedHosts.length === 0
+      ? "Select at least one matching host, or switch to Any host."
+      : null
+
+  const busy = uploadProgress !== null
+  const canSubmit = !nameError && !filesError && !engineError && !hostsError && !busy
+
+  const summaryTaskCount = useMemo(() => {
+    switch (engine) {
+      case "blender":
+        return parsedBlenderFrames.ok && blenderChunkValid
+          ? chunkFrames(parsedBlenderFrames.frames, blenderChunk).length
+          : null
+      case "command":
+        return commandTasksValid ? commandTasks : null
+      case "container":
+        return containerTasksValid ? containerTasks : null
+      case "unreal":
+        return parsedUeFrames.ok && ueChunkValid
+          ? chunkFrames(parsedUeFrames.frames, ueChunk).length
+          : null
+      case "unity":
+        return 1
+    }
+  }, [
+    engine,
+    parsedBlenderFrames,
+    blenderChunkValid,
+    blenderChunk,
+    commandTasksValid,
+    commandTasks,
+    containerTasksValid,
+    containerTasks,
+    parsedUeFrames,
+    ueChunkValid,
+    ueChunk,
+  ])
+
+  const buildSpec = (): JobSpec => {
+    const toEnvVars = (rows: readonly EnvRow[]): EnvVar[] =>
+      rows
+        .filter((r) => r.key.trim().length > 0)
+        .map((r) => ({ key: r.key.trim(), value: r.value }))
+
+    switch (engine) {
+      case "blender":
+        return {
+          engine: "blender",
+          blend_file: blendFile,
+          scene: scene.trim() || null,
+          frames: blenderFrames.trim(),
+          chunk_size: blenderChunk,
+          format,
+          device,
+          render_engine: renderEngine === "DEFAULT" ? null : renderEngine,
+          samples: samplesVal,
+          resolution: resBothEmpty ? null : [resW, resH],
+          python_script: pythonScript || null,
+          encode_video: encodeVideo,
+        }
+      case "command":
+        return {
+          engine: "command",
+          script,
+          env: toEnvVars(commandEnv),
+          tasks: commandTasks,
+          min_vram_bytes: minVramBytes,
+          min_cuda: commandMinCuda.trim() || null,
+          whole_host: commandWholeHost,
+        }
+      case "container":
+        return {
+          engine: "container",
+          image: containerImage.trim(),
+          command: parseShellArgs(containerCmd),
+          env: toEnvVars(containerEnv),
+          tasks: containerTasks,
+          use_gpu: containerUseGpu,
+          min_vram_bytes: minVramBytes,
+          min_cuda: containerMinCuda.trim() || null,
+          whole_host: containerWholeHost,
+        }
+      case "unreal":
+        return {
+          engine: "unreal",
+          project_file: ueProjectFile.trim(),
+          map: ueMap.trim(),
+          sequence: ueSequence.trim(),
+          config: ueConfig.trim(),
+          engine_version: ueVersion.trim() || null,
+          frames: ueFrames.trim(),
+          chunk_size: ueChunk,
+        }
+      case "unity":
+        return {
+          engine: "unity",
+          project_dir: unityProjectDir.trim() || ".",
+          execute_method: unityExecuteMethod.trim(),
+          build_target: unityBuildTarget.trim() || null,
+          engine_version: unityVersion.trim() || null,
+          extra_args: parseShellArgs(unityExtraArgs),
+        }
+    }
   }
 
   const toggleHost = (id: HostId) => {
@@ -168,21 +1036,17 @@ export function NewJobPage() {
     event.preventDefault()
     setTouched(true)
     setSubmitError(null)
-    if (!canSubmit || !file) return
+    if (!canSubmit) return
 
     const controller = new AbortController()
     abortRef.current = controller
     try {
-      const { job } = await submitBlendJob(
+      const { job } = await submitJob(
         {
-          file,
           name: name.trim(),
-          scene: scene.trim() || null,
-          frames: frames.trim(),
-          chunkSize,
-          format,
-          device,
-          targetHosts: targetMode === "specific" ? selectedHosts : [],
+          spec: buildSpec(),
+          files,
+          targetHosts: targetMode === "specific" ? effectiveSelectedHosts : [],
         },
         {
           signal: controller.signal,
@@ -206,6 +1070,7 @@ export function NewJobPage() {
   if (block) return <CoordinatorError block={block} onRetry={retryNow} />
 
   const stageInfo = uploadProgress ? progressLabel(uploadProgress) : null
+  const parsedContainerArgs = parseShellArgs(containerCmd)
 
   return (
     <div className="flex flex-col gap-6">
@@ -217,252 +1082,871 @@ export function NewJobPage() {
           <ArrowLeft aria-hidden className="size-4" />
           Jobs
         </Link>
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Submit render job</h1>
-          <p className="text-sm text-muted-foreground">
-            Upload a Blender file, choose your frame range and chunk size, and dispatch across the farm.
-          </p>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Compute &amp; Render Studio</h1>
+            <p className="text-sm text-muted-foreground">
+              Dispatch Blender renders, distributed scripts, Docker AI containers, UE5 MRQ, or Unity batch builds across the farm.
+            </p>
+          </div>
+          <Link
+            to="/connectors"
+            className="text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          >
+            Submit from Blender, Unity, or UE5 directly →
+          </Link>
         </div>
+      </div>
+
+      {/* Workload selector tabs */}
+      <div
+        role="tablist"
+        aria-label="Workload type"
+        className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5"
+      >
+        {WORKLOAD_TABS.map((tab) => {
+          const active = engine === tab.id
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              disabled={busy}
+              onClick={() => {
+                setEngine(tab.id)
+                setTouched(false)
+                setSubmitError(null)
+              }}
+              className={cn(
+                "flex items-start gap-2.5 rounded-xl p-3 text-left ring-1 transition-all outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                active
+                  ? "bg-card text-foreground shadow-xs ring-brand/60"
+                  : "bg-card/50 text-muted-foreground ring-foreground/10 hover:bg-card hover:text-foreground",
+              )}
+            >
+              <span
+                className={cn(
+                  "mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg",
+                  active ? "bg-brand/15 text-brand" : "bg-muted text-muted-foreground",
+                )}
+              >
+                <WorkloadIcon engine={tab.id} className="size-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-xs font-semibold">{tab.label}</span>
+                <span className="block truncate text-[11px] text-muted-foreground">{tab.subtitle}</span>
+              </span>
+            </button>
+          )
+        })}
       </div>
 
       <form onSubmit={onSubmit} noValidate className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="flex flex-col gap-5 lg:col-span-2">
-          {/* File picker */}
-          <section className="flex flex-col gap-2.5 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
-            <div className="flex items-baseline justify-between gap-2">
-              <label htmlFor="blend-file" className="text-sm font-semibold tracking-tight">
-                Blend file
+          {/* Job name (shared) */}
+          <section className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="job-name" className="text-xs font-medium text-muted-foreground">
+                Job name
               </label>
-              <span className="text-xs text-muted-foreground">SHA-256 deduplicated</span>
+              <input
+                id="job-name"
+                type="text"
+                value={name}
+                disabled={busy}
+                placeholder={
+                  engine === "blender"
+                    ? "kitchen_interior.blend"
+                    : engine === "command"
+                      ? "Distributed Python Shards"
+                      : engine === "container"
+                        ? "PyTorch CUDA Batch"
+                        : engine === "unreal"
+                          ? "Shot01 MRQ Render"
+                          : "Unity StandaloneLinux64 Build"
+                }
+                aria-invalid={touched && Boolean(nameError)}
+                onChange={(event) => setName(event.target.value)}
+                className={INPUT_CLASS}
+              />
+              {touched && nameError && (
+                <p role="alert" className="text-xs text-destructive">
+                  {nameError}
+                </p>
+              )}
             </div>
+          </section>
 
-            <input
-              ref={fileInputRef}
-              id="blend-file"
-              type="file"
-              accept=".blend"
-              disabled={busy}
-              className="sr-only"
-              onChange={(event) => {
-                pickFile(event.target.files?.[0] ?? null)
-                event.target.value = ""
-              }}
-            />
+          {/* TAB 1: BLENDER */}
+          {engine === "blender" && (
+            <>
+              <FileDropzone
+                title="Scene & asset files"
+                hint="Upload a .blend file (or an entire project folder with textures and an optional .py pre-script)."
+                accept=".blend,.py,.png,.jpg,.jpeg,.exr,.hdr,.tx"
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
 
-            {file ? (
-              <div className="flex items-center gap-3 rounded-lg bg-muted/50 px-3.5 py-3 ring-1 ring-border ring-inset">
-                <div className="grid size-10 shrink-0 place-items-center rounded-lg bg-brand/12 text-brand">
-                  <FileBox aria-hidden className="size-5" />
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <h2 className="text-sm font-semibold tracking-tight">Blender render settings</h2>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  {blendFiles.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <label htmlFor="blend-entry" className="text-xs font-medium text-muted-foreground">
+                        Entry .blend file
+                      </label>
+                      <select
+                        id="blend-entry"
+                        value={blendFile}
+                        disabled={busy}
+                        onChange={(event) => setBlendFile(event.target.value)}
+                        className={INPUT_CLASS}
+                      >
+                        {blendFiles.map((f) => (
+                          <option key={f.relPath} value={f.relPath}>
+                            {f.relPath}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="blend-py" className="text-xs font-medium text-muted-foreground">
+                      Pre-render Python script <span className="font-normal">(optional)</span>
+                    </label>
+                    <select
+                      id="blend-py"
+                      value={pythonScript}
+                      disabled={busy || pyFiles.length === 0}
+                      onChange={(event) => setPythonScript(event.target.value)}
+                      className={INPUT_CLASS}
+                    >
+                      <option value="">{pyFiles.length === 0 ? "Upload a .py file to enable" : "None"}</option>
+                      {pyFiles.map((f) => (
+                        <option key={f.relPath} value={f.relPath}>
+                          {f.relPath}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="job-scene" className="text-xs font-medium text-muted-foreground">
+                      Scene <span className="font-normal">(optional)</span>
+                    </label>
+                    <input
+                      id="job-scene"
+                      type="text"
+                      value={scene}
+                      disabled={busy}
+                      placeholder="Active scene"
+                      onChange={(event) => setScene(event.target.value)}
+                      className={INPUT_CLASS}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="job-frames" className="text-xs font-medium text-muted-foreground">
+                      Frames
+                    </label>
+                    <input
+                      id="job-frames"
+                      type="text"
+                      value={blenderFrames}
+                      disabled={busy}
+                      placeholder="1-250 or 1,5-10,20"
+                      aria-invalid={!parsedBlenderFrames.ok}
+                      onChange={(event) => setBlenderFrames(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                    {!parsedBlenderFrames.ok ? (
+                      <p role="alert" className="text-xs text-destructive">
+                        {parsedBlenderFrames.error}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground tabular">
+                        {parsedBlenderFrames.count} {parsedBlenderFrames.count === 1 ? "frame" : "frames"}
+                        {summaryTaskCount !== null
+                          ? ` · ${summaryTaskCount} ${summaryTaskCount === 1 ? "task" : "tasks"}`
+                          : ""}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="job-chunk-size" className="text-xs font-medium text-muted-foreground">
+                      Chunk size <span className="font-normal">(frames per task)</span>
+                    </label>
+                    <input
+                      id="job-chunk-size"
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={blenderChunkInput}
+                      disabled={busy}
+                      aria-invalid={!blenderChunkValid}
+                      onChange={(event) => setBlenderChunkInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="job-samples" className="text-xs font-medium text-muted-foreground">
+                      Samples override <span className="font-normal">(optional)</span>
+                    </label>
+                    <input
+                      id="job-samples"
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={samplesInput}
+                      disabled={busy}
+                      placeholder="Use file default"
+                      aria-invalid={!samplesValid}
+                      onChange={(event) => setSamplesInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium">{file.name}</p>
-                  <p className="text-xs text-muted-foreground tabular">{formatBytes(file.size)}</p>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">Resolution override (px)</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={resWidthInput}
+                        disabled={busy}
+                        placeholder="Width (e.g. 1920)"
+                        aria-label="Resolution width"
+                        aria-invalid={!resolutionValid}
+                        onChange={(event) => setResWidthInput(event.target.value)}
+                        className={cn(INPUT_CLASS, "tabular")}
+                      />
+                      <span aria-hidden className="text-xs text-muted-foreground">×</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={resHeightInput}
+                        disabled={busy}
+                        placeholder="Height (e.g. 1080)"
+                        aria-label="Resolution height"
+                        aria-invalid={!resolutionValid}
+                        onChange={(event) => setResHeightInput(event.target.value)}
+                        className={cn(INPUT_CLASS, "tabular")}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">Render engine override</span>
+                    <ToggleGroup
+                      variant="outline"
+                      size="sm"
+                      spacing={0}
+                      value={[renderEngine]}
+                      disabled={busy}
+                      onValueChange={(value: string[]) => {
+                        if (value[0]) setRenderEngine(value[0])
+                      }}
+                      aria-label="Render engine override"
+                      className="w-fit"
+                    >
+                      {RENDER_ENGINES.map((option) => (
+                        <ToggleGroupItem key={option.id} value={option.id} className="px-3">
+                          {option.label}
+                        </ToggleGroupItem>
+                      ))}
+                    </ToggleGroup>
+                  </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    type="button"
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">Output format</span>
+                  <ToggleGroup
                     variant="outline"
                     size="sm"
+                    spacing={0}
+                    value={[format]}
                     disabled={busy}
-                    onClick={() => fileInputRef.current?.click()}
+                    onValueChange={(value: string[]) => {
+                      if (value[0]) setFormat(value[0])
+                    }}
+                    aria-label="Output format"
+                    className="w-fit"
                   >
-                    Replace
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
+                    {FORMATS.map((option) => (
+                      <ToggleGroupItem key={option.id} value={option.id} className="px-3">
+                        {option.label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">Cycles device</span>
+                  <ToggleGroup
+                    variant="outline"
+                    size="sm"
+                    spacing={0}
+                    value={[device]}
                     disabled={busy}
-                    aria-label="Remove file"
-                    onClick={() => pickFile(null)}
+                    onValueChange={(value: string[]) => {
+                      const next = DEVICES.find((d) => d.id === value[0])
+                      if (next) setDevice(next.id)
+                    }}
+                    aria-label="Cycles device"
+                    className="flex flex-wrap"
                   >
-                    <X />
-                  </Button>
+                    {DEVICES.map((option) => (
+                      <ToggleGroupItem key={option.id} value={option.id} className="px-3">
+                        {option.label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
                 </div>
-              </div>
-            ) : (
-              <div
-                onDragOver={(event) => {
-                  event.preventDefault()
-                  if (!busy) setDragging(true)
-                }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={onDrop}
-                onClick={() => !busy && fileInputRef.current?.click()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault()
-                    fileInputRef.current?.click()
-                  }
-                }}
-                className={cn(
-                  "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
-                  dragging
-                    ? "border-brand bg-brand/8"
-                    : touched && fileError
-                      ? "border-destructive/60 bg-destructive/5"
-                      : "border-border bg-muted/30 hover:border-foreground/30 hover:bg-muted/50",
-                )}
-              >
-                <div className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground">
-                  <Upload aria-hidden className="size-5" />
+
+                <ToggleRow
+                  id="encode-video"
+                  checked={encodeVideo}
+                  disabled={busy}
+                  onChange={setEncodeVideo}
+                  title="Encode MP4 video on completion"
+                  description="When all frames finish, the coordinator invokes ffmpeg to assemble output.mp4 (H.264 / faststart) for inline playback."
+                />
+              </section>
+            </>
+          )}
+
+          {/* TAB 2: SCRIPT / DISTRIBUTED */}
+          {engine === "command" && (
+            <>
+              <section className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold tracking-tight">Quick presets</h2>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Sparkles aria-hidden className="size-3" /> One-click templates
+                  </span>
                 </div>
-                <div className="space-y-0.5">
-                  <p className="text-sm font-medium">Drop a .blend file here, or click to browse</p>
-                  <p className="text-xs text-muted-foreground">
-                    Pack external textures in Blender before uploading for self-contained renders.
-                  </p>
+                <div className="flex flex-wrap gap-2">
+                  {SCRIPT_PRESETS.map((preset) => (
+                    <Button
+                      key={preset.id}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => applyScriptPreset(preset)}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
                 </div>
-              </div>
-            )}
+              </section>
 
-            {touched && fileError && (
-              <p role="alert" className="text-xs text-destructive">
-                {fileError}
-              </p>
-            )}
-          </section>
+              <FileDropzone
+                title="Input files (optional)"
+                hint="Stage scripts, datasets, or media files into $WORK_DIR. Leave empty to run standalone commands."
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
 
-          {/* Render settings */}
-          <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
-            <h2 className="text-sm font-semibold tracking-tight">Render settings</h2>
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <label htmlFor="command-script" className="text-sm font-semibold tracking-tight">
+                      Shell script (<code className="font-mono text-xs">sh -c</code>)
+                    </label>
+                    <span className="text-[11px] text-muted-foreground">
+                      Emit <code className="font-mono">PROGRESS: 0..100</code> for live progress
+                    </span>
+                  </div>
+                  <textarea
+                    id="command-script"
+                    value={script}
+                    disabled={busy}
+                    rows={8}
+                    spellCheck={false}
+                    onChange={(event) => setScript(event.target.value)}
+                    className={TEXTAREA_CLASS}
+                  />
+                </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="job-name" className="text-xs font-medium text-muted-foreground">
-                  Job name
-                </label>
-                <input
-                  id="job-name"
-                  type="text"
-                  value={name}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="cmd-tasks" className="text-xs font-medium text-muted-foreground">
+                      Distributed tasks (1–1000)
+                    </label>
+                    <input
+                      id="cmd-tasks"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      step={1}
+                      value={commandTasksInput}
+                      disabled={busy}
+                      aria-invalid={!commandTasksValid}
+                      onChange={(event) => setCommandTasksInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="cmd-vram" className="text-xs font-medium text-muted-foreground">
+                      Min VRAM (GB)
+                    </label>
+                    <input
+                      id="cmd-vram"
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={commandMinVramGb}
+                      disabled={busy}
+                      placeholder="Any (CPU ok)"
+                      aria-invalid={!vramValid}
+                      onChange={(event) => setCommandMinVramGb(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="cmd-cuda" className="text-xs font-medium text-muted-foreground">
+                      Min CUDA
+                    </label>
+                    <input
+                      id="cmd-cuda"
+                      type="text"
+                      value={commandMinCuda}
+                      disabled={busy}
+                      placeholder="e.g. 12.0"
+                      aria-invalid={!cudaValid}
+                      onChange={(event) => setCommandMinCuda(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                  </div>
+                </div>
+
+                <p className="text-xs text-muted-foreground">
+                  Each parallel task receives <code className="font-mono">TASK_INDEX</code> (0..N-1),{" "}
+                  <code className="font-mono">TASK_COUNT</code>, and <code className="font-mono">OUT_DIR</code>. Any
+                  files written inside <code className="font-mono">$OUT_DIR</code> are uploaded as job artifacts.
+                </p>
+
+                <ToggleRow
+                  id="cmd-whole-host"
+                  checked={commandWholeHost}
                   disabled={busy}
-                  placeholder="kitchen_interior.blend"
-                  aria-invalid={touched && Boolean(nameError)}
-                  onChange={(event) => setName(event.target.value)}
-                  className={INPUT_CLASS}
+                  onChange={setCommandWholeHost}
+                  title="Whole host (all GPUs)"
+                  description="Wait until every GPU on a host is idle and expose all GPUs to this task instead of pinning CUDA_VISIBLE_DEVICES to one GPU."
                 />
-                {touched && nameError && (
-                  <p role="alert" className="text-xs text-destructive">
-                    {nameError}
-                  </p>
-                )}
-              </div>
 
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="job-scene" className="text-xs font-medium text-muted-foreground">
-                  Scene <span className="font-normal">(optional)</span>
-                </label>
-                <input
-                  id="job-scene"
-                  type="text"
-                  value={scene}
-                  disabled={busy}
-                  placeholder="Active scene"
-                  onChange={(event) => setScene(event.target.value)}
-                  className={INPUT_CLASS}
-                />
-              </div>
+                <EnvEditor rows={commandEnv} busy={busy} onChange={setCommandEnv} />
+              </section>
+            </>
+          )}
 
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="job-frames" className="text-xs font-medium text-muted-foreground">
-                  Frames
-                </label>
-                <input
-                  id="job-frames"
-                  type="text"
-                  value={frames}
-                  disabled={busy}
-                  placeholder="1-250 or 1,5-10,20"
-                  aria-invalid={Boolean(framesError)}
-                  onChange={(event) => setFrames(event.target.value)}
-                  className={cn(INPUT_CLASS, "font-mono")}
-                />
-                {framesError ? (
-                  <p role="alert" className="text-xs text-destructive">
-                    {framesError}
-                  </p>
-                ) : (
-                  <p className="text-xs text-muted-foreground tabular">
-                    {parsedFrames.ok ? `${parsedFrames.count} ${parsedFrames.count === 1 ? "frame" : "frames"}` : ""}
-                    {taskCount !== null ? ` · ${taskCount} ${taskCount === 1 ? "task" : "tasks"}` : ""}
-                  </p>
-                )}
-              </div>
+          {/* TAB 3: CONTAINER / AI */}
+          {engine === "container" && (
+            <>
+              <section className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold tracking-tight">Container &amp; AI presets</h2>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Sparkles aria-hidden className="size-3" /> One-click templates
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {CONTAINER_PRESETS.map((preset) => (
+                    <Button
+                      key={preset.id}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => applyContainerPreset(preset)}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+              </section>
 
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="job-chunk-size" className="text-xs font-medium text-muted-foreground">
-                  Chunk size <span className="font-normal">(frames per task)</span>
-                </label>
-                <input
-                  id="job-chunk-size"
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={chunkSizeInput}
-                  disabled={busy}
-                  aria-invalid={Boolean(chunkError)}
-                  onChange={(event) => setChunkSizeInput(event.target.value)}
-                  className={cn(INPUT_CLASS, "tabular")}
-                />
-                {chunkError && (
-                  <p role="alert" className="text-xs text-destructive">
-                    {chunkError}
-                  </p>
-                )}
-              </div>
-            </div>
+              <FileDropzone
+                title="Input files (optional)"
+                hint="Mounted at /work inside the container. Outputs written to /outputs ($OUT_DIR) are collected automatically."
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
 
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-muted-foreground">Output format</span>
-              <ToggleGroup
-                variant="outline"
-                size="sm"
-                spacing={0}
-                value={[format]}
-                disabled={busy}
-                onValueChange={(value: string[]) => {
-                  if (value[0]) setFormat(value[0])
-                }}
-                aria-label="Output format"
-                className="w-fit"
-              >
-                {FORMATS.map((option) => (
-                  <ToggleGroupItem key={option.id} value={option.id} className="px-3">
-                    {option.label}
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
-            </div>
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <h2 className="text-sm font-semibold tracking-tight">Container configuration</h2>
 
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-muted-foreground">Cycles device</span>
-              <ToggleGroup
-                variant="outline"
-                size="sm"
-                spacing={0}
-                value={[device]}
-                disabled={busy}
-                onValueChange={(value: string[]) => {
-                  const next = DEVICES.find((d) => d.id === value[0])
-                  if (next) setDevice(next.id)
-                }}
-                aria-label="Cycles device"
-                className="flex flex-wrap"
-              >
-                {DEVICES.map((option) => (
-                  <ToggleGroupItem key={option.id} value={option.id} className="px-3">
-                    {option.label}
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
-              <p className="text-xs text-muted-foreground">
-                Auto picks the fastest backend on each host (OptiX, CUDA, HIP, Metal, then CPU).
-              </p>
-            </div>
-          </section>
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="container-image" className="text-xs font-medium text-muted-foreground">
+                    Docker image
+                  </label>
+                  <input
+                    id="container-image"
+                    type="text"
+                    value={containerImage}
+                    disabled={busy}
+                    placeholder="pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
+                    onChange={(event) => setContainerImage(event.target.value)}
+                    className={cn(INPUT_CLASS, "font-mono text-xs")}
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="container-cmd" className="text-xs font-medium text-muted-foreground">
+                    Command arguments <span className="font-normal">(shell-quoted tokens, optional)</span>
+                  </label>
+                  <textarea
+                    id="container-cmd"
+                    value={containerCmd}
+                    disabled={busy}
+                    rows={3}
+                    spellCheck={false}
+                    placeholder='python3 train.py --epochs 10'
+                    onChange={(event) => setContainerCmd(event.target.value)}
+                    className={cn(TEXTAREA_CLASS, "min-h-20")}
+                  />
+                  {parsedContainerArgs.length > 0 && (
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      argv[{parsedContainerArgs.length}]: {JSON.stringify(parsedContainerArgs)}
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ctr-tasks" className="text-xs font-medium text-muted-foreground">
+                      Distributed tasks (1–1000)
+                    </label>
+                    <input
+                      id="ctr-tasks"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      step={1}
+                      value={containerTasksInput}
+                      disabled={busy}
+                      aria-invalid={!containerTasksValid}
+                      onChange={(event) => setContainerTasksInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ctr-vram" className="text-xs font-medium text-muted-foreground">
+                      Min VRAM (GB)
+                    </label>
+                    <input
+                      id="ctr-vram"
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={containerMinVramGb}
+                      disabled={busy}
+                      placeholder="Any"
+                      aria-invalid={!vramValid}
+                      onChange={(event) => setContainerMinVramGb(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ctr-cuda" className="text-xs font-medium text-muted-foreground">
+                      Min CUDA
+                    </label>
+                    <input
+                      id="ctr-cuda"
+                      type="text"
+                      value={containerMinCuda}
+                      disabled={busy}
+                      placeholder="e.g. 12.0"
+                      aria-invalid={!cudaValid}
+                      onChange={(event) => setContainerMinCuda(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <ToggleRow
+                    id="ctr-use-gpu"
+                    checked={containerUseGpu}
+                    disabled={busy}
+                    onChange={setContainerUseGpu}
+                    title="Use NVIDIA GPU (--gpus)"
+                    description="Requires Docker GPU runtime on host. Disable for CPU-only containers."
+                  />
+                  <ToggleRow
+                    id="ctr-whole-host"
+                    checked={containerWholeHost}
+                    disabled={busy || !containerUseGpu}
+                    onChange={setContainerWholeHost}
+                    title="Whole host (--gpus all)"
+                    description="Reserve all GPUs on the host for multi-GPU training or inference."
+                  />
+                </div>
+
+                <EnvEditor rows={containerEnv} busy={busy} onChange={setContainerEnv} />
+              </section>
+            </>
+          )}
+
+          {/* TAB 4: UNREAL ENGINE 5 */}
+          {engine === "unreal" && (
+            <>
+              <FileDropzone
+                title="Project files (optional)"
+                hint="Upload a lightweight project bundle, or leave empty to reference a host-local .uproject path."
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
+
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <h2 className="text-sm font-semibold tracking-tight">Unreal Engine 5 MRQ settings</h2>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5 sm:col-span-2">
+                    <label htmlFor="ue-project" className="text-xs font-medium text-muted-foreground">
+                      .uproject path
+                    </label>
+                    <input
+                      id="ue-project"
+                      type="text"
+                      value={ueProjectFile}
+                      disabled={busy}
+                      placeholder="MyProject/MyProject.uproject or /projects/MyProject/MyProject.uproject"
+                      onChange={(event) => setUeProjectFile(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ue-map" className="text-xs font-medium text-muted-foreground">
+                      Map path
+                    </label>
+                    <input
+                      id="ue-map"
+                      type="text"
+                      value={ueMap}
+                      disabled={busy}
+                      placeholder="/Game/Maps/MainLevel"
+                      onChange={(event) => setUeMap(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ue-sequence" className="text-xs font-medium text-muted-foreground">
+                      Level Sequence path
+                    </label>
+                    <input
+                      id="ue-sequence"
+                      type="text"
+                      value={ueSequence}
+                      disabled={busy}
+                      placeholder="/Game/Cinematics/Shot01"
+                      onChange={(event) => setUeSequence(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ue-config" className="text-xs font-medium text-muted-foreground">
+                      MoviePipelineConfig path
+                    </label>
+                    <input
+                      id="ue-config"
+                      type="text"
+                      value={ueConfig}
+                      disabled={busy}
+                      placeholder="/Game/Cinematics/MRQ_HighQuality"
+                      onChange={(event) => setUeConfig(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ue-version" className="text-xs font-medium text-muted-foreground">
+                      UE version filter <span className="font-normal">(optional)</span>
+                    </label>
+                    <input
+                      id="ue-version"
+                      type="text"
+                      value={ueVersion}
+                      disabled={busy}
+                      placeholder="e.g. 5.5"
+                      onChange={(event) => setUeVersion(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ue-frames" className="text-xs font-medium text-muted-foreground">
+                      Frames
+                    </label>
+                    <input
+                      id="ue-frames"
+                      type="text"
+                      value={ueFrames}
+                      disabled={busy}
+                      placeholder="1-120"
+                      aria-invalid={!parsedUeFrames.ok}
+                      onChange={(event) => setUeFrames(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                    {!parsedUeFrames.ok ? (
+                      <p role="alert" className="text-xs text-destructive">
+                        {parsedUeFrames.error}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground tabular">
+                        {parsedUeFrames.count} frames
+                        {summaryTaskCount !== null ? ` · ${summaryTaskCount} tasks` : ""}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="ue-chunk" className="text-xs font-medium text-muted-foreground">
+                      Chunk size <span className="font-normal">(frames per task)</span>
+                    </label>
+                    <input
+                      id="ue-chunk"
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={ueChunkInput}
+                      disabled={busy}
+                      aria-invalid={!ueChunkValid}
+                      onChange={(event) => setUeChunkInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* TAB 5: UNITY */}
+          {engine === "unity" && (
+            <>
+              <FileDropzone
+                title="Unity project folder (optional)"
+                hint="Upload Assets/, ProjectSettings/, and Packages/, or use the Unity Editor Connector for automatic uploads."
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
+
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <h2 className="text-sm font-semibold tracking-tight">Unity batchmode settings</h2>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="unity-dir" className="text-xs font-medium text-muted-foreground">
+                      Project directory
+                    </label>
+                    <input
+                      id="unity-dir"
+                      type="text"
+                      value={unityProjectDir}
+                      disabled={busy}
+                      placeholder="."
+                      onChange={(event) => setUnityProjectDir(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="unity-method" className="text-xs font-medium text-muted-foreground">
+                      -executeMethod
+                    </label>
+                    <input
+                      id="unity-method"
+                      type="text"
+                      value={unityExecuteMethod}
+                      disabled={busy}
+                      placeholder="BuildScript.PerformBuild"
+                      onChange={(event) => setUnityExecuteMethod(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="unity-target" className="text-xs font-medium text-muted-foreground">
+                      Build target <span className="font-normal">(optional)</span>
+                    </label>
+                    <input
+                      id="unity-target"
+                      type="text"
+                      value={unityBuildTarget}
+                      disabled={busy}
+                      placeholder="StandaloneLinux64"
+                      onChange={(event) => setUnityBuildTarget(event.target.value)}
+                      className={INPUT_CLASS}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="unity-version" className="text-xs font-medium text-muted-foreground">
+                      Unity version filter <span className="font-normal">(optional)</span>
+                    </label>
+                    <input
+                      id="unity-version"
+                      type="text"
+                      value={unityVersion}
+                      disabled={busy}
+                      placeholder="e.g. 6000.0"
+                      onChange={(event) => setUnityVersion(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 sm:col-span-2">
+                    <label htmlFor="unity-args" className="text-xs font-medium text-muted-foreground">
+                      Extra CLI args <span className="font-normal">(optional)</span>
+                    </label>
+                    <input
+                      id="unity-args"
+                      type="text"
+                      value={unityExtraArgs}
+                      disabled={busy}
+                      placeholder="-buildVersion 1.2.0 -enableCodeCoverage"
+                      onChange={(event) => setUnityExtraArgs(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
 
           {/* Target hosts */}
           <section className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
@@ -480,7 +1964,7 @@ export function NewJobPage() {
                 aria-label="Target host mode"
               >
                 <ToggleGroupItem value="any" className="px-3">
-                  Any host
+                  Any matching host
                 </ToggleGroupItem>
                 <ToggleGroupItem value="specific" className="px-3">
                   Pick hosts
@@ -490,17 +1974,19 @@ export function NewJobPage() {
 
             {targetMode === "any" ? (
               <p className="text-xs text-muted-foreground">
-                Tasks dispatch to any online, unpaused host with Blender installed ({eligibleHosts.length} online now).
+                Tasks dispatch to any online, unpaused host matching this workload ({matchingHosts.length} online{" "}
+                {matchingHosts.length === 1 ? "host matches" : "hosts match"} now).
               </p>
-            ) : eligibleHosts.length === 0 ? (
+            ) : matchingHosts.length === 0 ? (
               <p className="rounded-lg bg-muted/50 px-3 py-2.5 text-xs text-muted-foreground">
-                No online hosts currently list Blender. Switch to &ldquo;Any host&rdquo; to queue the job until a Blender host comes online.
+                No online hosts currently satisfy all requirements for this workload. Switch to &ldquo;Any matching
+                host&rdquo; to queue the job until an eligible host comes online.
               </p>
             ) : (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {eligibleHosts.map((host) => {
-                  const checked = selectedHosts.includes(host.id)
-                  const version = blenderVersion(host)
+                {matchingHosts.map((host) => {
+                  const checked = effectiveSelectedHosts.includes(host.id)
+                  const pills = hostCapabilityPills(host)
                   return (
                     <button
                       key={host.id}
@@ -529,10 +2015,19 @@ export function NewJobPage() {
                           <span className="truncate text-sm font-medium">{host.spec.hostname}</span>
                           <StatusBadge status={host.status} className="h-5 px-2 text-[11px]" />
                         </div>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {gpuSummary(host.spec)}
-                          {version ? ` · Blender ${version}` : ""}
-                        </p>
+                        <p className="truncate text-xs text-muted-foreground">{gpuSummary(host.spec)}</p>
+                        {pills.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {pills.map((pill) => (
+                              <span
+                                key={pill.id}
+                                className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                              >
+                                {pill.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </button>
                   )
@@ -548,42 +2043,122 @@ export function NewJobPage() {
           </section>
         </div>
 
-        {/* Summary & upload sidebar */}
+        {/* Summary & Matching Hosts sidebar */}
         <div className="flex flex-col gap-4 lg:sticky lg:top-20 lg:self-start">
           <div className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
             <h2 className="text-sm font-semibold tracking-tight">Summary</h2>
+
+            {/* Live Matching Hosts indicator */}
+            <div
+              className={cn(
+                "flex items-start gap-2.5 rounded-lg p-3 ring-1 ring-inset",
+                matchingHosts.length > 0
+                  ? "bg-status-idle/10 text-status-idle-fg ring-status-idle/25"
+                  : "bg-status-paused/10 text-status-paused-fg ring-status-paused/25",
+              )}
+            >
+              {matchingHosts.length > 0 ? (
+                <CheckCircle2 aria-hidden className="mt-0.5 size-4 shrink-0" />
+              ) : (
+                <Server aria-hidden className="mt-0.5 size-4 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-semibold tabular">
+                  {matchingHosts.length} of {onlineCount} online {onlineCount === 1 ? "host" : "hosts"} match
+                </p>
+                <p className="mt-0.5 text-[11px] opacity-85">
+                  {matchingHosts.length > 0
+                    ? `${readyMatchingCount} unpaused and ready for ${WORKLOAD_META[engine].label} tasks.`
+                    : `No online hosts currently match. Job will stay queued until one connects.`}
+                </p>
+              </div>
+            </div>
+
             <dl className="flex flex-col gap-2 text-xs">
               <div className="flex justify-between gap-3">
-                <dt className="text-muted-foreground">File</dt>
-                <dd className="truncate font-medium">{file ? file.name : "None selected"}</dd>
+                <dt className="text-muted-foreground">Workload</dt>
+                <dd className="font-medium">{WORKLOAD_META[engine].label}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt className="text-muted-foreground">Frames</dt>
-                <dd className="font-medium tabular">
-                  {parsedFrames.ok ? `${parsedFrames.count} (${frames.trim()})` : "Invalid"}
+                <dt className="text-muted-foreground">Inputs</dt>
+                <dd className="truncate font-medium tabular">
+                  {files.length === 0
+                    ? "None (0 files)"
+                    : `${files.length} ${files.length === 1 ? "file" : "files"} (${formatBytes(files.reduce((s, f) => s + f.file.size, 0))})`}
                 </dd>
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">Tasks</dt>
-                <dd className="font-medium tabular">{taskCount ?? "—"}</dd>
+                <dd className="font-medium tabular">{summaryTaskCount ?? "—"}</dd>
               </div>
-              <div className="flex justify-between gap-3">
-                <dt className="text-muted-foreground">Format</dt>
-                <dd className="font-medium">{FORMATS.find((f) => f.id === format)?.label ?? format}</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt className="text-muted-foreground">Device</dt>
-                <dd className="font-medium">{DEVICES.find((d) => d.id === device)?.label ?? device}</dd>
-              </div>
+              {engine === "blender" && (
+                <>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Frames</dt>
+                    <dd className="font-medium tabular">
+                      {parsedBlenderFrames.ok ? `${parsedBlenderFrames.count} (${blenderFrames.trim()})` : "Invalid"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Format / Device</dt>
+                    <dd className="font-medium">
+                      {format} · {device.toUpperCase()}
+                    </dd>
+                  </div>
+                  {encodeVideo && (
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-muted-foreground">Post-process</dt>
+                      <dd className="font-medium">Encode MP4</dd>
+                    </div>
+                  )}
+                </>
+              )}
+              {engine === "container" && (
+                <>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Image</dt>
+                    <dd className="truncate font-mono font-medium">{containerImage.trim() || "—"}</dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Compute</dt>
+                    <dd className="font-medium">
+                      {containerUseGpu ? (containerWholeHost ? "All GPUs" : "1 GPU / task") : "CPU only"}
+                    </dd>
+                  </div>
+                </>
+              )}
+              {(engine === "command" || engine === "container") && (minVramBytes > 0 || activeCuda.trim()) && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-muted-foreground">GPU constraints</dt>
+                  <dd className="font-medium tabular">
+                    {[
+                      minVramBytes > 0 ? `≥${formatBytes(minVramBytes, 0)}` : null,
+                      activeCuda.trim() ? `CUDA ≥${activeCuda.trim()}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </dd>
+                </div>
+              )}
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">Targets</dt>
                 <dd className="font-medium">
                   {targetMode === "any"
-                    ? "Any Blender host"
-                    : `${selectedHosts.length} ${selectedHosts.length === 1 ? "host" : "hosts"}`}
+                    ? "Any matching host"
+                    : `${effectiveSelectedHosts.length} ${effectiveSelectedHosts.length === 1 ? "host" : "hosts"}`}
                 </dd>
               </div>
             </dl>
+
+            {touched && engineError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg bg-destructive/10 p-3 text-xs text-destructive ring-1 ring-destructive/25 ring-inset"
+              >
+                <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{engineError}</span>
+              </div>
+            )}
 
             {stageInfo && (
               <div
@@ -628,7 +2203,7 @@ export function NewJobPage() {
                 ) : (
                   <>
                     <Upload data-icon="inline-start" />
-                    Submit render job
+                    Submit {WORKLOAD_META[engine].shortLabel} job
                   </>
                 )}
               </Button>

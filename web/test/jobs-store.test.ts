@@ -25,6 +25,11 @@ function makeJob(overrides: Partial<Job> & { id: string }): Job {
       chunk_size: 10,
       format: "PNG",
       device: "auto",
+      render_engine: null,
+      samples: null,
+      resolution: null,
+      python_script: null,
+      encode_video: false,
     },
     target_hosts: [],
     status: "running",
@@ -49,6 +54,10 @@ function makeTask(overrides: Partial<Task> & { id: string; job_id: string }): Ta
       frames: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
       format: "PNG",
       device: "auto",
+      render_engine: null,
+      samples: null,
+      resolution: null,
+      python_script: null,
     },
     status: "queued",
     attempt: 0,
@@ -77,6 +86,7 @@ test("snapshot populates jobs sorted newest first and job_upserted adds and upda
     type: "snapshot",
     hosts: [],
     jobs: [older, newer],
+    active_tasks: [],
   })
   assert.deepEqual(
     sortedJobs(afterSnapshot.jobs)?.map((j) => j.id),
@@ -158,7 +168,7 @@ test("job_detail_loaded hydrates tasks without overwriting newer live progress",
   const job = makeJob({ id: "j1", frames_done: 8 })
   let state = applyEvents(
     initialJobsState,
-    { type: "snapshot", hosts: [], jobs: [job] },
+    { type: "snapshot", hosts: [], jobs: [job], active_tasks: [] },
     {
       type: "task_upserted",
       task: makeTask({ id: "t0", job_id: "j1", index: 0, status: "running", attempt: 1, host: "h1", frames_done: 8 }),
@@ -191,7 +201,7 @@ test("derives active hosts per job and active jobs per host from running and ass
   const j2 = makeJob({ id: "j2", name: "car.blend", created_at: 2_000 })
   const state = applyEvents(
     initialJobsState,
-    { type: "snapshot", hosts: [], jobs: [j1, j2] },
+    { type: "snapshot", hosts: [], jobs: [j1, j2], active_tasks: [] },
     { type: "task_upserted", task: makeTask({ id: "t0", job_id: "j1", index: 0, status: "running", host: "h1", attempt: 1 }) },
     { type: "task_upserted", task: makeTask({ id: "t1", job_id: "j1", index: 1, status: "assigned", host: "h2", attempt: 1 }) },
     { type: "task_upserted", task: makeTask({ id: "t2", job_id: "j1", index: 2, status: "succeeded", host: "h3", attempt: 1 }) },
@@ -204,4 +214,41 @@ test("derives active hosts per job and active jobs per host from running and ass
     ["j2", "j1"],
   )
   assert.deepEqual(activeJobsForHost(state, "h3"), [])
+})
+
+test("snapshot hydrates active_tasks directly for busy hosts and jobs", () => {
+  const j1 = makeJob({ id: "j1", name: "PyTorch Eval", created_at: 1_000, frames_total: 0, frames_done: 0 })
+  const t0 = makeTask({
+    id: "t0",
+    job_id: "j1",
+    index: 0,
+    status: "running",
+    attempt: 1,
+    host: "h1",
+    gpu_index: 0,
+    frame_progress: 0.4,
+  })
+  const t1 = makeTask({
+    id: "t1",
+    job_id: "j1",
+    index: 1,
+    status: "assigned",
+    attempt: 1,
+    host: "h2",
+    gpu_index: 0,
+  })
+
+  const state = applyEvents(initialJobsState, {
+    type: "snapshot",
+    hosts: [],
+    jobs: [j1],
+    active_tasks: [t0, t1],
+  })
+
+  assert.deepEqual(activeHostsForJob(state, "j1"), ["h1", "h2"])
+  assert.deepEqual(
+    activeJobsForHost(state, "h1").map((j) => j.id),
+    ["j1"],
+  )
+  assert.equal(tasksForJob(state, "j1").length, 2)
 })

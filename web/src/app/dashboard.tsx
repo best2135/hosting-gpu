@@ -34,15 +34,16 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     return () => socket.current?.close()
   }, [])
 
-  // Snapshot carries jobs without their task assignments. Hydrate active jobs once so
-  // the Jobs list can show active hosts and busy HostCards can show which job they render.
+  // Snapshot hydrates active_tasks directly. Keep a fallback fetchJobDetail only
+  // when a running job has no tasks hydrated yet (e.g. absent/empty active_tasks).
   useEffect(() => {
     const jobs = state.jobs.jobs
     if (!jobs) return
     const controller = new AbortController()
     for (const job of jobs.values()) {
       if (job.status !== "running") continue
-      if (state.jobs.jobTasks.has(job.id) || hydratedRunningJobs.current.has(job.id)) continue
+      const hydratedTasks = state.jobs.jobTasks.get(job.id)
+      if ((hydratedTasks && hydratedTasks.size > 0) || hydratedRunningJobs.current.has(job.id)) continue
       hydratedRunningJobs.current.add(job.id)
       fetchJobDetail(job.id, controller.signal).then(
         (detail) => dispatch({ type: "job_detail_loaded", detail }),

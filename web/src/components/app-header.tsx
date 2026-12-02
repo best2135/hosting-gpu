@@ -31,6 +31,7 @@ export function AppHeader() {
 
   const hostsActive = pathname === "/" || pathname.startsWith("/hosts")
   const jobsActive = pathname.startsWith("/jobs")
+  const connectorsActive = pathname.startsWith("/connectors")
 
   let activeJobs = 0
   if (jobs.jobs) {
@@ -56,6 +57,7 @@ export function AppHeader() {
               </span>
             )}
           </NavLink>
+          <NavLink to="/connectors" active={connectorsActive}>Connectors</NavLink>
         </nav>
         <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
           <ConnectionPill connection={connection} stale={silent.size > 0} />
