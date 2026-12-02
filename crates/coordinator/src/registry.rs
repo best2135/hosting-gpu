@@ -303,14 +303,24 @@ impl Registry {
 
     /// Takes offline every host whose agent has not reported for `OFFLINE_AFTER_MS`.
     pub fn tick(&mut self, now: Now) -> Effects {
-        let stale: Vec<HostId> = self
+        self.go_offline_where(|online| online.silent_at(now))
+    }
+
+    /// Takes every host offline because the coordinator is stopping, which
+    /// writes each open minute and `last_seen` and closes every agent socket.
+    pub fn shutdown(&mut self) -> Effects {
+        self.go_offline_where(|_| true)
+    }
+
+    fn go_offline_where(&mut self, pred: impl Fn(&Online) -> bool) -> Effects {
+        let leaving: Vec<HostId> = self
             .hosts
             .iter()
-            .filter(|(_, e)| matches!(&e.presence, Presence::Online(o) if o.silent_at(now)))
+            .filter(|(_, e)| matches!(&e.presence, Presence::Online(o) if pred(o)))
             .map(|(id, _)| *id)
             .collect();
         let mut effects = Effects::default();
-        for id in stale {
+        for id in leaving {
             let more = self.go_offline(id);
             effects.events.extend(more.events);
             effects.writes.extend(more.writes);

@@ -161,8 +161,9 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
                     let text = serde_json::to_string(&msg).expect("serializable");
                     if socket.send(Message::Text(text.into())).await.is_err() { break }
                 }
-                // The registry dropped this connection after telemetry timed out.
-                None => { close(socket, "telemetry timed out").await; break }
+                // The registry dropped this connection: telemetry timed out,
+                // or the coordinator is stopping.
+                None => { close(socket, "coordinator ended the session").await; break }
             },
             msg = next_agent_message(&mut socket) => match msg {
                 Some(AgentMessage::Telemetry { sample }) => hub.telemetry(conn, sample).await,

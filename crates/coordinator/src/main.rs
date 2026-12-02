@@ -11,6 +11,7 @@ use anyhow::Context;
 use axum::{Router, middleware};
 use clap::Parser;
 use protocol::UserLogin;
+use tokio::signal::unix::{SignalKind, signal};
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
@@ -61,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     let identity = Identity::new(args.dev_user.map(UserLogin));
 
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let api = api::routes(hub, origins).layer(middleware::from_fn_with_state(
+    let api = api::routes(hub.clone(), origins).layer(middleware::from_fn_with_state(
         identity,
         identity::require_caller,
     ));
@@ -77,11 +78,19 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {listen}"))?;
     info!(%listen, db = args.db, "coordinator listening");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    // Open WebSockets never finish on their own, so stopping drops the server
+    // instead of waiting for connections to drain.
+    tokio::select! {
+        served = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        ) => served?,
+        _ = tokio::signal::ctrl_c() => info!("SIGINT, stopping"),
+        _ = sigterm.recv() => info!("SIGTERM, stopping"),
+    }
+    hub.shutdown().await;
+    info!("open minutes and last_seen written");
     Ok(())
 }
 

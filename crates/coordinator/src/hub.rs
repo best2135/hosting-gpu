@@ -76,6 +76,9 @@ enum Command {
     Subscribe {
         reply: oneshot::Sender<(BrowserEvent, broadcast::Receiver<BrowserEvent>)>,
     },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -107,11 +110,9 @@ impl Hub {
         answer.await.expect("registry task stopped")
     }
 
+    /// After `shutdown` the registry is gone, and a report sent to it is moot.
     async fn send(&self, command: Command) {
-        self.commands
-            .send(command)
-            .await
-            .expect("registry task stopped");
+        let _ = self.commands.send(command).await;
     }
 
     pub async fn hello(
@@ -160,6 +161,12 @@ impl Hub {
         .await
     }
 
+    /// Writes every open minute and `last_seen`, closes agent sockets, and
+    /// stops the registry.
+    pub async fn shutdown(&self) {
+        self.ask(|reply| Command::Shutdown { reply }).await
+    }
+
     /// A `Snapshot` and a receiver for every event after it.
     pub async fn subscribe(&self) -> (BrowserEvent, broadcast::Receiver<BrowserEvent>) {
         self.ask(|reply| Command::Subscribe { reply }).await
@@ -174,6 +181,11 @@ async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<
     loop {
         let effects = tokio::select! {
             command = commands.recv() => match command {
+                Some(Command::Shutdown { reply }) => {
+                    apply(&store, &registry.shutdown().writes).await;
+                    let _ = reply.send(());
+                    break;
+                }
                 Some(command) => handle(&mut registry, &store, &events, clock.now(), command).await,
                 None => break,
             },
@@ -265,6 +277,7 @@ async fn handle(
             let _ = reply.send((registry.snapshot(), events.subscribe()));
             Effects::default()
         }
+        Command::Shutdown { .. } => unreachable!("run handles shutdown"),
     }
 }
 
@@ -398,5 +411,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(minute, 50.0, 100)]
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_writes_the_open_minute_and_last_seen() {
+        let (hub, url) = start("shutdown").await;
+        let (conn, mut agent, result) = hello(&hub, alice(), host_id(1)).await;
+        result.unwrap();
+        let welcomed_at = hub.store.hosts().await.unwrap()[0].last_seen;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let minute = crate::rollup::minute_of(now_ms());
+        hub.telemetry(conn, sample(minute, 42.0, 7, vec![])).await;
+
+        hub.shutdown().await;
+
+        let reopened = Store::open(&url).await.unwrap();
+        assert!(reopened.hosts().await.unwrap()[0].last_seen > welcomed_at);
+        let history = reopened.history(host_id(1), 0).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|r| (r.minute, r.cpu_util_avg))
+                .collect::<Vec<_>>(),
+            vec![(minute, 42.0)]
+        );
+        agent.recv().await;
+        assert_eq!(agent.recv().await, None, "agent socket closed");
     }
 }
