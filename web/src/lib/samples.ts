@@ -129,6 +129,8 @@ export const sampleJobDetail: JobDetail = {
     error: null,
     started_at: index <= 1 ? 0 : null,
     finished_at: index === 0 ? 0 : null,
+    endpoint_url: null,
+    reclaim_deadline_at: null,
   })),
   artifacts: [],
 }

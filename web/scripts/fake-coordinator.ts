@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { IncomingMessage, ServerResponse } from "node:http"
@@ -28,7 +28,13 @@ import type { TaskId } from "../src/gen/TaskId.ts"
 import type { Telemetry } from "../src/gen/Telemetry.ts"
 import type { TelemetryRollup } from "../src/gen/TelemetryRollup.ts"
 import { chunkFrames, isSafeRelPath, parseFrames } from "../src/lib/frames.ts"
-import { hostMatchesWorkload, taskHasFrames, type HostMatchQuery } from "../src/lib/workloads.ts"
+import {
+  hostMatchesWorkload,
+  sessionRuntimeLabel,
+  taskHasFrames,
+  taskReservesWholeHost,
+  type HostMatchQuery,
+} from "../src/lib/workloads.ts"
 
 const second = 1_000
 const minute = 60 * second
@@ -611,29 +617,53 @@ function specToMatchQuery(spec: JobSpec): HostMatchQuery {
       return { engine: "unreal", engineVersion: spec.engine_version }
     case "unity":
       return { engine: "unity", engineVersion: spec.engine_version }
+    case "session":
+      return {
+        engine: "session",
+        useGpu: spec.use_gpu,
+        minVramBytes: spec.min_vram_bytes,
+        minCuda: spec.min_cuda,
+        wholeHost: spec.whole_host,
+      }
+    case "distributed":
+      return {
+        engine: "distributed",
+        useGpu: spec.use_gpu,
+        minVramBytes: spec.min_vram_bytes,
+        minCuda: spec.min_cuda,
+        wholeHost: spec.whole_host,
+      }
   }
 }
 
 function isWholeHostSpec(spec: JobSpec): boolean {
-  return (spec.engine === "command" || spec.engine === "container") && spec.whole_host
+  return (
+    (spec.engine === "command" ||
+      spec.engine === "container" ||
+      spec.engine === "session" ||
+      spec.engine === "distributed") &&
+    spec.whole_host
+  )
 }
 
-function findFreeSlot(simJob: SimulatedJob, simTask: SimulatedTask): { host: Host; gpuIndex: number } | null {
+function findFreeSlot(
+  simJob: SimulatedJob,
+  simTask: SimulatedTask,
+  excludedHosts?: ReadonlySet<HostId>,
+): { host: Host; gpuIndex: number } | null {
   const allowed = simJob.job.target_hosts.length > 0 ? new Set(simJob.job.target_hosts) : null
   const query = specToMatchQuery(simJob.job.spec)
   const wholeHost = isWholeHostSpec(simJob.job.spec)
 
   for (const { view: { host } } of states.values()) {
     if (host.status === "offline" || host.status === "paused") continue
+    if (excludedHosts?.has(host.id)) continue
     if (!hostMatchesWorkload(host, query)) continue
     if (allowed && !allowed.has(host.id)) continue
     if (simTask.task.failed_on.includes(host.id)) continue
 
     const activeOnHost = activeTasksOnHost(host.id)
-    if (activeOnHost.some((t) => {
-      const p = t.task.payload
-      return (p.engine === "command" || p.engine === "container") && p.whole_host
-    })) {
+    if (activeOnHost.some((t) => taskReservesWholeHost(t.task.payload))) {
       continue
     }
 
@@ -654,6 +684,21 @@ function findFreeSlot(simJob: SimulatedJob, simTask: SimulatedTask): { host: Hos
     }
   }
   return null
+}
+
+function findGangSlots(
+  simJob: SimulatedJob,
+  simTasks: readonly SimulatedTask[],
+): Array<{ host: Host; gpuIndex: number }> | null {
+  const chosen = new Set<HostId>()
+  const slots: Array<{ host: Host; gpuIndex: number }> = []
+  for (const simTask of simTasks) {
+    const slot = findFreeSlot(simJob, simTask, chosen)
+    if (!slot) return null
+    chosen.add(slot.host.id)
+    slots.push(slot)
+  }
+  return slots
 }
 
 function startupLogsForTask(task: Task, host: Host, gpuIndex: number): string[] {
@@ -685,60 +730,153 @@ function startupLogsForTask(task: Task, host: Host, gpuIndex: number): string[] 
         `unity | Starting Unity -batchmode on ${host.spec.hostname} (${payload.execute_method})`,
         `unity | Project: ${payload.project_dir}${payload.build_target ? ` | Target: ${payload.build_target}` : ""}`,
       ]
+    case "session":
+      return [
+        `session | Starting ${sessionRuntimeLabel(payload.runtime)} (${payload.image}) on ${host.spec.hostname} (${payload.use_gpu ? (payload.whole_host ? "all GPUs" : `GPU ${gpuIndex}: ${gpuName}`) : "CPU only"})`,
+        `session | Exposing port ${payload.port} via ${payload.base_path}/${payload.persist_workspace ? " (persistent /workspace)" : ""}`,
+      ]
+    case "distributed":
+      return [
+        `distributed | Starting Rank ${payload.node_rank}/${payload.world_size}${payload.node_rank === 0 ? " (Master)" : ""} (${payload.image}) on ${host.spec.hostname}`,
+        `distributed | MASTER_ADDR=${payload.master_addr} MASTER_PORT=${payload.master_port} WORLD_SIZE=${payload.world_size} NODE_RANK=${payload.node_rank}`,
+      ]
   }
+}
+
+function sessionEndpointUrl(task: Task): string | null {
+  if (task.payload.engine !== "session") return null
+  if (task.payload.runtime === "jupyter") {
+    return `/sessions/${task.id}/?token=${task.payload.auth_token}`
+  }
+  return `/sessions/${task.id}/`
+}
+
+function assignTaskToSlot(
+  simJob: SimulatedJob,
+  simTask: SimulatedTask,
+  slot: { host: Host; gpuIndex: number },
+  shouldBroadcast: boolean,
+) {
+  const { task } = simTask
+  task.attempt += 1
+  task.host = slot.host.id
+  task.gpu_index = slot.gpuIndex
+  task.status = "assigned"
+  task.frames_done = 0
+  task.frame_progress = 0
+  task.error = null
+  task.started_at = Date.now()
+  task.finished_at = null
+  task.endpoint_url = null
+  task.reclaim_deadline_at = null
+  simTask.logs = startupLogsForTask(task, slot.host, slot.gpuIndex)
+  simTask.pendingArtifacts = []
+
+  refreshHostBusyStatus(slot.host.id, shouldBroadcast)
+  if (shouldBroadcast) {
+    broadcast({ type: "task_upserted", task })
+    broadcast({ type: "task_log", task_id: task.id, lines: simTask.logs })
+  }
+  recomputeJob(simJob, shouldBroadcast)
+
+  const assignedAttempt = task.attempt
+  setTimeout(() => {
+    if (task.status !== "assigned" || task.attempt !== assignedAttempt) return
+    task.status = "running"
+    broadcast({ type: "task_upserted", task })
+    appendTaskLog(simTask, [`worker | Attempt ${task.attempt}/${task.max_attempts} started`])
+
+    if (task.payload.engine === "session") {
+      setTimeout(() => {
+        if (task.status !== "running" || task.attempt !== assignedAttempt) return
+        const url = sessionEndpointUrl(task)
+        if (!url) return
+        task.endpoint_url = url
+        broadcast({ type: "task_upserted", task })
+        appendTaskLog(simTask, [`session | Readiness probe succeeded — proxy available at ${url}`])
+      }, 1_200)
+    }
+  }, 350)
 }
 
 function scheduleTasks(shouldBroadcast = true) {
   for (const simJob of jobs.values()) {
     if (simJob.job.status !== "queued" && simJob.job.status !== "running") continue
+
+    // All-or-nothing gang scheduling for Multi-Node Distributed clusters
+    if (simJob.job.spec.engine === "distributed") {
+      const gangTasks = simJob.taskIds.map((id) => tasks.get(id)).filter((t): t is SimulatedTask => t !== undefined)
+      if (gangTasks.length === 0 || gangTasks.some((t) => t.task.status !== "queued")) continue
+      const slots = findGangSlots(simJob, gangTasks)
+      if (!slots) continue
+
+      const masterAddr = slots[0].host.spec.capabilities?.tailscale_ip ?? "127.0.0.1"
+      for (let i = 0; i < gangTasks.length; i += 1) {
+        const simTask = gangTasks[i]
+        if (simTask.task.payload.engine === "distributed") {
+          simTask.task.payload.master_addr = masterAddr
+        }
+        assignTaskToSlot(simJob, simTask, slots[i], shouldBroadcast)
+      }
+      continue
+    }
+
     for (const taskId of simJob.taskIds) {
       const simTask = tasks.get(taskId)
       if (!simTask || simTask.task.status !== "queued") continue
       const slot = findFreeSlot(simJob, simTask)
       if (!slot) continue
-
-      const { task } = simTask
-      task.attempt += 1
-      task.host = slot.host.id
-      task.gpu_index = slot.gpuIndex
-      task.status = "assigned"
-      task.frames_done = 0
-      task.frame_progress = 0
-      task.error = null
-      task.started_at = Date.now()
-      task.finished_at = null
-      simTask.logs = startupLogsForTask(task, slot.host, slot.gpuIndex)
-      simTask.pendingArtifacts = []
-
-      refreshHostBusyStatus(slot.host.id, shouldBroadcast)
-      if (shouldBroadcast) {
-        broadcast({ type: "task_upserted", task })
-        broadcast({ type: "task_log", task_id: task.id, lines: simTask.logs })
-      }
-      recomputeJob(simJob, shouldBroadcast)
-
-      const assignedAttempt = task.attempt
-      setTimeout(() => {
-        if (task.status !== "assigned" || task.attempt !== assignedAttempt) return
-        task.status = "running"
-        broadcast({ type: "task_upserted", task })
-        appendTaskLog(simTask, [`worker | Attempt ${task.attempt}/${task.max_attempts} started`])
-      }, 350)
+      assignTaskToSlot(simJob, simTask, slot, shouldBroadcast)
     }
   }
 }
 
-function requeueHostTasks(hostId: HostId) {
+function cancelDistributedSiblings(simJob: SimulatedJob, excludeTaskId: TaskId, reason: string) {
+  if (simJob.job.spec.engine !== "distributed") return
+  const touchedHosts = new Set<HostId>()
+  for (const tid of simJob.taskIds) {
+    if (tid === excludeTaskId) continue
+    const sibling = tasks.get(tid)
+    if (!sibling || isTerminalTask(sibling.task.status)) continue
+    if (sibling.task.host) touchedHosts.add(sibling.task.host)
+    sibling.task.status = "cancelled"
+    sibling.task.frame_progress = null
+    sibling.task.endpoint_url = null
+    sibling.task.reclaim_deadline_at = null
+    sibling.task.finished_at = Date.now()
+    appendTaskLog(sibling, [`distributed | Sibling rank terminated: ${reason}`])
+    broadcast({ type: "task_upserted", task: sibling.task })
+  }
+  for (const hid of touchedHosts) refreshHostBusyStatus(hid)
+}
+
+function isAiSoftReclaimWorkload(engine: Task["payload"]["engine"]): boolean {
+  return engine === "session" || engine === "container" || engine === "distributed"
+}
+
+function handleHostPaused(hostId: HostId) {
   const affectedJobs = new Set<SimulatedJob>()
+  const now = Date.now()
   for (const simTask of activeTasksOnHost(hostId)) {
     const { task } = simTask
+    if (isAiSoftReclaimWorkload(task.payload.engine)) {
+      if (task.reclaim_deadline_at == null) {
+        task.reclaim_deadline_at = now + 60 * second
+        appendTaskLog(simTask, [
+          "agent | Host owner paused machine — 60s soft-reclaim grace period started (save work to /workspace)",
+        ])
+        broadcast({ type: "task_upserted", task })
+      }
+      continue
+    }
     task.status = "queued"
     task.host = null
     task.gpu_index = null
     task.frames_done = 0
     task.frame_progress = null
+    task.reclaim_deadline_at = null
     simTask.pendingArtifacts = []
-    appendTaskLog(simTask, ["render | Host paused or went offline; task requeued with no retry penalty"])
+    appendTaskLog(simTask, ["render | Host paused; task requeued with no retry penalty"])
     broadcast({ type: "task_upserted", task })
     const simJob = jobs.get(task.job_id)
     if (simJob) affectedJobs.add(simJob)
@@ -747,15 +885,101 @@ function requeueHostTasks(hostId: HostId) {
   scheduleTasks()
 }
 
+function handleHostOffline(hostId: HostId) {
+  const affectedJobs = new Set<SimulatedJob>()
+  for (const simTask of activeTasksOnHost(hostId)) {
+    const { task } = simTask
+    const simJob = jobs.get(task.job_id)
+    if (task.payload.engine === "session" || task.payload.engine === "distributed") {
+      task.status = "cancelled"
+      task.frame_progress = null
+      task.endpoint_url = null
+      task.reclaim_deadline_at = null
+      task.finished_at = Date.now()
+      appendTaskLog(simTask, [`${task.payload.engine} | Host went offline; task terminated without requeue`])
+      broadcast({ type: "task_upserted", task })
+      if (simJob) {
+        if (task.payload.engine === "distributed") {
+          cancelDistributedSiblings(simJob, task.id, "peer host disconnected")
+        }
+        affectedJobs.add(simJob)
+      }
+      continue
+    }
+    task.status = "queued"
+    task.host = null
+    task.gpu_index = null
+    task.frames_done = 0
+    task.frame_progress = null
+    task.reclaim_deadline_at = null
+    simTask.pendingArtifacts = []
+    appendTaskLog(simTask, ["render | Host went offline; task requeued with no retry penalty"])
+    broadcast({ type: "task_upserted", task })
+    if (simJob) affectedJobs.add(simJob)
+  }
+  for (const simJob of affectedJobs) recomputeJob(simJob)
+  scheduleTasks()
+}
+
+function handleHostUnpaused(hostId: HostId) {
+  let stillBusy = false
+  for (const simTask of activeTasksOnHost(hostId)) {
+    stillBusy = true
+    if (simTask.task.reclaim_deadline_at != null) {
+      simTask.task.reclaim_deadline_at = null
+      appendTaskLog(simTask, ["agent | Host unpaused before deadline — soft reclaim cancelled"])
+      broadcast({ type: "task_upserted", task: simTask.task })
+    }
+  }
+  if (stillBusy) refreshHostBusyStatus(hostId)
+  scheduleTasks()
+}
+
 function tickJobs() {
+  const now = Date.now()
   for (const simJob of jobs.values()) {
     if (simJob.job.status !== "queued" && simJob.job.status !== "running") continue
     let changed = false
 
     for (const taskId of simJob.taskIds) {
       const simTask = tasks.get(taskId)
-      if (!simTask || simTask.task.status !== "running") continue
+      if (!simTask || (simTask.task.status !== "running" && simTask.task.status !== "assigned")) continue
       const { task } = simTask
+
+      // Complete expired 60s soft-reclaim grace periods
+      if (task.reclaim_deadline_at != null && now >= task.reclaim_deadline_at) {
+        const reclaimedHost = task.host
+        task.reclaim_deadline_at = null
+        task.endpoint_url = null
+        task.frame_progress = null
+        if (task.payload.engine === "session" || task.payload.engine === "distributed") {
+          task.status = "cancelled"
+          task.finished_at = now
+          appendTaskLog(simTask, ["agent | Soft-reclaim deadline reached — container terminated"])
+          broadcast({ type: "task_upserted", task })
+          if (task.payload.engine === "distributed") {
+            cancelDistributedSiblings(simJob, task.id, "rank reclaimed by host owner")
+          }
+          if (simJob.job.spec.engine === "session" || simJob.job.spec.engine === "distributed") {
+            simJob.job.status = "cancelled"
+            simJob.job.finished_at = now
+          }
+        } else {
+          task.status = "queued"
+          task.host = null
+          task.gpu_index = null
+          appendTaskLog(simTask, ["agent | Soft-reclaim deadline reached — container task requeued"])
+          broadcast({ type: "task_upserted", task })
+        }
+        if (reclaimedHost) refreshHostBusyStatus(reclaimedHost)
+        changed = true
+        continue
+      }
+
+      if (task.status !== "running") continue
+
+      // Interactive sessions stay alive until stopped or reclaimed
+      if (task.payload.engine === "session") continue
 
       if (!taskHasFrames(task.payload)) {
         const nextProgress = (task.frame_progress ?? 0) + 0.22
@@ -763,6 +987,7 @@ function tickJobs() {
           const finishedHost = task.host
           task.status = "succeeded"
           task.frame_progress = 1
+          task.reclaim_deadline_at = null
           task.finished_at = Date.now()
           const outArtifact =
             task.payload.engine === "unity"
@@ -771,11 +996,28 @@ function tickJobs() {
                   "out/build_report.json",
                   JSON.stringify({ method: task.payload.execute_method, target: task.payload.build_target, status: "ok", duration_s: 4.8 }, null, 2),
                 )
-              : makeTextArtifact(
-                  task.id,
-                  `out/task_${task.index}_result.json`,
-                  JSON.stringify({ engine: task.payload.engine, task_index: task.index, host: finishedHost, status: "ok" }, null, 2),
-                )
+              : task.payload.engine === "distributed"
+                ? makeTextArtifact(
+                    task.id,
+                    `out/rank_${task.payload.node_rank}_summary.json`,
+                    JSON.stringify(
+                      {
+                        node_rank: task.payload.node_rank,
+                        world_size: task.payload.world_size,
+                        master_addr: task.payload.master_addr,
+                        master_port: task.payload.master_port,
+                        host: finishedHost,
+                        status: "ok",
+                      },
+                      null,
+                      2,
+                    ),
+                  )
+                : makeTextArtifact(
+                    task.id,
+                    `out/task_${task.index}_result.json`,
+                    JSON.stringify({ engine: task.payload.engine, task_index: task.index, host: finishedHost, status: "ok" }, null, 2),
+                  )
           simJob.artifacts = sortedArtifacts([...simJob.artifacts, outArtifact])
           appendTaskLog(simTask, [
             `PROGRESS: 100`,
@@ -906,6 +1148,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 6, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 2_000, finished_at: createdAt + 95_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
@@ -928,6 +1171,7 @@ function seedInitialJobs() {
         status: "running", attempt: 1, max_attempts: 3, host: ember.id, gpu_index: 0,
         frames_done: 1, frame_progress: 0.25, failed_on: [], error: null,
         started_at: createdAt + 15_000, finished_at: null,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.3.2 on ${ember.spec.hostname} (GPU 0)`,
@@ -949,6 +1193,7 @@ function seedInitialJobs() {
         status: "running", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 0, frame_progress: 0.25, failed_on: [], error: null,
         started_at: createdAt + 100_000, finished_at: null,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
@@ -966,6 +1211,7 @@ function seedInitialJobs() {
         status: "queued", attempt: 0, max_attempts: 3, host: null, gpu_index: null,
         frames_done: 0, frame_progress: null, failed_on: [], error: null,
         started_at: null, finished_at: null,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1019,6 +1265,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: twinPeaks.id, gpu_index: 0,
         frames_done: 4, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 1_000, finished_at: createdAt + 75_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.5.1 on ${twinPeaks.spec.hostname} (GPU 0)`,
@@ -1037,6 +1284,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 2, max_attempts: 3, host: ember.id, gpu_index: 0,
         frames_done: 4, frame_progress: null, failed_on: [atlas.id], error: null,
         started_at: createdAt + 35_000, finished_at: createdAt + 110_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.3.2 on ${ember.spec.hostname} (GPU 0) (attempt 2/3)`,
@@ -1090,6 +1338,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 4, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 2_000, finished_at: createdAt + 140_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
@@ -1145,6 +1394,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 3, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 2_000, finished_at: createdAt + 42_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: ["render | Saved: 'out/frame_00001.png'", "render | Saved: 'out/frame_00002.png'", "render | Saved: 'out/frame_00003.png'"],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1156,6 +1406,7 @@ function seedInitialJobs() {
         status: "failed", attempt: 3, max_attempts: 3, host: twinPeaks.id, gpu_index: 0,
         frames_done: 0, frame_progress: null, failed_on: [atlas.id, ember.id, twinPeaks.id], error: err,
         started_at: createdAt + 80_000, finished_at: createdAt + 92_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: [
         `render | Starting Blender 4.5.1 on ${twinPeaks.spec.hostname} (GPU 0) (attempt 3/3)`,
@@ -1208,6 +1459,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: ember.id, gpu_index: 0,
         frames_done: 4, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 2_000, finished_at: createdAt + 60_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: ["render | Saved: 'out/frame_00001.png'", "render | Uploaded 4 output blobs. Task succeeded."],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1219,6 +1471,7 @@ function seedInitialJobs() {
         status: "cancelled", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 1, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 4_000, finished_at: createdAt + 65_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: ["render | Fra:5 Mem:3210.00M | Sample 64/64", "render | Cancelled by submitter"],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1270,6 +1523,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 0, frame_progress: 1, failed_on: [], error: null,
         started_at: createdAt + 1_000, finished_at: createdAt + 28_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: ["docker | Pulling pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime", "PROGRESS: 50", "PROGRESS: 100", "worker | Uploaded out/shard_0_metrics.json"],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1281,6 +1535,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: twinPeaks.id, gpu_index: 0,
         frames_done: 0, frame_progress: 1, failed_on: [], error: null,
         started_at: createdAt + 1_500, finished_at: createdAt + 33_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: ["docker | Running eval_shard.py (TASK_INDEX=1/2)", "PROGRESS: 50", "PROGRESS: 100", "worker | Uploaded out/shard_1_metrics.json"],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1324,6 +1579,7 @@ function seedInitialJobs() {
         status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 0, frame_progress: 1, failed_on: [], error: null,
         started_at: createdAt + 500, finished_at: createdAt + 4_000,
+        endpoint_url: null, reclaim_deadline_at: null,
       },
       logs: ["script | Running task 1/1 on atlas", "PROGRESS: 100", "worker | Uploaded out/gpu_report.csv"],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
@@ -1336,6 +1592,227 @@ function seedInitialJobs() {
       },
       taskIds: [t0Id],
       artifacts: [csv],
+      seed,
+    })
+  }
+
+  // 8. Active Interactive GPU Session (JupyterLab PyTorch GPU ready on twin-peaks)
+  {
+    const jobId = "00000000-0000-4000-8000-000000000108"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 9 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000180"
+    const authToken = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    const sessionHost = twinPeaks
+    const spec: JobSpec = {
+      engine: "session",
+      runtime: "jupyter",
+      image: "quay.io/jupyter/pytorch-notebook:cuda12-latest",
+      command: [],
+      env: [],
+      port: 8888,
+      persist_workspace: true,
+      use_gpu: true,
+      min_vram_bytes: 8 * GiB,
+      min_cuda: "12.0",
+      whole_host: false,
+    }
+    const endpointUrl = `/sessions/${t0Id}/?token=${authToken}`
+    tasks.set(t0Id, {
+      task: {
+        id: t0Id,
+        job_id: jobId,
+        index: 0,
+        payload: {
+          engine: "session",
+          runtime: spec.runtime,
+          image: spec.image,
+          command: [],
+          env: [],
+          port: spec.port,
+          persist_workspace: spec.persist_workspace,
+          owner: me.login,
+          base_path: `/sessions/${t0Id}`,
+          auth_token: authToken,
+          use_gpu: true,
+          whole_host: false,
+        },
+        status: "running",
+        attempt: 1,
+        max_attempts: 1,
+        host: sessionHost.id,
+        gpu_index: 0,
+        frames_done: 0,
+        frame_progress: null,
+        failed_on: [],
+        error: null,
+        started_at: createdAt + 1_500,
+        finished_at: null,
+        endpoint_url: endpointUrl,
+        reclaim_deadline_at: null,
+      },
+      logs: [
+        `session | Starting JupyterLab (${spec.image}) on ${sessionHost.spec.hostname} (GPU 0)`,
+        `session | Exposing port 8888 via /sessions/${t0Id}/ (persistent /workspace)`,
+        `session | Readiness probe succeeded — proxy available at ${endpointUrl}`,
+      ],
+      failOnce: false,
+      pendingArtifacts: [],
+      jobSeed: seed,
+    })
+    jobs.set(jobId, {
+      job: {
+        id: jobId,
+        name: "JupyterLab PyTorch GPU",
+        submitter: me.login,
+        spec,
+        target_hosts: [],
+        status: "running",
+        tasks_total: 1,
+        tasks_succeeded: 0,
+        frames_total: 0,
+        frames_done: 0,
+        error: null,
+        created_at: createdAt,
+        finished_at: null,
+      },
+      taskIds: [t0Id],
+      artifacts: [],
+      seed,
+    })
+    refreshHostBusyStatus(sessionHost.id, false)
+  }
+
+  // 9. Succeeded Multi-Node Distributed Cluster job (2-node PyTorch DDP gang)
+  {
+    const jobId = "00000000-0000-4000-8000-000000000109"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 26 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000190"
+    const t1Id = "00000000-0000-4000-9000-000000000191"
+    const masterAddr = atlas.spec.capabilities?.tailscale_ip ?? "100.64.0.11"
+    const spec: JobSpec = {
+      engine: "distributed",
+      image: "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+      command: ["sh", "-c", "torchrun --nnodes=$WORLD_SIZE --node_rank=$NODE_RANK /work/train_ddp.py"],
+      env: [{ key: "NCCL_DEBUG", value: "INFO" }],
+      nodes: 2,
+      master_port: 29500,
+      use_gpu: true,
+      min_vram_bytes: 16 * GiB,
+      min_cuda: "12.0",
+      whole_host: true,
+    }
+    const r0Art = makeTextArtifact(
+      t0Id,
+      "out/rank_0_summary.json",
+      JSON.stringify({ node_rank: 0, world_size: 2, master_addr: masterAddr, master_port: 29500, loss: 0.142 }, null, 2),
+    )
+    const r1Art = makeTextArtifact(
+      t1Id,
+      "out/rank_1_summary.json",
+      JSON.stringify({ node_rank: 1, world_size: 2, master_addr: masterAddr, master_port: 29500, loss: 0.145 }, null, 2),
+    )
+    tasks.set(t0Id, {
+      task: {
+        id: t0Id,
+        job_id: jobId,
+        index: 0,
+        payload: {
+          engine: "distributed",
+          image: spec.image,
+          command: spec.command,
+          env: spec.env,
+          node_rank: 0,
+          world_size: 2,
+          master_addr: masterAddr,
+          master_port: spec.master_port,
+          use_gpu: true,
+          whole_host: true,
+        },
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        host: atlas.id,
+        gpu_index: 0,
+        frames_done: 0,
+        frame_progress: 1,
+        failed_on: [],
+        error: null,
+        started_at: createdAt + 1_000,
+        finished_at: createdAt + 48_000,
+        endpoint_url: null,
+        reclaim_deadline_at: null,
+      },
+      logs: [
+        `distributed | Starting Rank 0/2 (Master) (${spec.image}) on ${atlas.spec.hostname}`,
+        `distributed | MASTER_ADDR=${masterAddr} MASTER_PORT=29500 WORLD_SIZE=2 NODE_RANK=0`,
+        "PROGRESS: 100",
+        "worker | Uploaded out/rank_0_summary.json. Task succeeded.",
+      ],
+      failOnce: false,
+      pendingArtifacts: [],
+      jobSeed: seed,
+    })
+    tasks.set(t1Id, {
+      task: {
+        id: t1Id,
+        job_id: jobId,
+        index: 1,
+        payload: {
+          engine: "distributed",
+          image: spec.image,
+          command: spec.command,
+          env: spec.env,
+          node_rank: 1,
+          world_size: 2,
+          master_addr: masterAddr,
+          master_port: spec.master_port,
+          use_gpu: true,
+          whole_host: true,
+        },
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        host: twinPeaks.id,
+        gpu_index: 0,
+        frames_done: 0,
+        frame_progress: 1,
+        failed_on: [],
+        error: null,
+        started_at: createdAt + 1_000,
+        finished_at: createdAt + 49_000,
+        endpoint_url: null,
+        reclaim_deadline_at: null,
+      },
+      logs: [
+        `distributed | Starting Rank 1/2 (${spec.image}) on ${twinPeaks.spec.hostname}`,
+        `distributed | MASTER_ADDR=${masterAddr} MASTER_PORT=29500 WORLD_SIZE=2 NODE_RANK=1`,
+        "PROGRESS: 100",
+        "worker | Uploaded out/rank_1_summary.json. Task succeeded.",
+      ],
+      failOnce: false,
+      pendingArtifacts: [],
+      jobSeed: seed,
+    })
+    jobs.set(jobId, {
+      job: {
+        id: jobId,
+        name: "PyTorch DDP 2-Node Run",
+        submitter: me.login,
+        spec,
+        target_hosts: [],
+        status: "succeeded",
+        tasks_total: 2,
+        tasks_succeeded: 2,
+        frames_total: 0,
+        frames_done: 0,
+        error: null,
+        created_at: createdAt,
+        finished_at: createdAt + 49_000,
+      },
+      taskIds: [t0Id, t1Id],
+      artifacts: sortedArtifacts([r0Art, r1Art]),
       seed,
     })
   }
@@ -1478,8 +1955,60 @@ function setStatus(host: Host, status: Host["status"]) {
   host.status = status
   host.last_seen = Date.now()
   broadcast({ type: "host_upserted", host })
-  if (status === "paused" || status === "offline") requeueHostTasks(host.id)
-  if (status === "idle") scheduleTasks()
+  if (status === "paused") handleHostPaused(host.id)
+  else if (status === "offline") handleHostOffline(host.id)
+  else if (status === "idle") handleHostUnpaused(host.id)
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+function renderFakeSessionHtml(job: Job, task: Task, restPath: string): string {
+  const payload = task.payload.engine === "session" ? task.payload : null
+  const runtime = payload ? sessionRuntimeLabel(payload.runtime) : "Session"
+  const hostName = task.host ? (states.get(task.host)?.view.host.spec.hostname ?? task.host) : "unassigned"
+  const reclaimNote =
+    task.reclaim_deadline_at != null
+      ? `<p style="padding:12px 14px;border-radius:8px;background:#78350f;color:#fef3c7;font-weight:600;">Host owner is reclaiming this GPU — save your work to /workspace!</p>`
+      : ""
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(job.name)} · ${escapeHtml(runtime)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #09090b; color: #f4f4f5; margin: 0; padding: 32px; }
+    .card { max-width: 680px; margin: 0 auto; background: #18181b; border: 1px solid #27272a; border-radius: 14px; padding: 24px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; background: #134e4a; color: #99f6e4; font-size: 12px; font-weight: 600; }
+    code { background: #27272a; padding: 2px 6px; border-radius: 6px; font-size: 13px; }
+    dl { display: grid; grid-template-columns: 160px 1fr; gap: 8px 16px; margin-top: 20px; font-size: 14px; }
+    dt { color: #a1a1aa; }
+    dd { margin: 0; font-family: ui-monospace, SFMono-Regular, monospace; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">${escapeHtml(runtime)} · Fake Reverse Proxy</span>
+    <h1 style="margin:12px 0 6px;font-size:22px;">${escapeHtml(job.name)}</h1>
+    <p style="margin:0;color:#a1a1aa;font-size:14px;">Simulated coordinator proxy endpoint at <code>/sessions/${escapeHtml(task.id)}/${escapeHtml(restPath)}</code>.</p>
+    ${reclaimNote}
+    <dl>
+      <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd>
+      <dt>Host</dt><dd>${escapeHtml(hostName)}</dd>
+      <dt>Image</dt><dd>${escapeHtml(payload?.image ?? "—")}</dd>
+      <dt>Container Port</dt><dd>${payload?.port ?? 0}</dd>
+      <dt>Workspace</dt><dd>${payload?.persist_workspace ? "/workspace (persistent)" : "ephemeral"}</dd>
+      <dt>Owner</dt><dd>${escapeHtml(payload?.owner ?? job.submitter)}</dd>
+    </dl>
+  </div>
+</body>
+</html>`
 }
 
 const address = `http://127.0.0.1:${port}`
@@ -1489,9 +2018,29 @@ const server = createServer(async (request, response) => {
   if (url === null) return json(response, 400, { error: "Invalid URL" })
 
   const { pathname, searchParams } = url
-  if (options.anonymous && pathname.startsWith("/api/")) {
+  if (options.anonymous && (pathname.startsWith("/api/") || pathname.startsWith("/sessions/"))) {
     return text(response, 401, "caller is not a known tailnet user")
   }
+
+  // Simulated Interactive Session reverse proxy (/sessions/{task_id} and /sessions/{task_id}/*)
+  const sessionRoute = /^\/sessions\/([^/]+)(?:\/(.*))?$/.exec(pathname)
+  if (sessionRoute) {
+    const [, taskId, rest = ""] = sessionRoute
+    const simTask = tasks.get(taskId)
+    if (!simTask || simTask.task.payload.engine !== "session") {
+      return text(response, 404, "interactive session not found")
+    }
+    if (!simTask.task.endpoint_url || (simTask.task.status !== "running" && simTask.task.status !== "assigned")) {
+      return text(response, 503, "interactive session container is not ready")
+    }
+    const simJob = jobs.get(simTask.task.job_id)
+    if (!simJob) return text(response, 404, "job not found")
+    const html = renderFakeSessionHtml(simJob.job, simTask.task, rest)
+    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+    response.end(html)
+    return
+  }
+
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 
@@ -1559,8 +2108,14 @@ const server = createServer(async (request, response) => {
     const taskIds: TaskId[] = []
     let framesTotal = 0
 
-    const pushTask = (index: number, payload: Task["payload"], failOnce = false) => {
-      const taskId = randomUUID()
+    const pushTask = (
+      index: number,
+      payload: Task["payload"],
+      failOnce = false,
+      maxAttempts = 3,
+      forcedTaskId?: TaskId,
+    ) => {
+      const taskId = forcedTaskId ?? randomUUID()
       taskIds.push(taskId)
       tasks.set(taskId, {
         task: {
@@ -1570,7 +2125,7 @@ const server = createServer(async (request, response) => {
           payload,
           status: "queued",
           attempt: 0,
-          max_attempts: 3,
+          max_attempts: maxAttempts,
           host: null,
           gpu_index: null,
           frames_done: 0,
@@ -1579,6 +2134,8 @@ const server = createServer(async (request, response) => {
           error: null,
           started_at: null,
           finished_at: null,
+          endpoint_url: null,
+          reclaim_deadline_at: null,
         },
         logs: [],
         failOnce,
@@ -1716,6 +2273,66 @@ const server = createServer(async (request, response) => {
         break
       }
 
+      case "session": {
+        if (!spec.image.trim() || /\s/.test(spec.image)) return text(response, 400, "invalid session image")
+        if (!Number.isInteger(spec.port) || spec.port < 1 || spec.port > 65535) {
+          return text(response, 400, "port must be between 1 and 65535")
+        }
+        const taskId = randomUUID()
+        const authToken = randomBytes(32).toString("hex")
+        pushTask(
+          0,
+          {
+            engine: "session",
+            runtime: spec.runtime,
+            image: spec.image,
+            command: spec.command ?? [],
+            env: spec.env ?? [],
+            port: spec.port,
+            persist_workspace: Boolean(spec.persist_workspace),
+            owner: me.login,
+            base_path: `/sessions/${taskId}`,
+            auth_token: authToken,
+            use_gpu: Boolean(spec.use_gpu),
+            whole_host: Boolean(spec.whole_host),
+          },
+          false,
+          1,
+          taskId,
+        )
+        break
+      }
+
+      case "distributed": {
+        if (!spec.image.trim() || /\s/.test(spec.image)) return text(response, 400, "invalid distributed image")
+        if (!Number.isInteger(spec.nodes) || spec.nodes < 1 || spec.nodes > 64) {
+          return text(response, 400, "nodes must be between 1 and 64")
+        }
+        if (!Number.isInteger(spec.master_port) || spec.master_port < 1 || spec.master_port > 65535) {
+          return text(response, 400, "master_port must be between 1 and 65535")
+        }
+        for (let i = 0; i < spec.nodes; i += 1) {
+          pushTask(
+            i,
+            {
+              engine: "distributed",
+              image: spec.image,
+              command: spec.command ?? [],
+              env: spec.env ?? [],
+              node_rank: i,
+              world_size: spec.nodes,
+              master_addr: "",
+              master_port: spec.master_port,
+              use_gpu: Boolean(spec.use_gpu),
+              whole_host: Boolean(spec.whole_host),
+            },
+            false,
+            1,
+          )
+        }
+        break
+      }
+
       default:
         return text(response, 400, "unsupported engine")
     }
@@ -1772,6 +2389,8 @@ const server = createServer(async (request, response) => {
           if (simTask.task.host) touchedHosts.add(simTask.task.host)
           simTask.task.status = "cancelled"
           simTask.task.frame_progress = null
+          simTask.task.endpoint_url = null
+          simTask.task.reclaim_deadline_at = null
           simTask.task.finished_at = Date.now()
           appendTaskLog(simTask, ["render | Cancelled by submitter"])
           broadcast({ type: "task_upserted", task: simTask.task })

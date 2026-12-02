@@ -3,8 +3,10 @@ import { Fragment, useMemo } from "react"
 import { Link } from "react-router"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
+import { ActiveSessionsSection } from "@/components/active-sessions"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { JobStatusBadge } from "@/components/job-status-badge"
+import { ReclaimCountdownBanner } from "@/components/reclaim-banner"
 import { WorkloadBadge } from "@/components/workload-badge"
 import { buttonVariants } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
@@ -16,7 +18,7 @@ import { activeHostsForJob, sortedJobs, tasksForJob } from "@/lib/jobs-store"
 import { sampleJobs } from "@/lib/samples"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
-import { jobProgress, jobSpecSummaryParts, WORKLOAD_META } from "@/lib/workloads"
+import { earliestReclaimDeadline, jobProgress, jobSpecSummaryParts, WORKLOAD_META } from "@/lib/workloads"
 
 function JobAge({ at }: { at: number }) {
   const now = useNow(15_000)
@@ -71,6 +73,7 @@ function JobRow({ job }: { job: Job }) {
   const specParts = useMemo(() => jobSpecSummaryParts(job.spec), [job.spec])
   const meta = WORKLOAD_META[job.spec.engine]
   const duration = job.finished_at != null ? formatDuration(job.finished_at - job.created_at) : null
+  const reclaimDeadline = useMemo(() => earliestReclaimDeadline(jobTasks), [jobTasks])
 
   return (
     <Link
@@ -163,6 +166,10 @@ function JobRow({ job }: { job: Job }) {
           </span>
         )}
       </div>
+
+      {reclaimDeadline != null && (
+        <ReclaimCountdownBanner deadlineAt={reclaimDeadline} />
+      )}
     </Link>
   )
 }
@@ -176,7 +183,7 @@ function EmptyState() {
       <div className="space-y-2">
         <h1 className="text-2xl font-semibold tracking-tight">No jobs yet</h1>
         <p className="text-sm text-balance text-muted-foreground">
-          Launch Blender renders, distributed scripts, Docker AI containers, UE5 MRQ, or Unity builds across your online GPU hosts.
+          Launch Blender renders, interactive GPU sessions, multi-node clusters, scripts, Docker AI containers, UE5 MRQ, or Unity builds across your online GPU hosts.
         </p>
       </div>
       <Link to="/jobs/new" className={buttonVariants({ size: "lg" })}>
@@ -200,6 +207,7 @@ function JobsList({ jobs }: { jobs: Job[] }) {
           New job
         </Link>
       </div>
+      <ActiveSessionsSection />
       <div className="flex flex-col gap-3">
         {jobs.map((job) => (
           <JobRow key={job.id} job={job} />
