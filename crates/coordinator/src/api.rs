@@ -1,0 +1,227 @@
+//! HTTP and WebSocket routes under `/api`.
+
+use std::time::Duration;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{
+        Path, Query, State, WebSocketUpgrade,
+        ws::{CloseFrame, Message, Utf8Bytes, WebSocket},
+    },
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use protocol::{AgentMessage, BrowserEvent, HostId, Me, TelemetryRollup};
+use serde::Deserialize;
+use tokio::sync::{broadcast::error::RecvError, mpsc};
+use tracing::{info, warn};
+
+use crate::{
+    hub::{Hub, now_ms},
+    registry::{Hello, HelloError, PauseError},
+    rollup::{MINUTE_MS, minute_of},
+};
+
+const MAX_HISTORY_MINUTES: i64 = 10_080;
+
+pub fn routes(hub: Hub) -> Router {
+    Router::new()
+        .route("/me", get(me))
+        .route("/hosts", get(hosts))
+        .route("/hosts/{id}/history", get(history))
+        .route("/hosts/{id}/pause", post(pause))
+        .route("/agent", get(agent_socket))
+        .route("/events", get(browser_socket))
+        .with_state(hub)
+}
+
+async fn me(Extension(me): Extension<Me>) -> Json<Me> {
+    Json(me)
+}
+
+async fn hosts(State(hub): State<Hub>) -> impl IntoResponse {
+    Json(hub.hosts().await)
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    minutes: Option<i64>,
+}
+
+async fn history(
+    State(hub): State<Hub>,
+    Path(id): Path<HostId>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<Vec<TelemetryRollup>>, Response> {
+    let minutes = q.minutes.unwrap_or(60).clamp(1, MAX_HISTORY_MINUTES);
+    let internal =
+        |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+    if !hub.store.host_exists(id).await.map_err(internal)? {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let since = minute_of(now_ms()) - minutes * MINUTE_MS;
+    Ok(Json(hub.store.history(id, since).await.map_err(internal)?))
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    paused: bool,
+}
+
+async fn pause(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<HostId>,
+    Json(body): Json<PauseBody>,
+) -> StatusCode {
+    match hub.pause(id, me.login, body.paused).await {
+        Ok(()) => StatusCode::ACCEPTED,
+        Err(PauseError::UnknownHost) => StatusCode::NOT_FOUND,
+        Err(PauseError::NotOwner) => StatusCode::FORBIDDEN,
+        Err(PauseError::Offline) => StatusCode::CONFLICT,
+    }
+}
+
+async fn agent_socket(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |socket| agent_session(hub, me, socket))
+}
+
+async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
+    let hello = match tokio::time::timeout(Duration::from_secs(10), next_agent_message(&mut socket))
+        .await
+    {
+        Ok(Some(AgentMessage::Hello {
+            host_id,
+            spec,
+            paused,
+        })) => Hello {
+            owner: me.login.clone(),
+            host_id,
+            spec,
+            paused,
+        },
+        _ => return close(socket, "expected hello").await,
+    };
+    let (host_id, hostname) = (hello.host_id, hello.spec.hostname.clone());
+    let conn = hub.new_conn();
+    let (tx, mut outbox) = mpsc::unbounded_channel();
+    match hub.hello(conn, hello, tx).await {
+        Ok(()) => {}
+        Err(HelloError::OwnedBy(owner)) => {
+            warn!(
+                %hostname,
+                caller = me.login.0,
+                owner = owner.0,
+                "rejected hello for a host owned by someone else"
+            );
+            return close(socket, &format!("host is owned by {}", owner.0)).await;
+        }
+        Err(HelloError::AlreadyConnected) => {
+            warn!(
+                %hostname,
+                host = %host_id.0,
+                caller = me.login.0,
+                "rejected hello because host is already connected"
+            );
+            return close(socket, "host is already connected").await;
+        }
+    }
+    info!(%hostname, host = %host_id.0, owner = me.login.0, "agent connected");
+    loop {
+        tokio::select! {
+            out = outbox.recv() => match out {
+                Some(msg) => {
+                    let text = serde_json::to_string(&msg).expect("serializable");
+                    if socket.send(Message::Text(text.into())).await.is_err() { break }
+                }
+                // The registry dropped this connection after telemetry timed out.
+                None => { close(socket, "telemetry timed out").await; break }
+            },
+            msg = next_agent_message(&mut socket) => match msg {
+                Some(AgentMessage::Telemetry { sample }) => hub.telemetry(conn, sample).await,
+                Some(AgentMessage::PausedChanged { paused }) => hub.paused_changed(conn, paused).await,
+                Some(AgentMessage::Hello { .. }) => warn!(%hostname, "ignoring a second hello"),
+                None => break,
+            },
+        }
+    }
+    hub.disconnected(conn).await;
+    info!(%hostname, "agent disconnected");
+}
+
+/// The next parsed message, skipping control and malformed frames. `None` when
+/// the socket ends. After a Close frame the next read flushes our Close reply.
+async fn next_agent_message(socket: &mut WebSocket) -> Option<AgentMessage> {
+    loop {
+        if let Message::Text(text) = socket.recv().await?.ok()? {
+            match serde_json::from_str(&text) {
+                Ok(msg) => return Some(msg),
+                Err(e) => warn!("malformed agent message: {e}"),
+            }
+        }
+    }
+}
+
+async fn close(mut socket: WebSocket, reason: &str) {
+    let bounded = truncate_utf8(reason, 123);
+    let frame = CloseFrame {
+        code: 1008,
+        reason: Utf8Bytes::from(bounded),
+    };
+    let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+async fn browser_socket(State(hub): State<Hub>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| browser_session(hub, socket))
+}
+
+async fn browser_session(hub: Hub, mut socket: WebSocket) {
+    let (snapshot, mut events) = hub.subscribe().await;
+    if send_event(&mut socket, &snapshot).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(_)) => {
+                        let (snapshot, fresh) = hub.subscribe().await;
+                        events = fresh;
+                        snapshot
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                if send_event(&mut socket, &event).await.is_err() { break }
+            }
+            msg = socket.recv() => match msg {
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            },
+        }
+    }
+}
+
+async fn send_event(socket: &mut WebSocket, event: &BrowserEvent) -> Result<(), axum::Error> {
+    socket
+        .send(Message::Text(
+            serde_json::to_string(event).expect("serializable").into(),
+        ))
+        .await
+}
