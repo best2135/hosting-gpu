@@ -4,15 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use protocol::{
-    BrowserEvent, CoordinatorMessage, Engine, Host, HostId, HostSpec, HostStatus, HostWithRecent,
-    Job, JobId, JobStatus, OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskStatus, Telemetry,
-    UnixMs, UserLogin,
+    BrowserEvent, CoordinatorMessage, Engine, GpuSpec, Host, HostId, HostSpec, HostStatus,
+    HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, TaskAssignment, TaskId,
+    TaskOutcome, TaskStatus, Telemetry, UnixMs, UserLogin,
 };
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::warn;
 
 use crate::{
-    jobs::{JobChange, JobKey, Jobs, RenderJob, TaskUpdate, live, progress, requeue},
+    jobs::{
+        JobChange, JobKey, Jobs, RenderJob, TaskUpdate, cuda_version, live, progress, requeue,
+        whole_host,
+    },
     rollup::MinuteFold,
 };
 
@@ -206,6 +209,7 @@ impl Registry {
         BrowserEvent::Snapshot {
             hosts: self.hosts(),
             jobs,
+            active_tasks: self.jobs.active_tasks().cloned().collect(),
         }
     }
 
@@ -504,6 +508,7 @@ impl Registry {
     pub fn schedule(&mut self, now: UnixMs) -> (Effects, Vec<Dispatch>) {
         self.flush_cancels();
         let mut free = Vec::new();
+        let mut idle = BTreeSet::new();
         for (&host, entry) in &self.hosts {
             let Presence::Online(online) = &entry.presence else {
                 continue;
@@ -511,48 +516,80 @@ impl Registry {
             if online.paused
                 || online.agent.is_closed()
                 || online.agent.capacity() == 0
-                || !entry
-                    .spec
-                    .engines
-                    .iter()
-                    .any(|install| install.engine == Engine::Blender)
+                || self.jobs.host_reserved(host)
             {
                 continue;
             }
-            let indices: BTreeSet<_> = entry.spec.gpus.iter().map(|gpu| gpu.index).collect();
-            for gpu in indices {
-                if !self.jobs.occupied(host, gpu) {
-                    free.push((host, gpu, &online.agent));
+            if !self.busy(host) {
+                idle.insert(host);
+            }
+            let mut seen = BTreeSet::new();
+            for gpu in &entry.spec.gpus {
+                if seen.insert(gpu.index) && !self.jobs.occupied(host, gpu.index) {
+                    free.push((host, gpu.index, Some(gpu), &online.agent));
                 }
             }
+            if entry.spec.gpus.is_empty() && !self.jobs.occupied(host, 0) {
+                free.push((host, 0, None, &online.agent));
+            }
         }
+        free.sort_unstable_by_key(|&(host, index, _, _)| (host, index));
+
         let mut reservations = Vec::new();
         for entry in self.jobs.entries.values() {
             if free.is_empty() {
                 break;
             }
-            let eligible = |host: &HostId| {
-                entry.job.target_hosts.is_empty() || entry.job.target_hosts.contains(host)
-            };
-            if !free.iter().any(|(host, _, _)| eligible(host)) {
+            let spec = &entry.job.spec;
+            let reserve_host = whole_host(spec);
+            let mut eligible: BTreeSet<_> = free
+                .iter()
+                .filter(|(host, _, gpu, _)| {
+                    if !entry.job.target_hosts.is_empty() && !entry.job.target_hosts.contains(host)
+                    {
+                        return false;
+                    }
+                    let host_spec = &self.hosts[host].spec;
+                    if reserve_host {
+                        idle.contains(host)
+                            && gpu.is_some()
+                            && host_spec
+                                .gpus
+                                .iter()
+                                .all(|gpu| eligible_slot(spec, host_spec, Some(gpu)))
+                    } else {
+                        eligible_slot(spec, host_spec, *gpu)
+                    }
+                })
+                .map(|&(host, index, _, _)| (host, index))
+                .collect();
+            if eligible.is_empty() {
                 continue;
             }
 
             for task in entry.queued() {
-                while let Some(index) = free
-                    .iter()
-                    .position(|(host, _, _)| eligible(host) && !task.failed_on.contains(host))
-                {
-                    let (host, gpu, tx) = free.swap_remove(index);
+                while let Some(index) = free.iter().position(|(host, gpu, _, _)| {
+                    eligible.contains(&(*host, *gpu)) && !task.failed_on.contains(host)
+                }) {
+                    let (host, gpu, _, tx) = free.swap_remove(index);
+                    eligible.remove(&(host, gpu));
                     match tx.clone().try_reserve_owned() {
                         Ok(permit) => {
                             reservations.push((task.id, host, gpu, permit));
+                            idle.remove(&host);
+                            if reserve_host {
+                                free.retain(|(other, _, _, _)| *other != host);
+                                eligible.retain(|(other, _)| *other != host);
+                            }
                             break;
                         }
-                        Err(_) => free.retain(|(other, _, _)| *other != host),
+                        Err(_) => {
+                            free.retain(|(other, _, _, _)| *other != host);
+                            eligible.retain(|(other, _)| *other != host);
+                        }
                     }
                 }
-                if free.is_empty() {
+                if eligible.is_empty() {
                     break;
                 }
             }
@@ -733,6 +770,56 @@ impl Registry {
     }
 }
 
+fn eligible_slot(spec: &JobSpec, host: &HostSpec, gpu: Option<&GpuSpec>) -> bool {
+    let installed = |engine, version: Option<&str>| {
+        gpu.is_some()
+            && host.engines.iter().any(|install| {
+                install.engine == engine && version.is_none_or(|v| install.version.starts_with(v))
+            })
+    };
+    let (min_vram_bytes, min_cuda, gpu_required) = match spec {
+        JobSpec::Blender { .. } => return installed(Engine::Blender, None),
+        JobSpec::Unreal { engine_version, .. } => {
+            return installed(Engine::Unreal, engine_version.as_deref());
+        }
+        JobSpec::Unity { engine_version, .. } => {
+            return installed(Engine::Unity, engine_version.as_deref());
+        }
+        JobSpec::Command {
+            min_vram_bytes,
+            min_cuda,
+            whole_host,
+            ..
+        } => (*min_vram_bytes, min_cuda, *whole_host),
+        JobSpec::Container {
+            min_vram_bytes,
+            min_cuda,
+            use_gpu,
+            whole_host,
+            ..
+        } => {
+            if !host.capabilities.docker || (*use_gpu && !host.capabilities.docker_gpu) {
+                return false;
+            }
+            (*min_vram_bytes, min_cuda, *use_gpu || *whole_host)
+        }
+    };
+    match gpu {
+        None => !gpu_required && min_vram_bytes == 0 && min_cuda.is_none(),
+        Some(gpu) => {
+            gpu.vram_bytes >= min_vram_bytes
+                && min_cuda.as_deref().is_none_or(|required| {
+                    cuda_version(required).is_some_and(|required| {
+                        gpu.cuda_version
+                            .as_deref()
+                            .and_then(cuda_version)
+                            .is_some_and(|installed| installed >= required)
+                    })
+                })
+        }
+    }
+}
+
 fn upserted(id: HostId, entry: &Entry) -> Effects {
     let host = entry.host(id, false);
     Effects {
@@ -744,7 +831,7 @@ fn upserted(id: HostId, entry: &Entry) -> Effects {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use protocol::{CpuSpec, GpuSpec, GpuVendor};
+    use protocol::{CpuSpec, GpuVendor};
     use tokio::sync::mpsc::{Receiver, channel, error::TryRecvError};
     use uuid::Uuid;
 
@@ -774,6 +861,7 @@ pub(crate) mod tests {
             disks: vec![],
             gpus: vec![],
             engines: vec![],
+            capabilities: Default::default(),
         }
     }
 
