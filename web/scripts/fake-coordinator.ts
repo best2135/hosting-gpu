@@ -390,8 +390,11 @@ const server = createServer(async (request, response) => {
       const paused = await readPaused(request)
       if (paused === undefined) return json(response, 400, { error: "Expected a boolean paused field" })
       if (host.status === "offline") return json(response, 409, { error: "Host is offline" })
-      setStatus(host, paused ? "paused" : "idle")
-      response.writeHead(204).end()
+      // Like the real coordinator: 202 once the agent is asked, the status change when it confirms.
+      setTimeout(() => {
+        if (host.status !== "offline") setStatus(host, paused ? "paused" : "idle")
+      }, second)
+      response.writeHead(202).end()
       return
     }
   }

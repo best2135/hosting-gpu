@@ -1,5 +1,5 @@
-import { ArrowLeft, Cpu, HardDrive, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
-import { useMemo, useState, type ReactNode } from "react"
+import { ArrowLeft, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
@@ -46,23 +46,64 @@ function Panel({ children, className }: { children: ReactNode; className?: strin
   return <div className={cn("rounded-xl bg-card p-4 ring-1 ring-foreground/10", className)}>{children}</div>
 }
 
+const CONFIRM_TIMEOUT_MS = 10_000
+
+/**
+ * The coordinator answers 202 once it has asked the agent. The control stays pending,
+ * still focusable, until a host update shows the new status.
+ */
 function PauseControl({ host }: { host: Host }) {
-  const [pending, setPending] = useState(false)
+  /** The paused state requested and not yet confirmed. */
+  const [requested, setRequested] = useState<boolean | null>(null)
   const [error, setError] = useState<string | null>(null)
   const paused = host.status === "paused"
+  const offline = host.status === "offline"
+
+  // A host update settles the request during render, before the old label can paint.
+  if (requested !== null && (offline || paused === requested)) {
+    setRequested(null)
+    if (offline) setError("The host went offline before it confirmed.")
+  }
+
+  useEffect(() => {
+    if (requested === null) return
+    const timer = setTimeout(() => {
+      setRequested(null)
+      setError("The host didn't confirm within 10 seconds. Try again.")
+    }, CONFIRM_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [requested])
+
+  const pending = requested !== null
   const toggle = () => {
-    setPending(true)
+    setRequested(!paused)
     setError(null)
-    setHostPaused(host.id, !paused)
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setPending(false))
+    setHostPaused(host.id, !paused).catch((e: unknown) => {
+      setRequested(null)
+      setError(e instanceof Error ? e.message : String(e))
+    })
   }
   return (
     <div className="flex flex-col items-start gap-1 sm:items-end">
-      <Button variant={paused ? "default" : "outline"} onClick={toggle} disabled={pending || host.status === "offline"}>
-        {paused ? <Play data-icon="inline-start" /> : <Pause data-icon="inline-start" />}
-        {paused ? "Resume host" : "Pause host"}
+      <Button
+        variant={paused ? "default" : "outline"}
+        onClick={toggle}
+        disabled={pending || offline}
+        focusableWhenDisabled
+        className="data-disabled:cursor-default data-disabled:opacity-60"
+      >
+        {pending ? (
+          <LoaderCircle data-icon="inline-start" className="animate-spin motion-reduce:animate-none" />
+        ) : paused ? (
+          <Play data-icon="inline-start" />
+        ) : (
+          <Pause data-icon="inline-start" />
+        )}
+        {requested === true ? "Pausing…" : requested === false ? "Resuming…" : paused ? "Resume host" : "Pause host"}
       </Button>
+      <p role="status" className="text-xs text-muted-foreground empty:hidden">
+        {pending && "Waiting for the host to confirm"}
+      </p>
       {error && (
         <p role="alert" className="flex items-center gap-1 text-xs text-destructive">
           <TriangleAlert className="size-3.5" aria-hidden /> {error}
