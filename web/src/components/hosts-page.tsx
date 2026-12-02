@@ -1,7 +1,7 @@
 import { Check, Copy, PlugZap } from "lucide-react"
 import { Fragment, useMemo, useState } from "react"
 import { Skeleton } from "skullet/react"
-import { useDashboard } from "@/app/dashboard-context"
+import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { HostCard } from "@/components/host-card"
 import { Button } from "@/components/ui/button"
@@ -103,12 +103,12 @@ function EmptyState() {
 }
 
 export function HostsPage() {
-  const { hosts, connection, retryNow } = useDashboard()
+  const dashboard = useDashboard()
+  const { hosts, retryNow } = dashboard
   const entries = useMemo(() => (hosts ? sortEntries(hosts.values()) : null), [hosts])
+  const block = coordinatorBlock(dashboard)
 
-  if (!entries && connection.state === "reconnecting") {
-    return <CoordinatorError retryAt={connection.retryAt} onRetry={retryNow} />
-  }
+  if (block) return <CoordinatorError block={block} onRetry={retryNow} />
 
   return (
     <Skeleton data={entries} sample={sampleEntries} label="Loading hosts">

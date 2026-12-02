@@ -2,7 +2,7 @@ import { ArrowLeft, Cpu, HardDrive, MemoryStick, Pause, Play, SearchX, TriangleA
 import { useMemo, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
 import { Skeleton } from "skullet/react"
-import { useDashboard } from "@/app/dashboard-context"
+import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { MetricChart } from "@/components/charts/metric-chart"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { StaleNote } from "@/components/stale-note"
@@ -348,8 +348,10 @@ function NotFound() {
 
 export function HostDetailPage() {
   const { id } = useParams()
-  const { hosts, connection, silent, me, retryNow } = useDashboard()
+  const dashboard = useDashboard()
+  const { hosts, silent, me, retryNow } = dashboard
   const entry = id ? hosts?.get(id) : undefined
+  const block = coordinatorBlock(dashboard)
 
   return (
     <div className="flex flex-col gap-4">
@@ -359,8 +361,8 @@ export function HostDetailPage() {
       >
         <ArrowLeft className="size-4" aria-hidden /> All hosts
       </Link>
-      {!hosts && connection.state === "reconnecting" ? (
-        <CoordinatorError retryAt={connection.retryAt} onRetry={retryNow} />
+      {block ? (
+        <CoordinatorError block={block} onRetry={retryNow} />
       ) : hosts && !entry ? (
         <NotFound />
       ) : (

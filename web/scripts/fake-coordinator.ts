@@ -30,6 +30,8 @@ const { values: options } = parseArgs({
     hosts: { type: "string", default: "10" },
     stable: { type: "boolean" },
     "web-dir": { type: "string" },
+    /** Answer every /api route with 401, as the real coordinator does for a caller Tailscale can't name. */
+    anonymous: { type: "boolean" },
   },
 })
 
@@ -363,6 +365,10 @@ const server = createServer(async (request, response) => {
   if (url === null) return json(response, 400, { error: "Invalid URL" })
 
   const { pathname, searchParams } = url
+  if (options.anonymous && pathname.startsWith("/api/")) {
+    response.writeHead(401, { "Content-Type": "text/plain" }).end("caller is not a known tailnet user")
+    return
+  }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 
@@ -417,6 +423,11 @@ async function serveStatic(response: ServerResponse, pathname: string) {
 const events = new WebSocketServer({ noServer: true })
 
 server.on("upgrade", (request, socket, head) => {
+  if (options.anonymous) {
+    console.log(`GET ${request.url} 401`)
+    socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
+    return
+  }
   if (URL.parse(request.url ?? "/", address)?.pathname !== "/api/events") {
     console.log(`GET ${request.url} 404`)
     socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")

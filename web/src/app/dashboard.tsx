@@ -6,6 +6,9 @@ import { openEventsSocket, type EventsSocket } from "@/lib/events-socket"
 import { dashboardReducer, initialDashboardState, silentHosts } from "@/lib/hosts-store"
 import { useNow } from "@/lib/use-now"
 
+const ME_RETRY_BASE_MS = 1_000
+const ME_RETRY_MAX_MS = 30_000
+
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(dashboardReducer, initialDashboardState)
   const { remote: me, retry: retryMe } = useJson<Me>("/api/me")
@@ -26,11 +29,21 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     if (live && silent.size > 0) socket.current?.reconnect()
   }, [live, silent])
 
+  // A failed /api/me retries with capped backoff, plus once right away when the stream recovers.
+  const meFailures = useRef(0)
+  const meStatus = useRef(me.status)
   useEffect(() => {
-    if (state.connection.state === "live" && me.status === "error") {
-      retryMe()
-    }
-  }, [state.connection.state, me.status, retryMe])
+    meStatus.current = me.status
+    if (me.status === "ok") meFailures.current = 0
+    if (me.status !== "error") return
+    const delay = Math.min(ME_RETRY_MAX_MS, ME_RETRY_BASE_MS * 2 ** meFailures.current)
+    meFailures.current += 1
+    const timer = setTimeout(retryMe, delay)
+    return () => clearTimeout(timer)
+  }, [me.status, retryMe])
+  useEffect(() => {
+    if (live && meStatus.current === "error") retryMe()
+  }, [live, retryMe])
 
   const value = useMemo(
     () => ({

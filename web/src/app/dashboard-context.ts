@@ -18,3 +18,13 @@ export function useDashboard(): DashboardContextValue {
   if (!value) throw new Error("useDashboard must be used inside <DashboardProvider>")
   return value
 }
+
+/** Why the dashboard has nothing to show, if the coordinator is the reason. */
+export type CoordinatorBlock = { reason: "unauthorized" } | { reason: "unreachable"; retryAt: number }
+
+export function coordinatorBlock({ hosts, connection, me }: DashboardContextValue): CoordinatorBlock | null {
+  if (hosts) return null
+  if (me.status === "error" && me.httpStatus === 401) return { reason: "unauthorized" }
+  if (connection.state === "reconnecting") return { reason: "unreachable", retryAt: connection.retryAt }
+  return null
+}
