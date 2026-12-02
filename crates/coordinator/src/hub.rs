@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info};
 
 use crate::{
-    registry::{AgentTx, ConnId, Effects, Hello, HelloError, PauseError, Registry},
+    registry::{AgentTx, ConnId, Effects, Hello, HelloError, PauseError, Registry, Write},
     rollup::MINUTE_MS,
     store::Store,
 };
@@ -155,7 +155,7 @@ async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<
     loop {
         let effects = tokio::select! {
             command = commands.recv() => match command {
-                Some(command) => handle(&mut registry, &events, command),
+                Some(command) => handle(&mut registry, &store, &events, command).await,
                 None => break,
             },
             _ = tick.tick() => registry.tick(now_ms()),
@@ -178,8 +178,30 @@ async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<
     }
 }
 
-fn handle(
+/// Stores the host before it goes online, so nothing hears of a host whose
+/// ownership is not on disk.
+async fn hello_command(
     registry: &mut Registry,
+    store: &Store,
+    conn: ConnId,
+    hello: Hello,
+    agent: AgentTx,
+) -> (Result<(), HelloError>, Effects) {
+    let admission = match registry.admit(hello, now_ms()) {
+        Ok(admission) => admission,
+        Err(e) => return (Err(e), Effects::default()),
+    };
+    let host = admission.host().clone();
+    if let Err(e) = store.apply(&Write::Host(host)).await {
+        error!("storing host on hello: {e:#}");
+        return (Err(HelloError::NotStored), Effects::default());
+    }
+    (Ok(()), registry.join(admission, conn, agent))
+}
+
+async fn handle(
+    registry: &mut Registry,
+    store: &Store,
     events: &broadcast::Sender<BrowserEvent>,
     command: Command,
 ) -> Effects {
@@ -189,16 +211,11 @@ fn handle(
             hello,
             agent,
             reply,
-        } => match registry.hello(conn, hello, agent, now_ms()) {
-            Ok(effects) => {
-                let _ = reply.send(Ok(()));
-                effects
-            }
-            Err(e) => {
-                let _ = reply.send(Err(e));
-                Effects::default()
-            }
-        },
+        } => {
+            let (result, effects) = hello_command(registry, store, conn, hello, agent).await;
+            let _ = reply.send(result);
+            effects
+        }
         Command::Telemetry { conn, sample } => registry.telemetry(conn, sample, now_ms()),
         Command::PausedChanged { conn, paused } => registry.paused_changed(conn, paused),
         Command::Disconnected { conn } => registry.disconnected(conn),
@@ -219,5 +236,110 @@ fn handle(
             let _ = reply.send((registry.snapshot(), events.subscribe()));
             Effects::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::{CoordinatorMessage, Host, HostStatus};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    use super::*;
+    use crate::registry::{
+        Write,
+        tests::{alice, bob, host_id, spec},
+    };
+
+    /// A hub over a fresh database file, and that file's URL.
+    async fn start(name: &str) -> (Hub, String) {
+        let path =
+            std::env::temp_dir().join(format!("hosting-gpu-hub-{name}-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let url = format!("sqlite://{}", path.display());
+        let hub = Hub::start(Store::open(&url).await.unwrap()).await.unwrap();
+        (hub, url)
+    }
+
+    async fn hello(
+        hub: &Hub,
+        owner: UserLogin,
+        id: HostId,
+    ) -> (
+        ConnId,
+        UnboundedReceiver<protocol::CoordinatorMessage>,
+        Result<(), HelloError>,
+    ) {
+        let conn = hub.new_conn();
+        let (tx, rx) = unbounded_channel();
+        let hello = Hello {
+            owner,
+            host_id: id,
+            spec: spec("box"),
+            paused: false,
+        };
+        let result = hub.hello(conn, hello, tx).await;
+        (conn, rx, result)
+    }
+
+    #[tokio::test]
+    async fn hello_for_a_host_stored_under_another_owner_is_refused() {
+        let (hub, _) = start("stored-owner").await;
+        let bobs = Host {
+            id: host_id(1),
+            owner: bob(),
+            spec: spec("bobs-box"),
+            status: HostStatus::Idle,
+            last_seen: 1,
+        };
+        hub.store.apply(&Write::Host(bobs)).await.unwrap();
+
+        let (_, mut agent, result) = hello(&hub, alice(), host_id(1)).await;
+
+        assert!(result.is_err());
+        assert_eq!(agent.recv().await, None, "no Welcome, socket dropped");
+        assert!(hub.hosts().await.is_empty());
+        let stored = hub.store.hosts().await.unwrap();
+        assert_eq!(
+            (stored[0].owner.clone(), stored[0].spec.hostname.as_str()),
+            (bob(), "bobs-box")
+        );
+    }
+
+    #[tokio::test]
+    async fn hello_that_cannot_be_stored_is_refused_before_anyone_hears_of_it() {
+        let (hub, url) = start("store-fails").await;
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query("ALTER TABLE hosts RENAME TO hosts_gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, mut browser) = hub.subscribe().await;
+
+        let (_, mut agent, result) = hello(&hub, alice(), host_id(1)).await;
+
+        assert!(result.is_err());
+        assert_eq!(agent.recv().await, None, "no Welcome, socket dropped");
+        assert!(hub.hosts().await.is_empty());
+        assert!(browser.try_recv().is_err(), "no browser event");
+    }
+
+    #[tokio::test]
+    async fn first_hello_is_stored_before_the_agent_is_welcomed() {
+        let (hub, _) = start("stored-first").await;
+
+        let (_, mut agent, result) = hello(&hub, alice(), host_id(1)).await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            agent.recv().await,
+            Some(CoordinatorMessage::Welcome { owner: alice() })
+        );
+        let stored = hub.store.hosts().await.unwrap();
+        assert_eq!(
+            (stored[0].id, stored[0].owner.clone()),
+            (host_id(1), alice())
+        );
     }
 }

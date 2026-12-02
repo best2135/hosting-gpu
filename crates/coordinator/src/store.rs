@@ -58,9 +58,11 @@ impl Store {
     pub async fn apply(&self, write: &Write) -> anyhow::Result<()> {
         match write {
             Write::Host(host) => {
-                sqlx::query(
+                // A host's owner never changes, so a row with another owner is left alone.
+                let done = sqlx::query(
                     "INSERT INTO hosts (id, owner, spec, last_seen) VALUES (?, ?, ?, ?)
-                     ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, spec = excluded.spec, last_seen = excluded.last_seen",
+                     ON CONFLICT (id) DO UPDATE SET spec = excluded.spec, last_seen = excluded.last_seen
+                     WHERE hosts.owner = excluded.owner",
                 )
                 .bind(host.id.0.to_string())
                 .bind(&host.owner.0)
@@ -68,6 +70,11 @@ impl Store {
                 .bind(host.last_seen)
                 .execute(&self.pool)
                 .await?;
+                anyhow::ensure!(
+                    done.rows_affected() == 1,
+                    "host {} is stored with another owner",
+                    host.id.0
+                );
             }
             Write::Rollup(id, rollup) => {
                 sqlx::query("INSERT OR REPLACE INTO telemetry_rollups (host_id, minute, rollup) VALUES (?, ?, ?)")
@@ -177,7 +184,10 @@ mod tests {
         store.apply(&Write::Rollup(id, r1.clone())).await.unwrap();
         store.apply(&Write::Rollup(id, r2.clone())).await.unwrap();
 
-        assert_eq!(store.history(id, 60_000).await.unwrap(), vec![r1, r2.clone()]);
+        assert_eq!(
+            store.history(id, 60_000).await.unwrap(),
+            vec![r1, r2.clone()]
+        );
         assert_eq!(store.history(id, 120_000).await.unwrap(), vec![r2.clone()]);
 
         assert_eq!(store.prune_rollups(120_000).await.unwrap(), 1);

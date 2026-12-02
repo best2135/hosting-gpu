@@ -149,6 +149,9 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
             );
             return close(socket, "host is already connected").await;
         }
+        Err(HelloError::NotStored) => {
+            return close(socket, "coordinator could not store this host").await;
+        }
     }
     info!(%hostname, host = %host_id.0, owner = me.login.0, "agent connected");
     loop {

@@ -87,10 +87,23 @@ pub struct Hello {
     pub paused: bool,
 }
 
+/// A `Hello` that `Registry::admit` accepted, and the host record to store
+/// before `Registry::join`.
+#[derive(Debug)]
+pub struct Admission(Host);
+
+impl Admission {
+    pub fn host(&self) -> &Host {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloError {
     OwnedBy(UserLogin),
     AlreadyConnected,
+    /// The host could not be stored, so it was not registered.
+    NotStored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,13 +158,10 @@ impl Registry {
         }
     }
 
-    pub fn hello(
-        &mut self,
-        conn: ConnId,
-        hello: Hello,
-        agent: AgentTx,
-        now: UnixMs,
-    ) -> Result<Effects, HelloError> {
+    /// Checks a `Hello` without changing anything. `hub` stores the admitted
+    /// host before `join` puts it online, so a host is never welcomed before
+    /// its ownership is durable.
+    pub fn admit(&self, hello: Hello, now: UnixMs) -> Result<Admission, HelloError> {
         let Hello {
             owner,
             host_id: id,
@@ -166,29 +176,49 @@ impl Registry {
                 return Err(HelloError::AlreadyConnected);
             }
         }
+        let status = if paused {
+            HostStatus::Paused
+        } else {
+            HostStatus::Idle
+        };
+        Ok(Admission(Host {
+            id,
+            owner,
+            spec,
+            status,
+            last_seen: now,
+        }))
+    }
+
+    /// Puts an admitted host online and welcomes its agent.
+    pub fn join(&mut self, admission: Admission, conn: ConnId, agent: AgentTx) -> Effects {
+        let Admission(host) = admission;
         // The agent hears Welcome before anything the registry sends later.
         let _ = agent.send(CoordinatorMessage::Welcome {
-            owner: owner.clone(),
+            owner: host.owner.clone(),
         });
         let online = Online {
             conn,
             agent,
-            paused,
-            last_report: now,
+            paused: host.status == HostStatus::Paused,
+            last_report: host.last_seen,
         };
-        let entry = self.hosts.entry(id).or_insert_with(|| Entry {
-            owner,
-            spec: spec.clone(),
-            last_seen: now,
+        let entry = self.hosts.entry(host.id).or_insert_with(|| Entry {
+            owner: host.owner.clone(),
+            spec: host.spec.clone(),
+            last_seen: host.last_seen,
             presence: Presence::Offline,
             recent: VecDeque::new(),
             minute: None,
         });
-        entry.spec = spec;
-        entry.last_seen = now;
+        entry.spec = host.spec.clone();
+        entry.last_seen = host.last_seen;
         entry.presence = Presence::Online(online);
-        self.conns.insert(conn, id);
-        Ok(upserted(id, entry))
+        self.conns.insert(conn, host.id);
+        Effects {
+            events: vec![BrowserEvent::HostUpserted { host }],
+            writes: vec![],
+        }
     }
 
     pub fn telemetry(&mut self, conn: ConnId, sample: Telemetry, now: UnixMs) -> Effects {
@@ -311,7 +341,7 @@ fn upserted(id: HostId, entry: &Entry) -> Effects {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use protocol::CpuSpec;
     use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel};
     use uuid::Uuid;
@@ -321,7 +351,7 @@ mod tests {
 
     const T0: UnixMs = 1_700_000_040_000;
 
-    fn spec(hostname: &str) -> HostSpec {
+    pub fn spec(hostname: &str) -> HostSpec {
         HostSpec {
             hostname: hostname.into(),
             os: "Linux".into(),
@@ -340,15 +370,15 @@ mod tests {
         }
     }
 
-    fn alice() -> UserLogin {
+    pub fn alice() -> UserLogin {
         UserLogin("alice@github".into())
     }
 
-    fn bob() -> UserLogin {
+    pub fn bob() -> UserLogin {
         UserLogin("bob@github".into())
     }
 
-    fn host_id(n: u128) -> HostId {
+    pub fn host_id(n: u128) -> HostId {
         HostId(Uuid::from_u128(n))
     }
 
@@ -377,17 +407,15 @@ mod tests {
         now: UnixMs,
     ) -> (Agent, Result<Effects, HelloError>) {
         let (tx, rx) = unbounded_channel();
-        let result = reg.hello(
-            ConnId(conn),
-            Hello {
-                owner,
-                host_id: id,
-                spec: spec("box"),
-                paused,
-            },
-            tx,
-            now,
-        );
+        let hello = Hello {
+            owner,
+            host_id: id,
+            spec: spec("box"),
+            paused,
+        };
+        let result = reg
+            .admit(hello, now)
+            .map(|admission| reg.join(admission, ConnId(conn), tx));
         (
             Agent {
                 conn: ConnId(conn),
@@ -417,11 +445,7 @@ mod tests {
             (host.id, host.owner.clone(), host.status, host.last_seen),
             (host_id(1), alice(), HostStatus::Idle, T0)
         );
-        assert_eq!(
-            effects.events,
-            vec![BrowserEvent::HostUpserted { host: host.clone() }]
-        );
-        assert_eq!(effects.writes, vec![Write::Host(host)]);
+        assert_eq!(effects.events, vec![BrowserEvent::HostUpserted { host }]);
         assert_eq!(
             agent.received(),
             vec![CoordinatorMessage::Welcome { owner: alice() }]
@@ -457,7 +481,8 @@ mod tests {
             spec: spec("renamed"),
             paused: false,
         };
-        reg.hello(ConnId(2), hello, tx, T0 + 5).unwrap();
+        let admission = reg.admit(hello, T0 + 5).unwrap();
+        reg.join(admission, ConnId(2), tx);
 
         let hosts = reg.hosts();
         assert_eq!(hosts.len(), 1);
@@ -534,7 +559,14 @@ mod tests {
         assert!(first.socket_closed());
         assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
 
-        let (mut second, res) = connect(&mut reg, 2, alice(), host_id(1), false, T0 + OFFLINE_AFTER_MS + 1);
+        let (mut second, res) = connect(
+            &mut reg,
+            2,
+            alice(),
+            host_id(1),
+            false,
+            T0 + OFFLINE_AFTER_MS + 1,
+        );
         res.unwrap();
         assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
         assert_eq!(
