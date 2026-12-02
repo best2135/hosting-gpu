@@ -22,24 +22,23 @@ impl StateDir {
         Ok(PathBuf::from(home).join(".local/state/hosting-gpu-agent"))
     }
 
-    /// The id stored in `host_id`, created on first use.
+    /// The id stored in `host_id`, created on first use. Agents that start
+    /// together on an empty dir all end up with the first one written.
     pub fn host_id(&self) -> anyhow::Result<HostId> {
         let path = self.0.join("host_id");
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let id = text
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("{} does not hold a UUID", path.display()))?;
-                Ok(HostId(id))
-            }
+        let text = match fs::read_to_string(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let id = Uuid::new_v4();
-                write_atomically(&path, &format!("{id}\n"))?;
-                Ok(HostId(id))
+                create_once(&path, &format!("{}\n", Uuid::new_v4()))?;
+                fs::read_to_string(&path)
             }
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            read => read,
         }
+        .with_context(|| format!("reading {}", path.display()))?;
+        let id = text
+            .trim()
+            .parse()
+            .with_context(|| format!("{} does not hold a UUID", path.display()))?;
+        Ok(HostId(id))
     }
 
     fn paused_path(&self) -> PathBuf {
@@ -55,19 +54,26 @@ impl StateDir {
         let result = if paused {
             fs::write(&path, b"")
         } else {
-            fs::remove_file(&path)
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            }
         };
-        match result {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other.with_context(|| format!("updating {}", path.display())),
-        }
+        result.with_context(|| format!("updating {}", path.display()))
     }
 }
 
-fn write_atomically(path: &Path, contents: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+/// Puts a complete file with `contents` at `path` unless one is already there.
+/// A hard link, unlike a rename, never replaces an existing file.
+fn create_once(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
     fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("renaming {} into place", tmp.display()))
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        linked => linked.with_context(|| format!("linking {} into place", tmp.display())),
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +112,45 @@ mod tests {
         state.set_paused(false).unwrap();
         state.set_paused(false).unwrap();
         assert!(!state.is_paused());
+    }
+
+    #[test]
+    fn agents_starting_together_on_an_empty_dir_agree_on_one_id() {
+        for round in 0..20 {
+            let dir = temp_dir(&format!("race-{round}"));
+            let barrier = std::sync::Barrier::new(8);
+            let ids: Vec<HostId> = std::thread::scope(|scope| {
+                let agents: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let state = StateDir::new(dir.clone()).unwrap();
+                            barrier.wait();
+                            state.host_id().unwrap()
+                        })
+                    })
+                    .collect();
+                agents.into_iter().map(|a| a.join().unwrap()).collect()
+            });
+
+            assert!(ids.iter().all(|id| *id == ids[0]), "round {round}: {ids:?}");
+            assert_eq!(state_files(&dir), ["host_id"], "no temp file left behind");
+        }
+    }
+
+    #[test]
+    fn pause_reports_a_missing_state_dir_and_resume_does_not_care() {
+        let dir = temp_dir("pause-missing");
+        let state = StateDir::new(dir.clone()).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(state.set_paused(true).is_err());
+        assert!(state.set_paused(false).is_ok());
+    }
+
+    fn state_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
     }
 }
