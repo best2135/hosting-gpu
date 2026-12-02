@@ -1,12 +1,15 @@
 //! What the coordinator knows about hosts and active jobs. Each transition
 //! returns the browser events and database writes it causes, and `hub` runs them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    net::{IpAddr, Ipv4Addr},
+};
 
 use protocol::{
     BrowserEvent, CoordinatorMessage, Engine, GpuSpec, Host, HostId, HostSpec, HostStatus,
-    HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, TaskAssignment, TaskId,
-    TaskOutcome, TaskStatus, Telemetry, UnixMs, UserLogin,
+    HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, SessionRuntime, TaskAssignment,
+    TaskId, TaskOutcome, TaskPayload, TaskStatus, Telemetry, UnixMs, UserLogin,
 };
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::warn;
@@ -14,7 +17,7 @@ use tracing::warn;
 use crate::{
     jobs::{
         JobChange, JobKey, Jobs, RenderJob, TaskUpdate, cuda_version, live, progress, requeue,
-        whole_host,
+        single_attempt, whole_host,
     },
     rollup::MinuteFold,
 };
@@ -51,6 +54,7 @@ enum Presence {
 #[derive(Debug)]
 struct Online {
     conn: ConnId,
+    peer_ip: IpAddr,
     /// Dropping this closes the agent's socket.
     agent: AgentTx,
     paused: bool,
@@ -124,6 +128,21 @@ pub struct Dispatch {
     pub assignment: TaskAssignment,
 }
 
+struct Reservation {
+    task: TaskId,
+    host: HostId,
+    gpu: u32,
+    permit: mpsc::OwnedPermit<CoordinatorMessage>,
+    master_addr: Option<IpAddr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionUpstream {
+    pub url: reqwest::Url,
+    pub runtime: SessionRuntime,
+    pub auth_token: String,
+}
+
 /// What an agent's `Hello` claims, plus the login of the connection that sent it.
 #[derive(Debug)]
 pub struct Hello {
@@ -131,6 +150,7 @@ pub struct Hello {
     pub host_id: HostId,
     pub spec: HostSpec,
     pub paused: bool,
+    pub peer_ip: IpAddr,
 }
 
 /// A `Hello` that `Registry::admit` accepted, and the host record to store
@@ -139,6 +159,7 @@ pub struct Hello {
 pub struct Admission {
     host: Host,
     now: Now,
+    peer_ip: IpAddr,
 }
 
 impl Admission {
@@ -170,6 +191,7 @@ pub struct Registry {
     conns: HashMap<ConnId, HostId>,
     jobs: Jobs,
     log_batches: BTreeMap<TaskId, Vec<String>>,
+    upstreams: HashMap<TaskId, SessionUpstream>,
 }
 
 impl Registry {
@@ -223,6 +245,7 @@ impl Registry {
             host_id: id,
             spec,
             paused,
+            peer_ip,
         } = hello;
         let mut expired = Effects::default();
         if let Some(existing) = self.hosts.get(&id) {
@@ -249,18 +272,19 @@ impl Registry {
             status,
             last_seen: now.wall,
         };
-        Ok((Admission { host, now }, expired))
+        Ok((Admission { host, now, peer_ip }, expired))
     }
 
     /// Puts an admitted host online and welcomes its agent.
     pub fn join(&mut self, admission: Admission, conn: ConnId, agent: AgentTx) -> BrowserEvent {
-        let Admission { host, now } = admission;
+        let Admission { host, now, peer_ip } = admission;
         // The agent hears Welcome before anything the registry sends later.
         let _ = agent.try_send(CoordinatorMessage::Welcome {
             owner: host.owner.clone(),
         });
         let online = Online {
             conn,
+            peer_ip,
             agent,
             paused: host.status == HostStatus::Paused,
             last_report: now.mono,
@@ -326,9 +350,9 @@ impl Registry {
         }
         online.paused = paused;
         let now = entry.last_seen;
-        let mut effects = upserted(id, entry);
+        let mut effects = upserted(self.hosts[&id].host(id, self.busy(id)));
         if paused {
-            self.requeue_host(id, now, &mut effects);
+            self.reclaim_host(id, now, false, &mut effects);
         }
         effects.reschedule = true;
         effects
@@ -431,7 +455,7 @@ impl Registry {
                 attempt: task.attempt,
             });
         }
-        self.requeue_host(id, now, effects);
+        self.reclaim_host(id, now, true, effects);
     }
 
     fn busy(&self, host: HostId) -> bool {
@@ -453,8 +477,24 @@ impl Registry {
                 .collect();
             self.insert_job(entry);
             for id in active {
+                let task = self.jobs.task(id).expect("recovered task");
+                if !live(task) {
+                    continue;
+                }
+                if single_attempt(&task.payload) {
+                    self.jobs.end(
+                        self.jobs.key_for_task(id),
+                        JobStatus::Cancelled,
+                        now,
+                        &mut effects.jobs,
+                    );
+                    break;
+                }
                 self.requeue_task(id, now, &mut effects);
             }
+        }
+        for change in effects.jobs.values() {
+            self.remove_finished(change);
         }
         effects
     }
@@ -470,11 +510,25 @@ impl Registry {
         effects.logs.push(LogWrite::Reset(id));
     }
 
-    fn requeue_host(&mut self, host: HostId, now: UnixMs, effects: &mut Effects) {
+    fn reclaim_host(
+        &mut self,
+        host: HostId,
+        now: UnixMs,
+        disconnected: bool,
+        effects: &mut Effects,
+    ) {
         let tasks: Vec<_> = self.jobs.host_tasks(host).collect();
         for id in tasks {
-            self.queue_cancel(id);
-            self.requeue_task(id, now, effects);
+            let task = self.jobs.task(id).expect("assigned task");
+            if single_attempt(&task.payload) {
+                // Keep the attempt live during a soft reclaim so the agent can report its deadline.
+                if disconnected {
+                    self.cancel_tasks(self.jobs.key_for_task(id), Some(id), now, effects);
+                }
+            } else if disconnected || !matches!(task.payload, TaskPayload::Container { .. }) {
+                self.queue_cancel(id);
+                self.requeue_task(id, now, effects);
+            }
         }
     }
 
@@ -567,6 +621,45 @@ impl Registry {
                 continue;
             }
 
+            if let JobSpec::Distributed { nodes, .. } = spec {
+                let mut selected = BTreeSet::new();
+                let mut gang = Vec::new();
+                let slots = free
+                    .iter()
+                    .filter(|(host, gpu, _, _)| eligible.contains(&(*host, *gpu)))
+                    .filter(|(host, _, _, _)| selected.insert(*host))
+                    .filter_map(|&(host, gpu, _, tx)| {
+                        tx.clone()
+                            .try_reserve_owned()
+                            .ok()
+                            .map(|permit| (host, gpu, permit))
+                    });
+                for (task, (host, gpu, permit)) in entry.queued().zip(slots) {
+                    gang.push(Reservation {
+                        task: task.id,
+                        host,
+                        gpu,
+                        permit,
+                        master_addr: None,
+                    });
+                }
+                if gang.len() != *nodes as usize {
+                    continue;
+                }
+                let master_addr = self.rendezvous_ip(gang[0].host);
+                for reservation in &mut gang {
+                    reservation.master_addr = Some(master_addr);
+                    idle.remove(&reservation.host);
+                }
+                free.retain(|(host, gpu, _, _)| {
+                    !gang
+                        .iter()
+                        .any(|rank| rank.host == *host && (reserve_host || rank.gpu == *gpu))
+                });
+                reservations.extend(gang);
+                continue;
+            }
+
             for task in entry.queued() {
                 while let Some(index) = free.iter().position(|(host, gpu, _, _)| {
                     eligible.contains(&(*host, *gpu)) && !task.failed_on.contains(host)
@@ -575,7 +668,13 @@ impl Registry {
                     eligible.remove(&(host, gpu));
                     match tx.clone().try_reserve_owned() {
                         Ok(permit) => {
-                            reservations.push((task.id, host, gpu, permit));
+                            reservations.push(Reservation {
+                                task: task.id,
+                                host,
+                                gpu,
+                                permit,
+                                master_addr: None,
+                            });
                             idle.remove(&host);
                             if reserve_host {
                                 free.retain(|(other, _, _, _)| *other != host);
@@ -597,7 +696,14 @@ impl Registry {
 
         let mut effects = Effects::default();
         let mut dispatches = Vec::new();
-        for (id, host, gpu, permit) in reservations {
+        for Reservation {
+            task: id,
+            host,
+            gpu,
+            permit,
+            master_addr,
+        } in reservations
+        {
             let before = self.host_status(host);
             self.jobs.mutate(id, now, &mut effects.jobs, |task| {
                 task.status = TaskStatus::Assigned;
@@ -605,6 +711,12 @@ impl Registry {
                 task.host = Some(host);
                 task.gpu_index = Some(gpu);
                 task.error = None;
+                if let TaskPayload::Distributed {
+                    master_addr: addr, ..
+                } = &mut task.payload
+                {
+                    *addr = master_addr.expect("gang rendezvous address").to_string();
+                }
             });
             self.reset_log(id, &mut effects);
             self.emit_status_if_changed(host, before, &mut effects);
@@ -624,6 +736,27 @@ impl Registry {
             });
         }
         (effects, dispatches)
+    }
+
+    fn rendezvous_ip(&self, host: HostId) -> IpAddr {
+        let entry = &self.hosts[&host];
+        if let Some(ip) = entry
+            .spec
+            .capabilities
+            .tailscale_ip
+            .as_deref()
+            .and_then(|ip| ip.parse().ok())
+        {
+            return ip;
+        }
+        match &entry.presence {
+            Presence::Online(online) if !online.peer_ip.is_unspecified() => online.peer_ip,
+            _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        }
+    }
+
+    pub fn session_upstream(&self, id: TaskId) -> Option<SessionUpstream> {
+        self.upstreams.get(&id).cloned()
     }
 
     pub fn output_path_conflicts(&self, id: TaskId, outputs: &[OutputFile]) -> bool {
@@ -681,18 +814,71 @@ impl Registry {
                 effects.logs.push(LogWrite::Append(id, lines));
             }
             TaskUpdate::Log(_) => {}
+            TaskUpdate::Endpoint(url) => {
+                let task = self.jobs.task(id).expect("accepted task");
+                let TaskPayload::Session {
+                    runtime,
+                    auth_token,
+                    base_path,
+                    ..
+                } = &task.payload
+                else {
+                    return effects;
+                };
+                let Ok(url) = reqwest::Url::parse(&url) else {
+                    return effects;
+                };
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return effects;
+                }
+                let upstream = SessionUpstream {
+                    url,
+                    runtime: *runtime,
+                    auth_token: auth_token.clone(),
+                };
+                let endpoint = match upstream.runtime {
+                    SessionRuntime::Jupyter => {
+                        format!("{base_path}/?token={}", upstream.auth_token)
+                    }
+                    _ => format!("{base_path}/"),
+                };
+                self.upstreams.insert(id, upstream);
+                self.jobs.mutate(id, now.wall, &mut effects.jobs, |task| {
+                    task.endpoint_url = Some(endpoint);
+                });
+            }
+            TaskUpdate::Reclaiming(deadline) => {
+                self.jobs.mutate(id, now.wall, &mut effects.jobs, |task| {
+                    task.reclaim_deadline_at = Some(deadline);
+                });
+            }
             TaskUpdate::Finished(TaskOutcome::Cancelled) => {
-                // A current cancellation is a local pause. Acknowledgements of
-                // coordinator cancels are stale by the time they arrive.
-                return self.paused_changed(conn, true);
+                let payload = &self.jobs.task(id).expect("accepted task").payload;
+                if single_attempt(payload) {
+                    self.cancel_tasks(self.jobs.key_for_task(id), Some(id), now.wall, &mut effects);
+                } else if matches!(payload, TaskPayload::Container { .. }) {
+                    let before = self.host_status(host);
+                    self.requeue_task(id, now.wall, &mut effects);
+                    self.emit_status_if_changed(host, before, &mut effects);
+                } else {
+                    // Acknowledgements of coordinator cancels are already stale.
+                    return self.paused_changed(conn, true);
+                }
             }
             TaskUpdate::Finished(outcome) => {
                 let mut statuses = BTreeMap::from([(host, self.host_status(host))]);
                 let task = self.jobs.task(id).expect("accepted task");
+                let key = self.jobs.key_for_task(id);
                 if matches!(outcome, TaskOutcome::Failed { .. })
                     && task.failed_on.len() + 1 >= task.max_attempts as usize
                 {
-                    let key = self.jobs.key_for_task(id);
                     statuses.extend(self.queue_job_cancels(key, Some(id)));
                 }
                 self.jobs
@@ -708,7 +894,7 @@ impl Registry {
                     self.emit_status_if_changed(id, before, &mut effects);
                 }
                 effects.reschedule = true;
-                self.remove_finished(&effects);
+                self.remove_finished(&effects.jobs[&key.1]);
             }
         }
         effects
@@ -716,16 +902,30 @@ impl Registry {
 
     pub fn cancel_job(&mut self, job: &Job, now: UnixMs) -> Effects {
         let mut effects = Effects::default();
-        let key = (job.created_at, job.id);
-        let statuses = self.queue_job_cancels(key, None);
+        self.cancel_tasks((job.created_at, job.id), None, now, &mut effects);
+        effects
+    }
+
+    fn cancel_tasks(
+        &mut self,
+        key: JobKey,
+        stopped: Option<TaskId>,
+        now: UnixMs,
+        effects: &mut Effects,
+    ) {
+        let mut statuses = self.queue_job_cancels(key, stopped);
+        if let Some(host) = stopped.and_then(|id| self.jobs.task(id)?.host) {
+            statuses
+                .entry(host)
+                .or_insert_with(|| self.host_status(host));
+        }
         self.jobs
             .end(key, JobStatus::Cancelled, now, &mut effects.jobs);
         for (id, before) in statuses {
-            self.emit_status_if_changed(id, before, &mut effects);
+            self.emit_status_if_changed(id, before, effects);
         }
         effects.reschedule = true;
-        self.remove_finished(&effects);
-        effects
+        self.remove_finished(&effects.jobs[&key.1]);
     }
 
     fn queue_job_cancels(
@@ -749,10 +949,11 @@ impl Registry {
         statuses
     }
 
-    fn remove_finished(&mut self, effects: &Effects) {
-        for change in effects.jobs.values() {
-            self.jobs.remove_finished(&change.job);
+    fn remove_finished(&mut self, change: &JobChange) {
+        for task in change.tasks.values().filter(|task| !live(task)) {
+            self.upstreams.remove(&task.id);
         }
+        self.jobs.remove_finished(&change.job);
     }
 
     fn host_status(&self, id: HostId) -> HostStatus {
@@ -791,7 +992,21 @@ fn eligible_slot(spec: &JobSpec, host: &HostSpec, gpu: Option<&GpuSpec>) -> bool
             whole_host,
             ..
         } => (*min_vram_bytes, min_cuda, *whole_host),
-        JobSpec::Container {
+        JobSpec::Session {
+            min_vram_bytes,
+            min_cuda,
+            use_gpu,
+            whole_host,
+            ..
+        }
+        | JobSpec::Distributed {
+            min_vram_bytes,
+            min_cuda,
+            use_gpu,
+            whole_host,
+            ..
+        }
+        | JobSpec::Container {
             min_vram_bytes,
             min_cuda,
             use_gpu,
@@ -820,8 +1035,7 @@ fn eligible_slot(spec: &JobSpec, host: &HostSpec, gpu: Option<&GpuSpec>) -> bool
     }
 }
 
-fn upserted(id: HostId, entry: &Entry) -> Effects {
-    let host = entry.host(id, false);
+fn upserted(host: Host) -> Effects {
     Effects {
         events: vec![BrowserEvent::HostUpserted { host: host.clone() }],
         writes: vec![Write::Host(host)],
@@ -907,6 +1121,7 @@ pub(crate) mod tests {
             host_id: id,
             spec: spec("box"),
             paused,
+            peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
         };
         let result = reg.admit(hello, at(now)).map(|(admission, mut effects)| {
             effects.events.push(reg.join(admission, ConnId(conn), tx));
@@ -976,6 +1191,7 @@ pub(crate) mod tests {
             host_id: host_id(1),
             spec: spec("renamed"),
             paused: false,
+            peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
         };
         let (admission, _) = reg.admit(hello, at(T0 + 5)).unwrap();
         reg.join(admission, ConnId(2), tx);
@@ -1302,6 +1518,7 @@ pub(crate) mod tests {
             host_id: host_id(1),
             spec: with_gpu,
             paused: false,
+            peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
         };
         let (tx, _rx) = channel(AGENT_QUEUE);
         let (admission, _) = reg.admit(hello, at(T0)).unwrap();

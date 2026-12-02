@@ -101,6 +101,7 @@ fn connect_spec(
                 host_id: host,
                 spec,
                 paused,
+                peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             },
             NOW,
         )
@@ -760,4 +761,133 @@ fn unreal_and_unity_match_engine_versions_and_report_workload_progress() {
         (JobStatus::Succeeded, 0, 1)
     );
     assert!(mismatched.try_recv().is_err());
+}
+
+#[test]
+fn gang_waits_for_distinct_eligible_hosts_with_free_capacity() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let mut gpu_host = task_host(&[(16, Some("12.4")), (16, Some("12.4"))]);
+    gpu_host.capabilities.docker = true;
+    gpu_host.capabilities.docker_gpu = true;
+    let mut second = connect_spec(
+        &mut registry,
+        ConnId(2),
+        host_id(2),
+        gpu_host.clone(),
+        false,
+    );
+    workload(
+        &mut registry,
+        json!({"engine": "command", "script": "hold", "whole_host": true}),
+        NOW.wall - 2,
+    );
+    schedule(&mut registry);
+    let blocking = assignment(&mut second);
+
+    // Rank 0 has two free GPUs while rank 1's whole host is occupied.
+    let mut master_host = gpu_host.clone();
+    master_host.capabilities.tailscale_ip = Some("100.64.0.10".into());
+    let mut first = connect_spec(&mut registry, ConnId(1), host_id(1), master_host, false);
+    let mut mismatched = gpu_host.clone();
+    mismatched.gpus[1].cuda_version = Some("11.0".into());
+    let mut unsuitable = connect_spec(&mut registry, ConnId(3), host_id(3), mismatched, false);
+    let mut paused = connect_spec(&mut registry, ConnId(4), host_id(4), gpu_host, true);
+    let job = workload(
+        &mut registry,
+        json!({
+            "engine": "distributed", "image": "trainer", "nodes": 2,
+            "min_vram_bytes": 16, "min_cuda": "12.4"
+        }),
+        NOW.wall,
+    );
+    assert!(schedule(&mut registry).jobs.is_empty());
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+    assert!(unsuitable.try_recv().is_err());
+    assert!(paused.try_recv().is_err());
+
+    succeed(&mut registry, ConnId(2), &blocking);
+    let effects = schedule(&mut registry);
+    let change = &effects.jobs[&job.id];
+    assert_eq!(change.tasks.len(), 2);
+    assert_eq!(change.job.status, JobStatus::Running);
+    for (rank, agent) in [&mut first, &mut second].into_iter().enumerate() {
+        let assignment = assignment(agent);
+        assert_eq!(
+            change.tasks[&(rank as u32)].host,
+            Some(host_id(rank as u128 + 1))
+        );
+        assert_eq!(assignment.attempt, 1);
+        assert!(matches!(
+            assignment.payload,
+            TaskPayload::Distributed { node_rank, world_size: 2, master_addr, master_port: 29500, .. }
+                if node_rank == rank as u32 && master_addr == "100.64.0.10"
+        ));
+    }
+}
+
+#[test]
+fn gang_failure_pause_and_disconnect_cancel_siblings() {
+    use serde_json::json;
+
+    for (incident, terminal, rank_status) in [
+        ("failure", JobStatus::Failed, TaskStatus::Failed),
+        ("pause", JobStatus::Cancelled, TaskStatus::Cancelled),
+        ("disconnect", JobStatus::Cancelled, TaskStatus::Cancelled),
+    ] {
+        let mut registry = Registry::default();
+        let mut spec = task_host(&[]);
+        spec.capabilities.docker = true;
+        let mut first = connect_spec(&mut registry, ConnId(1), host_id(1), spec.clone(), false);
+        let mut second = connect_spec(&mut registry, ConnId(2), host_id(2), spec, false);
+        let job = workload(
+            &mut registry,
+            json!({"engine": "distributed", "image": "trainer", "nodes": 2, "use_gpu": false, "whole_host": false}),
+            NOW.wall,
+        );
+        schedule(&mut registry);
+        let rank_zero = assignment(&mut first);
+        let rank_one = assignment(&mut second);
+        assert_eq!(rank_zero.gpu_index, 0);
+        assert!(
+            matches!(&rank_one.payload, TaskPayload::Distributed { master_addr, .. } if master_addr == "127.0.0.1")
+        );
+        let report = |registry: &mut Registry, update| {
+            registry.report(ConnId(1), rank_zero.task_id, rank_zero.attempt, update, NOW)
+        };
+        let effects = match incident {
+            "failure" => report(
+                &mut registry,
+                TaskUpdate::Finished(TaskOutcome::Failed {
+                    error: "rank crashed".into(),
+                }),
+            ),
+            "pause" => {
+                registry.paused_changed(ConnId(1), true);
+                let effects = report(&mut registry, TaskUpdate::Reclaiming(NOW.wall + 60_000));
+                assert_eq!(
+                    effects.jobs[&job.id].tasks[&0].reclaim_deadline_at,
+                    Some(NOW.wall + 60_000)
+                );
+                report(&mut registry, TaskUpdate::Finished(TaskOutcome::Cancelled))
+            }
+            _ => registry.disconnected(ConnId(1)),
+        };
+        let change = &effects.jobs[&job.id];
+        assert_eq!(change.job.status, terminal);
+        assert_eq!(change.tasks[&0].status, rank_status);
+        assert_eq!(change.tasks[&0].reclaim_deadline_at, None);
+        assert_eq!(change.tasks[&1].status, TaskStatus::Cancelled);
+        assert!(schedule(&mut registry).jobs.is_empty());
+        assert_eq!(
+            second.try_recv().unwrap(),
+            CoordinatorMessage::CancelTask {
+                task_id: rank_one.task_id,
+                attempt: rank_one.attempt
+            }
+        );
+        assert!(second.try_recv().is_err());
+    }
 }
