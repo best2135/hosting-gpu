@@ -29,9 +29,13 @@ export function utilSeries(ring: readonly Telemetry[]): SparkPoint[] {
   return ring.map((sample) => ({ at: sample.at, util: meanGpuUtil(sample) ?? 0 }))
 }
 
+export function shortGpuName(name: string): string {
+  return name.replace(/^NVIDIA (GeForce )?/, "")
+}
+
 export function gpuSummary(spec: HostSpec): string {
   if (spec.gpus.length === 0) return "No GPU"
-  const names = spec.gpus.map((gpu) => gpu.name.replace(/^NVIDIA (GeForce )?/, ""))
+  const names = spec.gpus.map((gpu) => shortGpuName(gpu.name))
   return names.every((name) => name === names[0]) && names.length > 1
     ? `${names.length}× ${names[0]}`
     : names.join(" + ")

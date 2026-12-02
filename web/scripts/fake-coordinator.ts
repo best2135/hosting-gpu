@@ -23,6 +23,7 @@ import type { JobDetail } from "../src/gen/JobDetail.ts"
 import type { JobId } from "../src/gen/JobId.ts"
 import type { JobSpec } from "../src/gen/JobSpec.ts"
 import type { Me } from "../src/gen/Me.ts"
+import type { Member } from "../src/gen/Member.ts"
 import type { Task } from "../src/gen/Task.ts"
 import type { TaskId } from "../src/gen/TaskId.ts"
 import type { Telemetry } from "../src/gen/Telemetry.ts"
@@ -2012,6 +2013,36 @@ function renderFakeSessionHtml(job: Job, task: Task, restPath: string): string {
 }
 
 const address = `http://127.0.0.1:${port}`
+const MINUTE = 60_000
+const DAY = 24 * 60 * MINUTE
+
+/** A generated avatar, so the profile-picture path renders without network access. */
+function avatarDataUrl(hue: number): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue} 70% 62%)"/><stop offset="1" stop-color="hsl(${hue + 40} 65% 42%)"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)"/><circle cx="32" cy="26" r="11" fill="rgba(255,255,255,.85)"/><path d="M12 60c2-12 10-18 20-18s18 6 20 18z" fill="rgba(255,255,255,.85)"/></svg>`
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`
+}
+
+/** Everyone who owns a seed host or submitted a seed job, plus one friend who has only looked around. */
+const memberSeeds: Array<{ login: string; display_name: string; avatarHue: number | null; firstDaysAgo: number; lastMinutesAgo: number }> = [
+  { login: "maya@github", display_name: "Maya Chen", avatarHue: 320, firstDaysAgo: 41, lastMinutesAgo: 1 },
+  { login: "alex@github", display_name: "Alex Rivera", avatarHue: null, firstDaysAgo: 38, lastMinutesAgo: 47 },
+  { login: "nina@github", display_name: "Nina Okafor", avatarHue: 200, firstDaysAgo: 27, lastMinutesAgo: 60 * 26 },
+  { login: "sam@github", display_name: "Sam Park", avatarHue: null, firstDaysAgo: 3, lastMinutesAgo: 60 * 24 * 3 },
+].filter((seed) => seed.login !== me.login)
+
+function members(): Member[] {
+  const now = Date.now()
+  const others = memberSeeds.map((seed) => ({
+    login: seed.login,
+    display_name: seed.display_name,
+    profile_pic_url: seed.avatarHue === null ? null : avatarDataUrl(seed.avatarHue),
+    first_seen_ms: boot - seed.firstDaysAgo * DAY,
+    last_seen_ms: now - seed.lastMinutesAgo * MINUTE,
+  }))
+  const you: Member = { ...me, first_seen_ms: boot - 45 * DAY, last_seen_ms: now }
+  return [you, ...others].sort((a, b) => b.last_seen_ms - a.last_seen_ms)
+}
+
 const server = createServer(async (request, response) => {
   response.on("finish", () => console.log(`${request.method} ${request.url} ${response.statusCode}`))
   const url = URL.parse(request.url ?? "/", address)
@@ -2042,6 +2073,7 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
+  if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 
   // Blobs API

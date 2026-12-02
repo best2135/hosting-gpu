@@ -1,26 +1,42 @@
-import { Moon, Plus, Sun, UserRound } from "lucide-react"
+import { ListChecks, Moon, Plug, Plus, Server, Sun, UsersRound, type LucideIcon } from "lucide-react"
 import { Link, useLocation } from "react-router"
 import { useDashboard } from "@/app/dashboard-context"
 import { useTheme } from "@/app/theme"
 import { BrandMark } from "@/components/brand-mark"
 import { ConnectionPill } from "@/components/connection-pill"
+import { MemberAvatar } from "@/components/team/member-avatar"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { isJobActive } from "@/lib/jobs-store"
 import { cn } from "@/lib/utils"
 
-function NavLink({ to, active, children }: { to: string; active: boolean; children: React.ReactNode }) {
+/** Below `sm` the label collapses to its icon so four destinations fit a phone header. */
+function NavLink({
+  to,
+  active,
+  icon: Icon,
+  label,
+  children,
+}: {
+  to: string
+  active: boolean
+  icon: LucideIcon
+  label: string
+  children?: React.ReactNode
+}) {
   return (
     <Link
       to={to}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "relative inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",
-        "after:absolute after:inset-x-2.5 after:-bottom-[13px] after:h-0.5 after:rounded-full after:transition-colors",
+        "relative inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-sm font-medium sm:px-2.5 transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",
+        "after:absolute after:inset-x-2 after:-bottom-[13px] sm:after:inset-x-2.5 after:h-0.5 after:rounded-full after:transition-colors",
         active
           ? "text-foreground after:bg-brand"
           : "text-muted-foreground after:bg-transparent hover:bg-muted/70 hover:text-foreground",
       )}
     >
+      <Icon aria-hidden className="size-4 sm:hidden" />
+      <span className="sr-only sm:not-sr-only">{label}</span>
       {children}
     </Link>
   )
@@ -34,6 +50,7 @@ export function AppHeader() {
   const hostsActive = pathname === "/" || pathname.startsWith("/hosts")
   const jobsActive = pathname.startsWith("/jobs") && pathname !== "/jobs/new"
   const connectorsActive = pathname.startsWith("/connectors")
+  const teamActive = pathname.startsWith("/team")
   const onNewJob = pathname === "/jobs/new"
 
   let activeJobs = 0
@@ -55,16 +72,16 @@ export function AppHeader() {
         </Link>
         <span aria-hidden className="hidden h-5 w-px bg-border sm:block" />
         <nav aria-label="Primary" className="flex items-center gap-0.5">
-          <NavLink to="/" active={hostsActive}>Hosts</NavLink>
-          <NavLink to="/jobs" active={jobsActive}>
-            Jobs
+          <NavLink to="/" active={hostsActive} icon={Server} label="Hosts" />
+          <NavLink to="/jobs" active={jobsActive} icon={ListChecks} label="Jobs">
             {activeJobs > 0 && (
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-status-busy/15 px-1 text-[10px] font-semibold text-status-busy-fg tabular">
                 {activeJobs}
               </span>
             )}
           </NavLink>
-          <NavLink to="/connectors" active={connectorsActive}>Connectors</NavLink>
+          <NavLink to="/team" active={teamActive} icon={UsersRound} label="Team" />
+          <NavLink to="/connectors" active={connectorsActive} icon={Plug} label="Connectors" />
         </nav>
         <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
           <ConnectionPill connection={connection} stale={silent.size > 0} />
@@ -89,9 +106,12 @@ export function AppHeader() {
               className="hidden h-8 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-xs text-muted-foreground md:inline-flex"
               title={me.data.display_name}
             >
-              <span className="grid size-5 place-items-center rounded-full bg-muted text-muted-foreground">
-                <UserRound aria-hidden className="size-3" />
-              </span>
+              <MemberAvatar
+                login={me.data.login}
+                name={me.data.display_name}
+                src={me.data.profile_pic_url}
+                className="size-5 text-[9px] ring-0"
+              />
               <span className="max-w-28 truncate font-medium text-foreground lg:max-w-none">{me.data.login}</span>
             </span>
           )}
