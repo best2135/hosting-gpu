@@ -15,14 +15,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use protocol::{AgentMessage, BrowserEvent, HostId, Me, TelemetryRollup};
+use protocol::{AgentMessage, BrowserEvent, HostId, MAX_MESSAGE_BYTES, Me, TelemetryRollup};
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use tracing::{info, warn};
 
 use crate::{
     hub::{Hub, now_ms},
-    registry::{Hello, HelloError, PauseError},
+    registry::{AGENT_QUEUE, Hello, HelloError, PauseError},
     rollup::{MINUTE_MS, minute_of},
 };
 
@@ -107,7 +107,7 @@ async fn agent_socket(
     if headers.contains_key(ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| agent_session(hub, me, socket))
+    capped(ws).on_upgrade(move |socket| agent_session(hub, me, socket))
 }
 
 async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
@@ -128,7 +128,7 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
     };
     let (host_id, hostname) = (hello.host_id, hello.spec.hostname.clone());
     let conn = hub.new_conn();
-    let (tx, mut outbox) = mpsc::unbounded_channel();
+    let (tx, mut outbox) = mpsc::channel(AGENT_QUEUE);
     match hub.hello(conn, hello, tx).await {
         Ok(()) => {}
         Err(HelloError::OwnedBy(owner)) => {
@@ -218,7 +218,13 @@ async fn browser_socket(
     if !origin_allowed(&headers, &origins.0) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| browser_session(hub, socket))
+    capped(ws).on_upgrade(move |socket| browser_session(hub, socket))
+}
+
+/// A larger message closes the socket.
+fn capped(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
 }
 
 /// No `Origin` (not a browser), the page this coordinator serves, or an
@@ -275,6 +281,7 @@ async fn send_event(socket: &mut WebSocket, event: &BrowserEvent) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use futures_util::{SinkExt, StreamExt};
     use protocol::UserLogin;
     use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
 
@@ -346,5 +353,31 @@ mod tests {
             upgrade(&addr, "/api/agent", Some("http://localhost:5173")).await,
             403
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_cap_closes_either_socket() {
+        let addr = serve(&[]).await;
+        for path in ["/api/agent", "/api/events"] {
+            let url = format!("ws://{addr}{path}");
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let oversized = "x".repeat(MAX_MESSAGE_BYTES + 1);
+            ws.send(tungstenite::Message::Text(oversized.into()))
+                .await
+                .unwrap();
+
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if msg.is_close() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "{path} still open after an oversized message"
+            );
+        }
     }
 }

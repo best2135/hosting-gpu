@@ -7,7 +7,8 @@ use protocol::{
     BrowserEvent, CoordinatorMessage, Host, HostId, HostSpec, HostStatus, HostWithRecent,
     Telemetry, UnixMs, UserLogin,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tracing::warn;
 
 use crate::rollup::MinuteFold;
 
@@ -29,7 +30,10 @@ pub struct Now {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnId(pub u64);
 
-pub type AgentTx = UnboundedSender<CoordinatorMessage>;
+/// Messages waiting for an agent's socket. Full means the agent is not reading,
+/// and a message that does not fit is dropped.
+pub type AgentTx = mpsc::Sender<CoordinatorMessage>;
+pub const AGENT_QUEUE: usize = 8;
 
 #[derive(Debug)]
 enum Presence {
@@ -219,7 +223,7 @@ impl Registry {
     pub fn join(&mut self, admission: Admission, conn: ConnId, agent: AgentTx) -> BrowserEvent {
         let Admission { host, now } = admission;
         // The agent hears Welcome before anything the registry sends later.
-        let _ = agent.send(CoordinatorMessage::Welcome {
+        let _ = agent.try_send(CoordinatorMessage::Welcome {
             owner: host.owner.clone(),
         });
         let online = Online {
@@ -243,7 +247,7 @@ impl Registry {
         BrowserEvent::HostUpserted { host }
     }
 
-    pub fn telemetry(&mut self, conn: ConnId, sample: Telemetry, now: Now) -> Effects {
+    pub fn telemetry(&mut self, conn: ConnId, mut sample: Telemetry, now: Now) -> Effects {
         let Some((id, entry)) = self.connected(conn) else {
             return Effects::default();
         };
@@ -252,6 +256,10 @@ impl Registry {
         };
         online.last_report = now.mono;
         entry.last_seen = now.wall;
+        // A GPU the hello did not register has no spec to chart or roll up against.
+        sample
+            .gpus
+            .retain(|gpu| entry.spec.gpus.iter().any(|spec| spec.index == gpu.index));
         let mut effects = Effects::default();
         match &mut entry.minute {
             None => entry.minute = Some(MinuteFold::new(&sample)),
@@ -325,7 +333,12 @@ impl Registry {
         match &entry.presence {
             Presence::Offline => Err(PauseError::Offline),
             Presence::Online(online) => {
-                let _ = online.agent.send(CoordinatorMessage::SetPaused { paused });
+                if let Err(TrySendError::Full(_)) = online
+                    .agent
+                    .try_send(CoordinatorMessage::SetPaused { paused })
+                {
+                    warn!(host = %id.0, "agent is not reading; dropped a pause request");
+                }
                 Ok(())
             }
         }
@@ -364,12 +377,12 @@ fn upserted(id: HostId, entry: &Entry) -> Effects {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use protocol::CpuSpec;
-    use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel};
+    use protocol::{CpuSpec, GpuSpec, GpuVendor};
+    use tokio::sync::mpsc::{Receiver, channel, error::TryRecvError};
     use uuid::Uuid;
 
     use super::*;
-    use crate::rollup::tests::sample;
+    use crate::rollup::tests::{gpu, sample};
 
     const T0: UnixMs = 1_700_000_040_000;
 
@@ -411,7 +424,7 @@ pub(crate) mod tests {
 
     struct Agent {
         conn: ConnId,
-        rx: UnboundedReceiver<CoordinatorMessage>,
+        rx: Receiver<CoordinatorMessage>,
     }
 
     impl Agent {
@@ -433,7 +446,7 @@ pub(crate) mod tests {
         paused: bool,
         now: UnixMs,
     ) -> (Agent, Result<Effects, HelloError>) {
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = channel(AGENT_QUEUE);
         let hello = Hello {
             owner,
             host_id: id,
@@ -501,7 +514,7 @@ pub(crate) mod tests {
         let (first, res) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
         res.unwrap();
         reg.disconnected(first.conn);
-        let (tx, _rx) = unbounded_channel();
+        let (tx, _rx) = channel(AGENT_QUEUE);
 
         let hello = Hello {
             owner: alice(),
@@ -796,5 +809,65 @@ pub(crate) mod tests {
         assert_eq!(reg.tick(wall_jumped), Effects::default());
         assert!(!agent.socket_closed());
         assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+    }
+
+    #[test]
+    fn pause_requests_to_an_agent_that_is_not_reading_stay_bounded() {
+        let mut reg = Registry::default();
+        let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        agent.received();
+
+        for n in 0..100 {
+            assert_eq!(reg.request_pause(host_id(1), &alice(), n % 2 == 0), Ok(()));
+        }
+
+        assert_eq!(agent.received().len(), AGENT_QUEUE);
+    }
+
+    #[test]
+    fn telemetry_for_a_gpu_the_spec_does_not_list_is_dropped() {
+        let mut reg = Registry::default();
+        let mut with_gpu = spec("box");
+        with_gpu.gpus = vec![GpuSpec {
+            index: 0,
+            uuid: "GPU-0".into(),
+            name: "card".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_bytes: 16,
+            driver_version: "1".into(),
+            cuda_version: None,
+            power_limit_w: None,
+        }];
+        let hello = Hello {
+            owner: alice(),
+            host_id: host_id(1),
+            spec: with_gpu,
+            paused: false,
+        };
+        let (tx, _rx) = channel(AGENT_QUEUE);
+        let (admission, _) = reg.admit(hello, at(T0)).unwrap();
+        reg.join(admission, ConnId(1), tx);
+        let gpus = vec![gpu(0, 50.0, 1, 40.0, None), gpu(7, 99.0, 9, 90.0, None)];
+
+        let effects = reg.telemetry(ConnId(1), sample(T0 + 1_000, 1.0, 1, gpus), at(T0 + 1_000));
+        let flushed = reg.disconnected(ConnId(1));
+
+        let indices =
+            |gpus: &[protocol::GpuTelemetry]| gpus.iter().map(|g| g.index).collect::<Vec<_>>();
+        assert!(
+            matches!(&effects.events[..], [BrowserEvent::HostTelemetry { sample, .. }] if indices(&sample.gpus) == [0])
+        );
+        assert_eq!(indices(&reg.hosts()[0].recent[0].gpus), [0]);
+        let rolled_up: Vec<u32> = flushed
+            .writes
+            .into_iter()
+            .filter_map(|w| match w {
+                Write::Rollup(_, fold) => Some(fold.close().gpus),
+                _ => None,
+            })
+            .flatten()
+            .map(|g| g.index)
+            .collect();
+        assert_eq!(rolled_up, [0]);
     }
 }

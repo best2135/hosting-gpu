@@ -4,11 +4,13 @@ use std::{convert::Infallible, time::Duration};
 
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
-use protocol::{AgentMessage, CoordinatorMessage, EngineInstall, HostId, UserLogin};
+use protocol::{
+    AgentMessage, CoordinatorMessage, EngineInstall, HostId, MAX_MESSAGE_BYTES, UserLogin,
+};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, Message},
+    connect_async_with_config,
+    tungstenite::{self, Message, protocol::WebSocketConfig},
 };
 use tracing::{info, warn};
 
@@ -47,9 +49,15 @@ async fn connect(
     hardware: &mut Hardware,
     backoff: &mut Duration,
 ) -> anyhow::Result<Infallible> {
-    let (mut socket, _) = timeout(CONNECT_TIMEOUT, connect_async(url))
-        .await
-        .context("timed out connecting")??;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let (mut socket, _) = timeout(
+        CONNECT_TIMEOUT,
+        connect_async_with_config(url, Some(config), false),
+    )
+    .await
+    .context("timed out connecting")??;
     let mut reported_paused = state.is_paused();
     send(
         &mut socket,
@@ -174,6 +182,8 @@ mod tests {
         NeverWelcomes,
         /// Welcomes the agent, then stops reading, so pings go unanswered.
         GoesSilent,
+        /// Welcomes the agent, then sends a message over the size cap.
+        SendsOversized,
     }
 
     /// Runs one agent session against `coordinator` and returns how it ended,
@@ -188,12 +198,16 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             ws.next().await;
-            if let Coordinator::GoesSilent = coordinator {
+            if let Coordinator::GoesSilent | Coordinator::SendsOversized = coordinator {
                 let welcome = CoordinatorMessage::Welcome {
                     owner: UserLogin("alice@github".into()),
                 };
                 let text = serde_json::to_string(&welcome).unwrap();
                 ws.send(Message::Text(text.into())).await.unwrap();
+            }
+            if let Coordinator::SendsOversized = coordinator {
+                let oversized = "x".repeat(MAX_MESSAGE_BYTES + 1);
+                ws.send(Message::Text(oversized.into())).await.unwrap();
             }
             std::future::pending::<()>().await;
         });
@@ -229,5 +243,14 @@ mod tests {
         let ended = session_against(Coordinator::GoesSilent, Duration::from_secs(9)).await;
         let error = ended.expect("still connected after 9 s");
         assert_eq!(error.to_string(), "coordinator stopped answering");
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_cap_ends_the_session() {
+        let ended = session_against(Coordinator::SendsOversized, Duration::from_secs(3)).await;
+        assert!(
+            ended.is_some(),
+            "still connected after an oversized message"
+        );
     }
 }

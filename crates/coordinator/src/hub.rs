@@ -271,12 +271,12 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use protocol::{CoordinatorMessage, Host, HostStatus};
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::mpsc::{Receiver, channel};
 
     use super::*;
     use crate::{
         registry::{
-            Write,
+            AGENT_QUEUE, Write,
             tests::{alice, bob, host_id, spec},
         },
         rollup::tests::sample,
@@ -300,11 +300,11 @@ mod tests {
         id: HostId,
     ) -> (
         ConnId,
-        UnboundedReceiver<protocol::CoordinatorMessage>,
+        Receiver<protocol::CoordinatorMessage>,
         Result<(), HelloError>,
     ) {
         let conn = hub.new_conn();
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = channel(AGENT_QUEUE);
         let hello = Hello {
             owner,
             host_id: id,
