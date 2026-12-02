@@ -1,11 +1,16 @@
-//! Runs one task attempt across all Phase 3 workload types (Blender, Command,
-//! Container, Unreal, Unity): stages blobs, spawns the workload, streams logs
-//! and progress, uploads outputs, and cleans up the work directory and any
-//! running container on exit or cancellation.
+//! Runs one task attempt for every workload type (Blender, Command, Container,
+//! Unreal, Unity, interactive Session, Distributed rank): stages blobs, spawns
+//! the workload, streams logs and progress, uploads outputs, and cleans up the
+//! work directory and any running container on exit or cancellation.
+//!
+//! AI workloads (Container, Session, Distributed) get a soft-reclaim grace
+//! period when the host owner pauses: `docker stop --time <grace>` instead of
+//! an immediate `docker rm -f`.
 
 use std::{
     collections::VecDeque,
     ffi::OsString,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -13,19 +18,22 @@ use std::{
 
 use anyhow::Context;
 use protocol::{
-    AgentMessage, BlobHash, CyclesDevice, Engine, EngineInstall, EnvVar, InputFile, JobId,
-    OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskPayload,
+    AgentMessage, BlobHash, CyclesDevice, Engine, EngineInstall, EnvVar, HostCapabilities,
+    InputFile, JobId, OutputFile, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
     process::{Child, Command},
     sync::{mpsc, watch},
+    task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
 use tracing::{info, warn};
 
 use crate::{
     blobs::{BlobStore, hash_file},
+    hardware::protocol_now,
     state::StateDir,
 };
 
@@ -36,17 +44,29 @@ const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(5);
 const FAILURE_TAIL_LINES: usize = 50;
 /// Keep `TaskLog` frames comfortably below `protocol::MAX_MESSAGE_BYTES` (256 KiB).
 const LOG_BATCH_MAX_BYTES: usize = 128 * 1024;
+/// How long an AI workload may keep running after the host owner pauses.
+pub const DEFAULT_RECLAIM_GRACE: Duration = Duration::from_secs(60);
+const ENDPOINT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Distributed ranks bind NCCL to the tailnet so cross-host traffic works.
+const TAILSCALE_IFNAME: &str = "tailscale0";
 
 #[derive(Debug, Clone)]
 pub struct RunnerEnv {
     pub engines: Vec<EngineInstall>,
     pub gpu_count: usize,
+    pub capabilities: HostCapabilities,
+    /// Soft-reclaim grace period for AI workloads on owner pause.
+    pub reclaim_grace: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelReason {
-    /// Coordinator sent `CancelTask` or the host was paused.
-    ReportCancelled,
+    /// The coordinator sent `CancelTask`: stop now and report `Cancelled`.
+    ImmediateCancel,
+    /// The host owner paused: AI workloads get `RunnerEnv::reclaim_grace` to
+    /// shut down cleanly, everything else stops now. Reports `Cancelled`.
+    PauseReclaim,
     /// Coordinator connection dropped; stop the engine without sending a final frame.
     Disconnect,
 }
@@ -86,6 +106,10 @@ struct PreparedRun {
     progress_mode: ProgressMode,
     parse_frame_numbers: bool,
     container_name: Option<String>,
+    /// Owner pause gets a graceful `docker stop` instead of an immediate kill.
+    soft_reclaim: bool,
+    /// Published session port to probe before sending `TaskEndpoint`.
+    endpoint: Option<SocketAddr>,
 }
 
 /// Runs `assignment` to completion, emitting `TaskEvent`s to the session.
@@ -124,7 +148,7 @@ async fn run_attempt(
     }
 
     let work_path = state.work_dir(assignment.task_id, assignment.attempt);
-    let prepared = match prepare_run(assignment, env, &work_path, blobs.cache_dir()) {
+    let prepared = match prepare_run(assignment, env, &work_path, blobs.cache_dir(), state) {
         Ok(p) => p,
         Err(error) => return Some(TaskOutcome::Failed { error }),
     };
@@ -147,25 +171,12 @@ async fn run_attempt(
         if let Err(e) = tokio::fs::create_dir_all(dir).await {
             work.remove().await;
             return Some(TaskOutcome::Failed {
-                error: format!("creating cache directory {}: {e:#}", dir.display()),
+                error: format!("creating directory {}: {e:#}", dir.display()),
             });
         }
     }
 
-    let mut cmd = Command::new(&prepared.program);
-    cmd.args(&prepared.args)
-        .envs(prepared.envs.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(dir) = &prepared.current_dir {
-        cmd.current_dir(dir);
-    }
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_workload(&prepared) {
         Ok(child) => child,
         Err(e) => {
             work.remove().await;
@@ -193,15 +204,26 @@ async fn run_attempt(
         attempt: assignment.attempt,
     })));
 
+    let probe = prepared.endpoint.map(|addr| {
+        AbortOnDrop(tokio::spawn(probe_endpoint(
+            addr,
+            assignment.task_id,
+            assignment.attempt,
+            ENDPOINT_PROBE_INTERVAL,
+            events.clone(),
+        )))
+    });
     let run_result = monitor_process(
         &mut child,
         &prepared,
         assignment.task_id,
         assignment.attempt,
+        env.reclaim_grace,
         events,
         cancel_rx,
     )
     .await;
+    drop(probe);
 
     let outcome = match run_result {
         MonitorResult::Cancelled(reason) => outcome_for_cancel(reason),
@@ -236,11 +258,28 @@ async fn run_attempt(
     outcome
 }
 
+fn spawn_workload(prepared: &PreparedRun) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
+        .envs(prepared.envs.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = &prepared.current_dir {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.spawn()
+}
+
 fn prepare_run(
     assignment: &TaskAssignment,
     env: &RunnerEnv,
     work_dir: &Path,
     cache_dir: &Path,
+    state: &StateDir,
 ) -> Result<PreparedRun, String> {
     match &assignment.payload {
         TaskPayload::Blender {
@@ -311,6 +350,8 @@ fn prepare_run(
                 progress_mode: ProgressMode::Blender,
                 parse_frame_numbers: true,
                 container_name: None,
+                soft_reclaim: false,
+                endpoint: None,
             })
         }
 
@@ -347,6 +388,8 @@ fn prepare_run(
                 progress_mode: ProgressMode::Generic,
                 parse_frame_numbers: false,
                 container_name: None,
+                soft_reclaim: false,
+                endpoint: None,
             })
         }
 
@@ -359,9 +402,7 @@ fn prepare_run(
             use_gpu,
             whole_host,
         } => {
-            if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c == '\0') {
-                return Err(format!("invalid container image {image:?}"));
-            }
+            validate_image(image)?;
             validate_env_vars(custom_env).map_err(|e| format!("invalid env var: {e:#}"))?;
 
             let cname = container_name(assignment.task_id, assignment.attempt);
@@ -393,6 +434,8 @@ fn prepare_run(
                 progress_mode: ProgressMode::Generic,
                 parse_frame_numbers: false,
                 container_name: Some(cname),
+                soft_reclaim: true,
+                endpoint: None,
             })
         }
 
@@ -455,6 +498,8 @@ fn prepare_run(
                 progress_mode: ProgressMode::Generic,
                 parse_frame_numbers: true,
                 container_name: None,
+                soft_reclaim: false,
+                endpoint: None,
             })
         }
 
@@ -516,9 +561,382 @@ fn prepare_run(
                 progress_mode: ProgressMode::Generic,
                 parse_frame_numbers: false,
                 container_name: None,
+                soft_reclaim: false,
+                endpoint: None,
+            })
+        }
+
+        TaskPayload::Session {
+            runtime,
+            image,
+            command,
+            env: custom_env,
+            port,
+            persist_workspace,
+            owner,
+            base_path,
+            auth_token,
+            use_gpu,
+            whole_host,
+        } => {
+            require_docker(&env.capabilities, *use_gpu)?;
+            validate_image(image)?;
+            validate_env_vars(custom_env).map_err(|e| format!("invalid env var: {e:#}"))?;
+            if *port == 0 {
+                return Err("session port must be greater than 0".into());
+            }
+
+            let bind_ip = session_bind_ip(&env.capabilities);
+            let host_port = allocate_port(bind_ip)
+                .map_err(|e| format!("allocating a session port on {bind_ip}: {e}"))?;
+            let bind = SocketAddr::new(bind_ip, host_port);
+            let cname = container_name(assignment.task_id, assignment.attempt);
+            let caches = CacheDirs::new(cache_dir);
+            // Without persistence the workspace lives and dies with the work dir,
+            // so `/workspace` (Jupyter's notebook dir) always exists.
+            let workspace_dir = if *persist_workspace {
+                state.workspace_dir(&owner.0)
+            } else {
+                work_dir.join("workspace")
+            };
+            let args = session_docker_args(&SessionLaunch {
+                container_name: &cname,
+                work_dir,
+                workspace_dir: &workspace_dir,
+                caches: &caches,
+                job_id: assignment.job_id,
+                gpu_index: assignment.gpu_index,
+                bind,
+                runtime: *runtime,
+                image,
+                command,
+                env: custom_env,
+                port: *port,
+                base_path,
+                auth_token,
+                use_gpu: *use_gpu,
+                whole_host: *whole_host,
+            });
+
+            let mut ensure_dirs = caches.dirs();
+            ensure_dirs.push(workspace_dir);
+            Ok(PreparedRun {
+                label: "session",
+                program: PathBuf::from("docker"),
+                args,
+                envs: Vec::new(),
+                current_dir: None,
+                ensure_dirs,
+                progress_mode: ProgressMode::Generic,
+                parse_frame_numbers: false,
+                container_name: Some(cname),
+                soft_reclaim: true,
+                endpoint: Some(bind),
+            })
+        }
+
+        TaskPayload::Distributed {
+            image,
+            command,
+            env: custom_env,
+            node_rank,
+            world_size,
+            master_addr,
+            master_port,
+            use_gpu,
+            whole_host,
+        } => {
+            require_docker(&env.capabilities, *use_gpu)?;
+            validate_image(image)?;
+            validate_env_vars(custom_env).map_err(|e| format!("invalid env var: {e:#}"))?;
+            if master_addr.is_empty() || master_addr.chars().any(|c| c.is_whitespace() || c == '\0')
+            {
+                return Err(format!("invalid master_addr {master_addr:?}"));
+            }
+            if *master_port == 0 {
+                return Err("master_port must be greater than 0".into());
+            }
+            if *world_size == 0 || node_rank >= world_size {
+                return Err(format!(
+                    "node_rank {node_rank} is outside world_size {world_size}"
+                ));
+            }
+
+            let cname = container_name(assignment.task_id, assignment.attempt);
+            let caches = CacheDirs::new(cache_dir);
+            let local_world_size = if *use_gpu && *whole_host {
+                env.gpu_count.max(1) as u32
+            } else {
+                1
+            };
+            let args = distributed_docker_args(&DistributedLaunch {
+                container_name: &cname,
+                work_dir,
+                caches: &caches,
+                job_id: assignment.job_id,
+                gpu_index: assignment.gpu_index,
+                image,
+                command,
+                env: custom_env,
+                node_rank: *node_rank,
+                world_size: *world_size,
+                master_addr,
+                master_port: *master_port,
+                local_world_size,
+                on_tailnet: env.capabilities.tailscale_ip.is_some(),
+                use_gpu: *use_gpu,
+                whole_host: *whole_host,
+            });
+
+            Ok(PreparedRun {
+                label: "distributed",
+                program: PathBuf::from("docker"),
+                args,
+                envs: Vec::new(),
+                current_dir: None,
+                ensure_dirs: caches.dirs(),
+                progress_mode: ProgressMode::Generic,
+                parse_frame_numbers: false,
+                container_name: Some(cname),
+                soft_reclaim: true,
+                endpoint: None,
             })
         }
     }
+}
+
+fn require_docker(caps: &HostCapabilities, use_gpu: bool) -> Result<(), String> {
+    if !caps.docker {
+        return Err("docker is not available on this host".into());
+    }
+    if use_gpu && !caps.docker_gpu {
+        return Err("docker on this host cannot pass through GPUs (--gpus)".into());
+    }
+    Ok(())
+}
+
+fn validate_image(image: &str) -> Result<(), String> {
+    if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c == '\0') {
+        return Err(format!("invalid container image {image:?}"));
+    }
+    Ok(())
+}
+
+/// The tailnet address when the host has one, so the coordinator can reach
+/// the session from another machine, else loopback.
+pub fn session_bind_ip(caps: &HostCapabilities) -> IpAddr {
+    caps.tailscale_ip
+        .as_deref()
+        .and_then(|ip| ip.parse().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// A port the kernel reports free on `ip`. Docker binds it moments later.
+fn allocate_port(ip: IpAddr) -> std::io::Result<u16> {
+    Ok(std::net::TcpListener::bind((ip, 0))?.local_addr()?.port())
+}
+
+/// Shared model, dataset and pip caches, reused across containers on a host.
+#[derive(Debug, Clone)]
+pub struct CacheDirs {
+    pub huggingface: PathBuf,
+    pub datasets: PathBuf,
+    pub pip: PathBuf,
+}
+
+impl CacheDirs {
+    pub fn new(cache_dir: &Path) -> Self {
+        Self {
+            huggingface: cache_dir.join("huggingface"),
+            datasets: cache_dir.join("datasets"),
+            pip: cache_dir.join("pip"),
+        }
+    }
+
+    fn dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.huggingface.clone(),
+            self.datasets.clone(),
+            self.pip.clone(),
+        ]
+    }
+
+    /// `-v` mounts and the env vars that point tools at them.
+    fn push_docker_args(&self, args: &mut Vec<OsString>) {
+        for (host, container) in [
+            (&self.huggingface, "/cache/huggingface"),
+            (&self.datasets, "/datasets"),
+            (&self.pip, "/cache/pip"),
+        ] {
+            args.push(OsString::from("-v"));
+            args.push(mount_arg(host, container));
+        }
+        push_env(args, "HF_HOME", "/cache/huggingface");
+        push_env(args, "HUGGINGFACE_HUB_CACHE", "/cache/huggingface/hub");
+        push_env(args, "PIP_CACHE_DIR", "/cache/pip");
+    }
+}
+
+fn push_env(args: &mut Vec<OsString>, key: &str, value: impl std::fmt::Display) {
+    args.push(OsString::from("-e"));
+    args.push(OsString::from(format!("{key}={value}")));
+}
+
+fn push_gpu_flags(args: &mut Vec<OsString>, use_gpu: bool, whole_host: bool, gpu_index: u32) {
+    if use_gpu {
+        args.push(OsString::from("--gpus"));
+        if whole_host {
+            args.push(OsString::from("all"));
+        } else {
+            args.push(OsString::from(format!("device={gpu_index}")));
+        }
+    }
+}
+
+/// Everything `session_docker_args` needs for one interactive session attempt.
+pub struct SessionLaunch<'a> {
+    pub container_name: &'a str,
+    pub work_dir: &'a Path,
+    pub workspace_dir: &'a Path,
+    pub caches: &'a CacheDirs,
+    pub job_id: JobId,
+    pub gpu_index: u32,
+    /// Host address docker publishes the session port on.
+    pub bind: SocketAddr,
+    pub runtime: SessionRuntime,
+    pub image: &'a str,
+    pub command: &'a [String],
+    pub env: &'a [EnvVar],
+    /// Port the server listens on inside the container.
+    pub port: u16,
+    pub base_path: &'a str,
+    pub auth_token: &'a str,
+    pub use_gpu: bool,
+    pub whole_host: bool,
+}
+
+/// Builds the `docker run` CLI arguments for a `TaskPayload::Session` attempt.
+pub fn session_docker_args(launch: &SessionLaunch<'_>) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("run"),
+        OsString::from("--rm"),
+        OsString::from("--name"),
+        OsString::from(launch.container_name),
+        OsString::from("-p"),
+        OsString::from(format!("{}:{}", launch.bind, launch.port)),
+    ];
+    launch.caches.push_docker_args(&mut args);
+    let mut inputs = mount_arg(launch.work_dir, "/inputs");
+    inputs.push(":ro");
+    args.extend([
+        OsString::from("-v"),
+        mount_arg(launch.workspace_dir, "/workspace"),
+        OsString::from("-v"),
+        inputs,
+        OsString::from("-v"),
+        mount_arg(&launch.work_dir.join("out"), "/outputs"),
+        OsString::from("-w"),
+        OsString::from("/workspace"),
+    ]);
+    push_env(&mut args, "OUT_DIR", "/outputs");
+    push_env(&mut args, "SESSION_PORT", launch.port);
+    push_env(&mut args, "SESSION_BASE_PATH", launch.base_path);
+    push_env(&mut args, "SESSION_TOKEN", launch.auth_token);
+    push_env(&mut args, "JOB_ID", launch.job_id.0);
+    for var in launch.env {
+        push_env(&mut args, &var.key, &var.value);
+    }
+    push_gpu_flags(
+        &mut args,
+        launch.use_gpu,
+        launch.whole_host,
+        launch.gpu_index,
+    );
+    args.push(OsString::from(launch.image));
+    if launch.command.is_empty() && launch.runtime == SessionRuntime::Jupyter {
+        args.extend(
+            [
+                "jupyter".to_owned(),
+                "lab".to_owned(),
+                "--ip=0.0.0.0".to_owned(),
+                format!("--port={}", launch.port),
+                "--no-browser".to_owned(),
+                "--allow-root".to_owned(),
+                format!("--ServerApp.base_url={}", launch.base_path),
+                format!("--ServerApp.token={}", launch.auth_token),
+                "--ServerApp.allow_origin=*".to_owned(),
+                "--notebook-dir=/workspace".to_owned(),
+            ]
+            .map(OsString::from),
+        );
+    } else {
+        args.extend(launch.command.iter().map(OsString::from));
+    }
+    args
+}
+
+/// Everything `distributed_docker_args` needs for one rank.
+pub struct DistributedLaunch<'a> {
+    pub container_name: &'a str,
+    pub work_dir: &'a Path,
+    pub caches: &'a CacheDirs,
+    pub job_id: JobId,
+    pub gpu_index: u32,
+    pub image: &'a str,
+    pub command: &'a [String],
+    pub env: &'a [EnvVar],
+    pub node_rank: u32,
+    pub world_size: u32,
+    pub master_addr: &'a str,
+    pub master_port: u16,
+    pub local_world_size: u32,
+    /// The host has a Tailscale address, so NCCL should use `tailscale0`.
+    pub on_tailnet: bool,
+    pub use_gpu: bool,
+    pub whole_host: bool,
+}
+
+/// Builds the `docker run` CLI arguments for a `TaskPayload::Distributed` rank.
+pub fn distributed_docker_args(launch: &DistributedLaunch<'_>) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("run"),
+        OsString::from("--rm"),
+        OsString::from("--name"),
+        OsString::from(launch.container_name),
+        OsString::from("--network"),
+        OsString::from("host"),
+        OsString::from("--ipc=host"),
+        OsString::from("-v"),
+        mount_arg(launch.work_dir, "/work"),
+        OsString::from("-v"),
+        mount_arg(&launch.work_dir.join("out"), "/outputs"),
+    ];
+    launch.caches.push_docker_args(&mut args);
+    args.extend([OsString::from("-w"), OsString::from("/work")]);
+    push_env(&mut args, "OUT_DIR", "/outputs");
+    push_env(&mut args, "WORK_DIR", "/work");
+    push_env(&mut args, "JOB_ID", launch.job_id.0);
+    push_env(&mut args, "MASTER_ADDR", launch.master_addr);
+    push_env(&mut args, "MASTER_PORT", launch.master_port);
+    push_env(&mut args, "WORLD_SIZE", launch.world_size);
+    push_env(&mut args, "NODE_RANK", launch.node_rank);
+    push_env(&mut args, "RANK", launch.node_rank);
+    push_env(&mut args, "LOCAL_WORLD_SIZE", launch.local_world_size);
+    if launch.on_tailnet && !launch.env.iter().any(|v| v.key == "NCCL_SOCKET_IFNAME") {
+        push_env(&mut args, "NCCL_SOCKET_IFNAME", TAILSCALE_IFNAME);
+    }
+    for var in launch.env {
+        push_env(&mut args, &var.key, &var.value);
+    }
+    push_gpu_flags(
+        &mut args,
+        launch.use_gpu,
+        launch.whole_host,
+        launch.gpu_index,
+    );
+    args.push(OsString::from(launch.image));
+    args.extend(launch.command.iter().map(OsString::from));
+    args
 }
 
 pub fn find_engine<'a>(
@@ -625,7 +1043,7 @@ fn resolve_unity_executable(install_path: &Path) -> PathBuf {
 
 fn outcome_for_cancel(reason: CancelReason) -> Option<TaskOutcome> {
     match reason {
-        CancelReason::ReportCancelled => Some(TaskOutcome::Cancelled),
+        CancelReason::ImmediateCancel | CancelReason::PauseReclaim => Some(TaskOutcome::Cancelled),
         CancelReason::Disconnect => None,
     }
 }
@@ -692,6 +1110,7 @@ async fn monitor_process(
     prepared: &PreparedRun,
     task_id: TaskId,
     attempt: u32,
+    reclaim_grace: Duration,
     events: &mpsc::UnboundedSender<TaskEvent>,
     cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
 ) -> MonitorResult {
@@ -715,14 +1134,39 @@ async fn monitor_process(
     );
     flush_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    while stdout.is_some() || stderr.is_some() {
+    // Set once an owner pause starts a soft reclaim. Logs keep streaming until
+    // the workload exits on its own or the deadline passes.
+    let mut reclaim: Option<Reclaim> = None;
+
+    let status = loop {
+        let deadline = reclaim.as_ref().map(|r| r.deadline);
         tokio::select! {
-            reason = wait_cancel(cancel_rx) => {
-                cleanup_process(child, prepared.label, prepared.container_name.as_deref()).await;
-                if reason == CancelReason::ReportCancelled {
-                    flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
+            reason = wait_cancel_beyond_reclaim(cancel_rx, reclaim.is_some()) => {
+                if reason == CancelReason::PauseReclaim && prepared.soft_reclaim {
+                    reclaim = Some(begin_reclaim(
+                        prepared,
+                        task_id,
+                        attempt,
+                        reclaim_grace,
+                        events,
+                    ));
+                } else {
+                    cleanup_process(child, prepared.label, prepared.container_name.as_deref())
+                        .await;
+                    if reason != CancelReason::Disconnect {
+                        flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
+                    }
+                    return MonitorResult::Cancelled(reason);
                 }
-                return MonitorResult::Cancelled(reason);
+            }
+            _ = sleep_until_opt(deadline) => {
+                warn!(
+                    workload = prepared.label,
+                    "soft-reclaim grace expired; force removing workload"
+                );
+                cleanup_process(child, prepared.label, prepared.container_name.as_deref()).await;
+                flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
+                return MonitorResult::Cancelled(CancelReason::PauseReclaim);
             }
             _ = flush_tick.tick() => {
                 flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
@@ -780,21 +1224,8 @@ async fn monitor_process(
                     }
                 }
             }
+            status = child.wait(), if stdout.is_none() && stderr.is_none() => break status,
         }
-    }
-
-    let status = tokio::select! {
-        reason = wait_cancel(cancel_rx) => {
-            cleanup_process(child, prepared.label, prepared.container_name.as_deref()).await;
-            if reason == CancelReason::ReportCancelled {
-                flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
-            }
-            return MonitorResult::Cancelled(reason);
-        }
-        status = child.wait() => match status {
-            Ok(s) => s,
-            Err(e) => return MonitorResult::Error(e.into()),
-        },
     };
 
     if progress_dirty {
@@ -808,10 +1239,125 @@ async fn monitor_process(
         &mut pending_log_bytes,
     );
 
-    MonitorResult::Exited {
-        status,
-        tail: tail_logs.into_iter().collect(),
+    match status {
+        Err(e) => MonitorResult::Error(e.into()),
+        // A workload that shut down inside its grace period was still reclaimed.
+        Ok(_) if reclaim.is_some() => MonitorResult::Cancelled(CancelReason::PauseReclaim),
+        Ok(status) => MonitorResult::Exited {
+            status,
+            tail: tail_logs.into_iter().collect(),
+        },
     }
+}
+
+/// A soft reclaim in progress: `docker stop` is running and the workload
+/// is force removed at `deadline` if it has not exited by then.
+struct Reclaim {
+    deadline: Instant,
+    _stop: Option<AbortOnDrop>,
+}
+
+fn begin_reclaim(
+    prepared: &PreparedRun,
+    task_id: TaskId,
+    attempt: u32,
+    grace: Duration,
+    events: &mpsc::UnboundedSender<TaskEvent>,
+) -> Reclaim {
+    let deadline_at = protocol_now() + i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
+    info!(
+        task = %task_id.0,
+        attempt,
+        workload = prepared.label,
+        grace_ms = grace.as_millis() as u64,
+        "host paused; soft-reclaiming workload"
+    );
+    let _ = events.send(TaskEvent::Message(Box::new(AgentMessage::TaskReclaiming {
+        task_id,
+        attempt,
+        deadline_at,
+    })));
+    let stop = prepared
+        .container_name
+        .clone()
+        .map(|name| AbortOnDrop(tokio::spawn(docker_stop(name, grace))));
+    Reclaim {
+        deadline: Instant::now() + grace,
+        _stop: stop,
+    }
+}
+
+/// `docker stop` sends SIGTERM, then SIGKILL after `grace` (rounded up to whole seconds).
+async fn docker_stop(container_name: String, grace: Duration) {
+    let grace_secs = grace.as_millis().div_ceil(1000).to_string();
+    let mut cmd = Command::new("docker");
+    cmd.args(["stop", "--time", &grace_secs, &container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match cmd.status().await {
+        Ok(status) if !status.success() => {
+            warn!(container = container_name, %status, "docker stop failed");
+        }
+        Ok(_) => {}
+        Err(e) => warn!(container = container_name, "spawning docker stop: {e}"),
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Aborts the task when dropped, so helpers never outlive the attempt.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Polls `addr` until the session answers, then sends `TaskEndpoint` once.
+async fn probe_endpoint(
+    addr: SocketAddr,
+    task_id: TaskId,
+    attempt: u32,
+    interval: Duration,
+    events: mpsc::UnboundedSender<TaskEvent>,
+) {
+    while !endpoint_ready(addr).await {
+        tokio::time::sleep(interval).await;
+    }
+    info!(task = %task_id.0, attempt, %addr, "session endpoint is ready");
+    let _ = events.send(TaskEvent::Message(Box::new(AgentMessage::TaskEndpoint {
+        task_id,
+        attempt,
+        upstream_url: format!("http://{addr}"),
+    })));
+}
+
+/// Docker's userland proxy accepts connections on a published port before
+/// the server inside the container listens, then hangs up. So the port only
+/// counts as ready once a request on it gets at least one byte back.
+async fn endpoint_ready(addr: SocketAddr) -> bool {
+    let probe = async {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await?;
+        let mut byte = [0u8; 1];
+        Ok::<_, std::io::Error>(stream.read(&mut byte).await? > 0)
+    };
+    matches!(
+        tokio::time::timeout(ENDPOINT_PROBE_TIMEOUT, probe).await,
+        Ok(Ok(true))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -971,15 +1517,23 @@ async fn read_optional_line<R: tokio::io::AsyncRead + Unpin>(
 }
 
 async fn wait_cancel(cancel_rx: &mut watch::Receiver<Option<CancelReason>>) -> CancelReason {
-    if let Some(reason) = *cancel_rx.borrow() {
-        return reason;
-    }
+    wait_cancel_beyond_reclaim(cancel_rx, false).await
+}
+
+/// The cancel reason, ignoring `PauseReclaim` while `reclaiming` so only an
+/// escalation to a user cancel or a disconnect ends the grace period early.
+async fn wait_cancel_beyond_reclaim(
+    cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
+    reclaiming: bool,
+) -> CancelReason {
     loop {
+        match *cancel_rx.borrow_and_update() {
+            Some(CancelReason::PauseReclaim) if reclaiming => {}
+            Some(reason) => return reason,
+            None => {}
+        }
         if cancel_rx.changed().await.is_err() {
             return CancelReason::Disconnect;
-        }
-        if let Some(reason) = *cancel_rx.borrow() {
-            return reason;
         }
     }
 }
@@ -1376,17 +1930,9 @@ pub fn docker_args(
         OsString::from("HF_HOME=/cache/huggingface"),
     ];
     for var in custom_env {
-        args.push(OsString::from("-e"));
-        args.push(OsString::from(format!("{}={}", var.key, var.value)));
+        push_env(&mut args, &var.key, &var.value);
     }
-    if use_gpu {
-        args.push(OsString::from("--gpus"));
-        if whole_host {
-            args.push(OsString::from("all"));
-        } else {
-            args.push(OsString::from(format!("device={gpu_index}")));
-        }
-    }
+    push_gpu_flags(&mut args, use_gpu, whole_host, gpu_index);
     args.push(OsString::from(image));
     for arg in command {
         args.push(OsString::from(arg));
@@ -1992,6 +2538,730 @@ mod tests {
         assert!(
             resolve_unreal_project_path(Path::new("/work/t1"), "/srv/ue/Game.uproject", true)
                 .is_err()
+        );
+    }
+
+    fn caches() -> CacheDirs {
+        CacheDirs::new(Path::new("/cache"))
+    }
+
+    fn env_var(key: &str, value: &str) -> EnvVar {
+        EnvVar {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    fn session_launch<'a>(
+        caches: &'a CacheDirs,
+        runtime: SessionRuntime,
+        command: &'a [String],
+        env: &'a [EnvVar],
+    ) -> SessionLaunch<'a> {
+        SessionLaunch {
+            container_name: "hosting-gpu-t-1",
+            work_dir: Path::new("/state/work/t-1"),
+            workspace_dir: Path::new("/state/workspaces/alice_github"),
+            caches,
+            job_id: JobId(Uuid::nil()),
+            gpu_index: 1,
+            bind: "100.64.0.12:41234".parse().unwrap(),
+            runtime,
+            image: "jupyter/pytorch:latest",
+            command,
+            env,
+            port: 8888,
+            base_path: "/sessions/abc",
+            auth_token: "deadbeef",
+            use_gpu: true,
+            whole_host: false,
+        }
+    }
+
+    fn gpu_flag(args: &[String]) -> Option<&str> {
+        let pos = args.iter().position(|a| a == "--gpus")?;
+        Some(args[pos + 1].as_str())
+    }
+
+    #[test]
+    fn session_jupyter_defaults_to_jupyter_lab_with_mounts_env_and_gpu() {
+        let caches = caches();
+        let env = [env_var("SEED", "7")];
+        let args = to_strings(&session_docker_args(&session_launch(
+            &caches,
+            SessionRuntime::Jupyter,
+            &[],
+            &env,
+        )));
+
+        assert_eq!(args[0..4], ["run", "--rm", "--name", "hosting-gpu-t-1"]);
+        let p = args.iter().position(|a| a == "-p").unwrap();
+        assert_eq!(args[p + 1], "100.64.0.12:41234:8888");
+        for mount in [
+            "/cache/huggingface:/cache/huggingface",
+            "/cache/datasets:/datasets",
+            "/cache/pip:/cache/pip",
+            "/state/workspaces/alice_github:/workspace",
+            "/state/work/t-1:/inputs:ro",
+            "/state/work/t-1/out:/outputs",
+        ] {
+            let pos = args.iter().position(|a| a == mount).unwrap_or_else(|| {
+                panic!("missing mount {mount} in {args:?}");
+            });
+            assert_eq!(args[pos - 1], "-v");
+        }
+        for var in [
+            "HF_HOME=/cache/huggingface",
+            "HUGGINGFACE_HUB_CACHE=/cache/huggingface/hub",
+            "PIP_CACHE_DIR=/cache/pip",
+            "OUT_DIR=/outputs",
+            "SESSION_PORT=8888",
+            "SESSION_BASE_PATH=/sessions/abc",
+            "SESSION_TOKEN=deadbeef",
+            &format!("JOB_ID={}", Uuid::nil()),
+            "SEED=7",
+        ] {
+            let pos = args.iter().position(|a| a == var).unwrap_or_else(|| {
+                panic!("missing env {var} in {args:?}");
+            });
+            assert_eq!(args[pos - 1], "-e");
+        }
+        assert_eq!(gpu_flag(&args), Some("device=1"));
+
+        let image = args
+            .iter()
+            .position(|a| a == "jupyter/pytorch:latest")
+            .unwrap();
+        assert_eq!(
+            args[image + 1..],
+            [
+                "jupyter",
+                "lab",
+                "--ip=0.0.0.0",
+                "--port=8888",
+                "--no-browser",
+                "--allow-root",
+                "--ServerApp.base_url=/sessions/abc",
+                "--ServerApp.token=deadbeef",
+                "--ServerApp.allow_origin=*",
+                "--notebook-dir=/workspace",
+            ]
+        );
+    }
+
+    #[test]
+    fn session_custom_command_and_image_entrypoint_runtimes() {
+        let caches = caches();
+        let cmd = vec![
+            "python".to_string(),
+            "main.py".to_string(),
+            "--listen".to_string(),
+        ];
+        let jupyter_custom = to_strings(&session_docker_args(&session_launch(
+            &caches,
+            SessionRuntime::Jupyter,
+            &cmd,
+            &[],
+        )));
+        assert_eq!(
+            jupyter_custom[jupyter_custom.len() - 4..],
+            ["jupyter/pytorch:latest", "python", "main.py", "--listen"]
+        );
+        assert!(!jupyter_custom.iter().any(|a| a == "lab"));
+
+        for runtime in [
+            SessionRuntime::ComfyUi,
+            SessionRuntime::Vllm,
+            SessionRuntime::Custom,
+        ] {
+            let args = to_strings(&session_docker_args(&session_launch(
+                &caches,
+                runtime,
+                &[],
+                &[],
+            )));
+            assert_eq!(
+                args.last().unwrap(),
+                "jupyter/pytorch:latest",
+                "{runtime:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_gpu_flags_follow_use_gpu_and_whole_host() {
+        let caches = caches();
+        let mut launch = session_launch(&caches, SessionRuntime::Vllm, &[], &[]);
+        launch.whole_host = true;
+        assert_eq!(
+            gpu_flag(&to_strings(&session_docker_args(&launch))),
+            Some("all")
+        );
+        launch.use_gpu = false;
+        assert_eq!(gpu_flag(&to_strings(&session_docker_args(&launch))), None);
+    }
+
+    #[test]
+    fn session_binds_the_tailnet_address_when_present_else_loopback() {
+        let mut caps = HostCapabilities::default();
+        assert_eq!(session_bind_ip(&caps), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        caps.tailscale_ip = Some("100.64.0.12".into());
+        assert_eq!(
+            session_bind_ip(&caps),
+            "100.64.0.12".parse::<IpAddr>().unwrap()
+        );
+        caps.tailscale_ip = Some("not an ip".into());
+        assert_eq!(session_bind_ip(&caps), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    fn temp_state() -> (PathBuf, StateDir) {
+        let base = std::env::temp_dir().join(format!("hosting-gpu-runner-{}", Uuid::new_v4()));
+        let state = StateDir::new(base.join("state")).unwrap();
+        (base, state)
+    }
+
+    fn docker_env(docker: bool, docker_gpu: bool) -> RunnerEnv {
+        RunnerEnv {
+            engines: vec![],
+            gpu_count: 4,
+            capabilities: HostCapabilities {
+                docker,
+                docker_gpu,
+                ..Default::default()
+            },
+            reclaim_grace: DEFAULT_RECLAIM_GRACE,
+        }
+    }
+
+    fn assignment(payload: TaskPayload) -> TaskAssignment {
+        TaskAssignment {
+            task_id: TaskId(Uuid::new_v4()),
+            job_id: JobId(Uuid::nil()),
+            attempt: 3,
+            gpu_index: 2,
+            inputs: vec![],
+            payload,
+        }
+    }
+
+    fn session_payload(persist_workspace: bool, use_gpu: bool) -> TaskPayload {
+        TaskPayload::Session {
+            runtime: SessionRuntime::Jupyter,
+            image: "jupyter/pytorch:latest".into(),
+            command: vec![],
+            env: vec![],
+            port: 8888,
+            persist_workspace,
+            owner: protocol::UserLogin("../alice@github".into()),
+            base_path: "/sessions/abc".into(),
+            auth_token: "tok".into(),
+            use_gpu,
+            whole_host: false,
+        }
+    }
+
+    #[test]
+    fn prepares_a_session_on_loopback_with_a_sanitized_per_user_workspace() {
+        let (base, state) = temp_state();
+        let a = assignment(session_payload(true, true));
+        let work = state.work_dir(a.task_id, a.attempt);
+        let prepared = prepare_run(
+            &a,
+            &docker_env(true, true),
+            &work,
+            &base.join("cache"),
+            &state,
+        )
+        .unwrap();
+
+        let bind = prepared.endpoint.expect("session has an endpoint");
+        assert_eq!(bind.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(bind.port(), 0);
+        assert_eq!(prepared.container_name, Some(container_name(a.task_id, 3)));
+        assert!(prepared.soft_reclaim);
+
+        let args = to_strings(&prepared.args);
+        assert!(args.contains(&format!("127.0.0.1:{}:8888", bind.port())));
+        let workspace = state.workspace_dir("../alice@github");
+        assert!(workspace.ends_with("workspaces/.._alice_github"));
+        assert!(args.contains(&format!("{}:/workspace", workspace.display())));
+        assert!(prepared.ensure_dirs.contains(&workspace));
+        assert!(prepared.ensure_dirs.contains(&base.join("cache/pip")));
+
+        let ephemeral = assignment(session_payload(false, true));
+        let work = state.work_dir(ephemeral.task_id, ephemeral.attempt);
+        let prepared = prepare_run(
+            &ephemeral,
+            &docker_env(true, true),
+            &work,
+            &base.join("cache"),
+            &state,
+        )
+        .unwrap();
+        let args = to_strings(&prepared.args);
+        assert!(args.contains(&format!("{}:/workspace", work.join("workspace").display())));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn session_and_distributed_require_docker_and_docker_gpu() {
+        let (base, state) = temp_state();
+        let cache = base.join("cache");
+        let distributed = |use_gpu| TaskPayload::Distributed {
+            image: "img".into(),
+            command: vec![],
+            env: vec![],
+            node_rank: 0,
+            world_size: 2,
+            master_addr: "100.64.0.1".into(),
+            master_port: 29500,
+            use_gpu,
+            whole_host: true,
+        };
+        for payload in [session_payload(true, true), distributed(true)] {
+            let a = assignment(payload);
+            let work = state.work_dir(a.task_id, a.attempt);
+            let err =
+                prepare_run(&a, &docker_env(false, false), &work, &cache, &state).unwrap_err();
+            assert!(err.contains("docker is not available"), "{err}");
+            let err = prepare_run(&a, &docker_env(true, false), &work, &cache, &state).unwrap_err();
+            assert!(err.contains("GPUs"), "{err}");
+            assert!(prepare_run(&a, &docker_env(true, true), &work, &cache, &state).is_ok());
+        }
+        for payload in [session_payload(true, false), distributed(false)] {
+            let a = assignment(payload);
+            let work = state.work_dir(a.task_id, a.attempt);
+            assert!(prepare_run(&a, &docker_env(true, false), &work, &cache, &state).is_ok());
+        }
+
+        let unassigned = assignment(TaskPayload::Distributed {
+            image: "img".into(),
+            command: vec![],
+            env: vec![],
+            node_rank: 2,
+            world_size: 2,
+            master_addr: "".into(),
+            master_port: 29500,
+            use_gpu: false,
+            whole_host: false,
+        });
+        let work = state.work_dir(unassigned.task_id, 3);
+        let err =
+            prepare_run(&unassigned, &docker_env(true, true), &work, &cache, &state).unwrap_err();
+        assert!(err.contains("master_addr"), "{err}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn only_ai_workloads_get_a_soft_reclaim() {
+        let (base, state) = temp_state();
+        let cache = base.join("cache");
+        let command = assignment(TaskPayload::Command {
+            script: "true".into(),
+            env: vec![],
+            task_index: 0,
+            task_count: 1,
+            whole_host: false,
+        });
+        let container = assignment(TaskPayload::Container {
+            image: "img".into(),
+            command: vec![],
+            env: vec![],
+            task_index: 0,
+            task_count: 1,
+            use_gpu: false,
+            whole_host: false,
+        });
+        let env = docker_env(true, true);
+        let work = state.work_dir(command.task_id, 3);
+        assert!(
+            !prepare_run(&command, &env, &work, &cache, &state)
+                .unwrap()
+                .soft_reclaim
+        );
+        assert!(
+            prepare_run(&container, &env, &work, &cache, &state)
+                .unwrap()
+                .soft_reclaim
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn distributed_launch<'a>(caches: &'a CacheDirs, env: &'a [EnvVar]) -> DistributedLaunch<'a> {
+        DistributedLaunch {
+            container_name: "hosting-gpu-t-1",
+            work_dir: Path::new("/state/work/t-1"),
+            caches,
+            job_id: JobId(Uuid::nil()),
+            gpu_index: 0,
+            image: "pytorch/pytorch:latest",
+            command: &[],
+            env,
+            node_rank: 1,
+            world_size: 3,
+            master_addr: "100.64.0.1",
+            master_port: 29500,
+            local_world_size: 4,
+            on_tailnet: true,
+            use_gpu: true,
+            whole_host: true,
+        }
+    }
+
+    #[test]
+    fn distributed_rank_uses_host_networking_and_torch_rendezvous_env() {
+        let caches = caches();
+        let cmd = vec!["torchrun".to_string(), "train.py".to_string()];
+        let mut launch = distributed_launch(&caches, &[]);
+        launch.command = &cmd;
+        let args = to_strings(&distributed_docker_args(&launch));
+
+        assert_eq!(args[0..4], ["run", "--rm", "--name", "hosting-gpu-t-1"]);
+        let net = args.iter().position(|a| a == "--network").unwrap();
+        assert_eq!(args[net + 1], "host");
+        assert!(args.contains(&"--ipc=host".to_string()));
+        for mount in [
+            "/state/work/t-1:/work",
+            "/state/work/t-1/out:/outputs",
+            "/cache/huggingface:/cache/huggingface",
+            "/cache/datasets:/datasets",
+            "/cache/pip:/cache/pip",
+        ] {
+            assert!(args.contains(&mount.to_string()), "missing {mount}");
+        }
+        for var in [
+            "MASTER_ADDR=100.64.0.1",
+            "MASTER_PORT=29500",
+            "WORLD_SIZE=3",
+            "NODE_RANK=1",
+            "RANK=1",
+            "LOCAL_WORLD_SIZE=4",
+            "NCCL_SOCKET_IFNAME=tailscale0",
+            "OUT_DIR=/outputs",
+            "WORK_DIR=/work",
+            "HF_HOME=/cache/huggingface",
+            &format!("JOB_ID={}", Uuid::nil()),
+        ] {
+            let pos = args.iter().position(|a| a == var).unwrap_or_else(|| {
+                panic!("missing env {var} in {args:?}");
+            });
+            assert_eq!(args[pos - 1], "-e");
+        }
+        assert_eq!(gpu_flag(&args), Some("all"));
+        assert_eq!(
+            args[args.len() - 3..],
+            ["pytorch/pytorch:latest", "torchrun", "train.py"]
+        );
+    }
+
+    #[test]
+    fn distributed_nccl_interface_respects_user_env_and_tailnet() {
+        let caches = caches();
+        let user = [
+            env_var("NCCL_SOCKET_IFNAME", "eth0"),
+            env_var("MASTER_PORT", "1"),
+        ];
+        let args = to_strings(&distributed_docker_args(&distributed_launch(
+            &caches, &user,
+        )));
+        assert!(!args.contains(&"NCCL_SOCKET_IFNAME=tailscale0".to_string()));
+        assert!(args.contains(&"NCCL_SOCKET_IFNAME=eth0".to_string()));
+        // User env comes after ours so docker keeps the user's value.
+        let ours = args.iter().position(|a| a == "MASTER_PORT=29500").unwrap();
+        let theirs = args.iter().position(|a| a == "MASTER_PORT=1").unwrap();
+        assert!(theirs > ours);
+
+        let mut off_tailnet = distributed_launch(&caches, &[]);
+        off_tailnet.on_tailnet = false;
+        off_tailnet.use_gpu = false;
+        let args = to_strings(&distributed_docker_args(&off_tailnet));
+        assert!(!args.iter().any(|a| a.starts_with("NCCL_SOCKET_IFNAME=")));
+        assert_eq!(gpu_flag(&args), None);
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<TaskEvent>) -> Vec<AgentMessage> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TaskEvent::Message(msg) = event {
+                out.push(*msg);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn probe_sends_task_endpoint_once_the_server_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Like docker-proxy before the app listens: accept, then hang up.
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                drop(sock);
+            }
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task_id = TaskId(Uuid::new_v4());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            probe_endpoint(addr, task_id, 2, Duration::from_millis(20), tx),
+        )
+        .await
+        .expect("probe never saw the server answer");
+        let msgs = drain(&mut rx);
+        assert_eq!(
+            msgs,
+            vec![AgentMessage::TaskEndpoint {
+                task_id,
+                attempt: 2,
+                upstream_url: format!("http://127.0.0.1:{}", addr.port()),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_waits_while_nothing_listens_or_the_proxy_hangs_up() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(!endpoint_ready(closed).await);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                drop(sock);
+            }
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let probe = probe_endpoint(addr, TaskId(Uuid::nil()), 1, Duration::from_millis(20), tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), probe)
+                .await
+                .is_err(),
+            "probe reported ready against a server that only hangs up"
+        );
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    fn shell_run(script: &str, soft_reclaim: bool) -> PreparedRun {
+        PreparedRun {
+            label: "test",
+            program: PathBuf::from("sh"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            envs: Vec::new(),
+            current_dir: None,
+            ensure_dirs: Vec::new(),
+            progress_mode: ProgressMode::Generic,
+            parse_frame_numbers: false,
+            // Never exists, so `docker stop` / `docker rm -f` are no-ops.
+            container_name: Some(format!("hosting-gpu-test-{}", Uuid::new_v4())),
+            soft_reclaim,
+            endpoint: None,
+        }
+    }
+
+    struct Run {
+        result: MonitorResult,
+        elapsed: Duration,
+        messages: Vec<AgentMessage>,
+        started_ms: i64,
+    }
+
+    /// Runs `script`, sends each `(delay, reason)` cancel in turn, and waits
+    /// for `monitor_process` to return.
+    async fn run_with_cancels(
+        script: &str,
+        soft_reclaim: bool,
+        grace: Duration,
+        cancels: Vec<(Duration, CancelReason)>,
+    ) -> Run {
+        let prepared = shell_run(script, soft_reclaim);
+        let mut child = spawn_workload(&prepared).unwrap();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, mut cancel_rx) = watch::channel(None);
+        tokio::spawn(async move {
+            for (delay, reason) in cancels {
+                tokio::time::sleep(delay).await;
+                cancel_tx.send_replace(Some(reason));
+            }
+            std::future::pending::<()>().await;
+        });
+        let started_ms = protocol_now();
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            monitor_process(
+                &mut child,
+                &prepared,
+                TaskId(Uuid::nil()),
+                1,
+                grace,
+                &events_tx,
+                &mut cancel_rx,
+            ),
+        )
+        .await
+        .expect("monitor_process hung");
+        Run {
+            result,
+            elapsed: started.elapsed(),
+            messages: drain(&mut events_rx),
+            started_ms,
+        }
+    }
+
+    fn reclaim_deadlines(messages: &[AgentMessage]) -> Vec<i64> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::TaskReclaiming { deadline_at, .. } => Some(*deadline_at),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn log_lines(messages: &[AgentMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::TaskLog { lines, .. } => Some(lines.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Runs until signalled. Nothing signals it during the grace period
+    /// because the fake container name makes `docker stop` a no-op.
+    const RUNS_UNTIL_SIGNALLED: &str = "trap 'exit 0' TERM; while :; do sleep 0.05; done";
+
+    #[tokio::test]
+    async fn owner_pause_soft_reclaims_an_ai_workload_until_the_grace_deadline() {
+        let grace = Duration::from_millis(600);
+        let run = run_with_cancels(
+            RUNS_UNTIL_SIGNALLED,
+            true,
+            grace,
+            vec![(Duration::from_millis(100), CancelReason::PauseReclaim)],
+        )
+        .await;
+
+        assert!(matches!(
+            run.result,
+            MonitorResult::Cancelled(CancelReason::PauseReclaim)
+        ));
+        assert_eq!(
+            outcome_for_cancel(CancelReason::PauseReclaim),
+            Some(TaskOutcome::Cancelled)
+        );
+        let deadlines = reclaim_deadlines(&run.messages);
+        assert_eq!(deadlines.len(), 1, "{:?}", run.messages);
+        let expected = run.started_ms + 100 + grace.as_millis() as i64;
+        assert!(
+            (deadlines[0] - expected).abs() < 300,
+            "deadline {} not near {expected}",
+            deadlines[0]
+        );
+        assert!(
+            run.elapsed >= Duration::from_millis(100) + grace,
+            "stopped after {:?}, before the grace period ended",
+            run.elapsed
+        );
+        assert!(
+            run.elapsed < Duration::from_secs(8),
+            "took {:?}",
+            run.elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_exits_during_the_grace_period_is_still_cancelled() {
+        let run = run_with_cancels(
+            "sleep 0.3; echo saved-to-workspace",
+            true,
+            Duration::from_secs(30),
+            vec![(Duration::ZERO, CancelReason::PauseReclaim)],
+        )
+        .await;
+        assert!(matches!(
+            run.result,
+            MonitorResult::Cancelled(CancelReason::PauseReclaim)
+        ));
+        assert_eq!(reclaim_deadlines(&run.messages).len(), 1);
+        assert!(
+            run.elapsed < Duration::from_secs(5),
+            "took {:?}",
+            run.elapsed
+        );
+        assert!(
+            log_lines(&run.messages).contains(&"saved-to-workspace".to_string()),
+            "shutdown logs keep streaming during the grace period"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_cancel_and_non_ai_pause_stop_immediately() {
+        for (soft_reclaim, reason) in [
+            (true, CancelReason::ImmediateCancel),
+            (false, CancelReason::PauseReclaim),
+        ] {
+            let run = run_with_cancels(
+                "sleep 30",
+                soft_reclaim,
+                Duration::from_secs(30),
+                vec![(Duration::from_millis(100), reason)],
+            )
+            .await;
+            assert!(
+                matches!(run.result, MonitorResult::Cancelled(r) if r == reason),
+                "{soft_reclaim} {reason:?}"
+            );
+            assert!(reclaim_deadlines(&run.messages).is_empty());
+            assert!(
+                run.elapsed < Duration::from_secs(8),
+                "took {:?}",
+                run.elapsed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_cancel_during_the_grace_period_stops_at_once() {
+        let run = run_with_cancels(
+            "sleep 30",
+            true,
+            Duration::from_secs(30),
+            vec![
+                (Duration::from_millis(50), CancelReason::PauseReclaim),
+                (Duration::from_millis(200), CancelReason::ImmediateCancel),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            run.result,
+            MonitorResult::Cancelled(CancelReason::ImmediateCancel)
+        ));
+        assert_eq!(reclaim_deadlines(&run.messages).len(), 1);
+        assert!(
+            run.elapsed >= Duration::from_millis(200),
+            "pause stopped it early"
+        );
+        assert!(
+            run.elapsed < Duration::from_secs(8),
+            "took {:?}",
+            run.elapsed
         );
     }
 }
