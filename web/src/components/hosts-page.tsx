@@ -1,7 +1,7 @@
 import { Check, Copy, PlugZap } from "lucide-react"
-import { Fragment, useMemo, useState } from "react"
+import { Fragment, useMemo, useRef, useState } from "react"
 import { Skeleton } from "skullet/react"
-import { useDashboard } from "@/app/dashboard-context"
+import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { HostCard } from "@/components/host-card"
 import { Button } from "@/components/ui/button"
@@ -46,6 +46,7 @@ function Summary({ entries }: { entries: HostEntry[] }) {
 }
 
 function HostGrid({ entries }: { entries: HostEntry[] }) {
+  const { silent } = useDashboard()
   return (
     <div className="flex flex-col gap-5">
       <div>
@@ -54,31 +55,50 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
         {entries.map((entry) => (
-          <HostCard key={entry.host.id} entry={entry} />
+          <HostCard key={entry.host.id} entry={entry} silent={silent.has(entry.host.id)} />
         ))}
       </div>
     </div>
   )
 }
 
+const COPY_SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘C" : "Ctrl+C"
+
 export function JoinCommand() {
   const command = `hosting-gpu-agent run --coordinator ws://${location.hostname}:7420/api/agent`
-  const [copied, setCopied] = useState(false)
+  const commandRef = useRef<HTMLSpanElement>(null)
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle")
+
+  // The Clipboard API exists only in secure contexts. Over plain HTTP on the tailnet,
+  // select the command so the shortcut copies it.
+  const selectCommand = () => {
+    const node = commandRef.current
+    const selection = window.getSelection()
+    if (!node || !selection) return
+    selection.selectAllChildren(node)
+    setCopyState("manual")
+  }
   const copy = () => {
-    void navigator.clipboard?.writeText(command).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
+    if (!navigator.clipboard) return selectCommand()
+    navigator.clipboard.writeText(command).then(() => {
+      setCopyState("copied")
+      setTimeout(() => setCopyState("idle"), 1500)
+    }, selectCommand)
   }
   return (
-    <div className="flex w-full items-start gap-2 rounded-lg bg-muted/60 py-1.5 pr-1.5 pl-3 text-left ring-1 ring-border ring-inset">
-      <code className="min-w-0 flex-1 py-1 font-mono text-xs leading-relaxed [overflow-wrap:anywhere] sm:text-sm">
-        <span className="text-muted-foreground select-none">$ </span>
-        {command}
-      </code>
-      <Button variant="ghost" size="icon-sm" onClick={copy} aria-label={copied ? "Copied" : "Copy command"}>
-        {copied ? <Check className="text-status-idle-fg" /> : <Copy />}
-      </Button>
+    <div className="flex w-full flex-col gap-1.5">
+      <div className="flex w-full items-start gap-2 rounded-lg bg-muted/60 py-1.5 pr-1.5 pl-3 text-left ring-1 ring-border ring-inset">
+        <code className="min-w-0 flex-1 py-1 font-mono text-xs leading-relaxed [overflow-wrap:anywhere] sm:text-sm">
+          <span className="text-muted-foreground select-none">$ </span>
+          <span ref={commandRef}>{command}</span>
+        </code>
+        <Button variant="ghost" size="icon-sm" onClick={copy} aria-label={copyState === "copied" ? "Copied" : "Copy command"}>
+          {copyState === "copied" ? <Check className="text-status-idle-fg" /> : <Copy />}
+        </Button>
+      </div>
+      <p role="status" className="text-xs text-muted-foreground empty:hidden">
+        {copyState === "manual" && `Press ${COPY_SHORTCUT} to copy`}
+      </p>
     </div>
   )
 }
@@ -102,12 +122,12 @@ function EmptyState() {
 }
 
 export function HostsPage() {
-  const { hosts, connection, retryNow } = useDashboard()
+  const dashboard = useDashboard()
+  const { hosts, retryNow } = dashboard
   const entries = useMemo(() => (hosts ? sortEntries(hosts.values()) : null), [hosts])
+  const block = coordinatorBlock(dashboard)
 
-  if (!entries && connection.state === "reconnecting") {
-    return <CoordinatorError retryAt={connection.retryAt} onRetry={retryNow} />
-  }
+  if (block) return <CoordinatorError block={block} onRetry={retryNow} />
 
   return (
     <Skeleton data={entries} sample={sampleEntries} label="Loading hosts">

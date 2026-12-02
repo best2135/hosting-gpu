@@ -1,15 +1,17 @@
-import { ArrowLeft, Cpu, HardDrive, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
-import { useMemo, useState, type ReactNode } from "react"
+import { ArrowLeft, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
 import { Skeleton } from "skullet/react"
-import { useDashboard } from "@/app/dashboard-context"
+import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { MetricChart } from "@/components/charts/metric-chart"
 import { CoordinatorError } from "@/components/coordinator-error"
+import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { Engine } from "@/gen/Engine"
 import type { Host } from "@/gen/Host"
+import type { Telemetry } from "@/gen/Telemetry"
 import type { TelemetryRollup } from "@/gen/TelemetryRollup"
 import { setHostPaused, useJson } from "@/lib/api"
 import { formatAgo, formatBytes, formatMhz } from "@/lib/format"
@@ -45,23 +47,64 @@ function Panel({ children, className }: { children: ReactNode; className?: strin
   return <div className={cn("rounded-xl bg-card p-4 ring-1 ring-foreground/10", className)}>{children}</div>
 }
 
+const CONFIRM_TIMEOUT_MS = 10_000
+
+/**
+ * The coordinator answers 202 once it has asked the agent. The control stays pending,
+ * still focusable, until a host update shows the new status.
+ */
 function PauseControl({ host }: { host: Host }) {
-  const [pending, setPending] = useState(false)
+  /** The paused state requested and not yet confirmed. */
+  const [requested, setRequested] = useState<boolean | null>(null)
   const [error, setError] = useState<string | null>(null)
   const paused = host.status === "paused"
+  const offline = host.status === "offline"
+
+  // A host update settles the request during render, before the old label can paint.
+  if (requested !== null && (offline || paused === requested)) {
+    setRequested(null)
+    if (offline) setError("The host went offline before it confirmed.")
+  }
+
+  useEffect(() => {
+    if (requested === null) return
+    const timer = setTimeout(() => {
+      setRequested(null)
+      setError("The host didn't confirm within 10 seconds. Try again.")
+    }, CONFIRM_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [requested])
+
+  const pending = requested !== null
   const toggle = () => {
-    setPending(true)
+    setRequested(!paused)
     setError(null)
-    setHostPaused(host.id, !paused)
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setPending(false))
+    setHostPaused(host.id, !paused).catch((e: unknown) => {
+      setRequested(null)
+      setError(e instanceof Error ? e.message : String(e))
+    })
   }
   return (
     <div className="flex flex-col items-start gap-1 sm:items-end">
-      <Button variant={paused ? "default" : "outline"} onClick={toggle} disabled={pending || host.status === "offline"}>
-        {paused ? <Play data-icon="inline-start" /> : <Pause data-icon="inline-start" />}
-        {paused ? "Resume host" : "Pause host"}
+      <Button
+        variant={paused ? "default" : "outline"}
+        onClick={toggle}
+        disabled={pending || offline}
+        focusableWhenDisabled
+        className="data-disabled:cursor-default data-disabled:opacity-60"
+      >
+        {pending ? (
+          <LoaderCircle data-icon="inline-start" className="animate-spin motion-reduce:animate-none" />
+        ) : paused ? (
+          <Play data-icon="inline-start" />
+        ) : (
+          <Pause data-icon="inline-start" />
+        )}
+        {requested === true ? "Pausing…" : requested === false ? "Resuming…" : paused ? "Resume host" : "Pause host"}
       </Button>
+      <p role="status" className="text-xs text-muted-foreground empty:hidden">
+        {pending && "Waiting for the host to confirm"}
+      </p>
       {error && (
         <p role="alert" className="flex items-center gap-1 text-xs text-destructive">
           <TriangleAlert className="size-3.5" aria-hidden /> {error}
@@ -71,7 +114,7 @@ function PauseControl({ host }: { host: Host }) {
   )
 }
 
-function LiveMetric({ metric, entry, offline }: { metric: Metric; entry: HostEntry; offline: boolean }) {
+function LiveMetric({ metric, entry, offline, silent }: { metric: Metric; entry: HostEntry; offline: boolean; silent: boolean }) {
   const { host, ring } = entry
   const rows = useMemo(() => liveRows(metric, ring), [metric, ring])
   const series = useMemo(() => seriesFor(metric, host.spec), [metric, host.spec])
@@ -80,7 +123,7 @@ function LiveMetric({ metric, entry, offline }: { metric: Metric; entry: HostEnt
     <Panel className="flex flex-col gap-2 p-3">
       <div className="flex items-baseline justify-between gap-2">
         <h3 className="text-xs font-medium text-muted-foreground">{metric.title}</h3>
-        <div className="flex flex-wrap justify-end gap-x-3 gap-y-0.5 text-sm font-semibold tabular">
+        <div className={cn("flex flex-wrap justify-end gap-x-3 gap-y-0.5 text-sm font-semibold tabular", silent && "opacity-60")}>
           {series.map((s, index) => (
             <span key={s.key} title={s.label} className="inline-flex items-center gap-1.5">
               {series.length > 1 && (
@@ -96,7 +139,7 @@ function LiveMetric({ metric, entry, offline }: { metric: Metric; entry: HostEnt
         </div>
       </div>
       <div className="h-28" skullet-block="">
-        <MetricChart rows={rows} series={series} domain={metric.domain(host.spec)} format={metric.format} tick={metric.tick} range="live" muted={offline} />
+        <MetricChart rows={rows} series={series} domain={metric.domain(host.spec)} format={metric.format} tick={metric.tick} range="live" muted={offline || silent} />
       </div>
     </Panel>
   )
@@ -131,7 +174,12 @@ function HistoryMetric({ metric, host, rollups, minutes, now }: { metric: Metric
   )
 }
 
-const SAMPLE_HISTORY = { rollups: [] as TelemetryRollup[], fetchedAt: 0 }
+const SAMPLE_HISTORY = {
+  rollups: [
+    { minute: 0, cpu_util_avg: 0, ram_used_max: 0, gpus: [{ index: 0, util_avg: 0, vram_used_max: 0, temp_max: 0, power_avg: 0 }] },
+  ] satisfies TelemetryRollup[],
+  fetchedAt: 0,
+}
 
 function History({ host }: { host: Host }) {
   const [rangeId, setRangeId] = useState<RangeId>("1h")
@@ -176,13 +224,19 @@ function History({ host }: { host: Host }) {
         </Panel>
       ) : (
         <Skeleton data={historyData} sample={SAMPLE_HISTORY} label="Loading history">
-          {({ rollups, fetchedAt }) => (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {METRICS.map((metric) => (
-                <HistoryMetric key={metric.id} metric={metric} host={host} rollups={rollups} minutes={range.minutes} now={fetchedAt} />
-              ))}
-            </div>
-          )}
+          {({ rollups, fetchedAt }) =>
+            rollups.length === 0 ? (
+              <Panel className="py-10 text-center text-sm text-muted-foreground">
+                Collecting history. The first point appears after a full minute.
+              </Panel>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {METRICS.map((metric) => (
+                  <HistoryMetric key={metric.id} metric={metric} host={host} rollups={rollups} minutes={range.minutes} now={fetchedAt} />
+                ))}
+              </div>
+            )
+          }
         </Skeleton>
       )}
     </Section>
@@ -198,8 +252,9 @@ function SpecRow({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function SpecPanel({ host }: { host: Host }) {
+function SpecPanel({ host, latest }: { host: Host; latest: Telemetry | undefined }) {
   const { spec } = host
+  const diskTotal = spec.disks.reduce((sum, disk) => sum + disk.total_bytes, 0)
   return (
     <div className="flex flex-col gap-4">
       <Section title="System">
@@ -236,6 +291,12 @@ function SpecPanel({ host }: { host: Host }) {
               </p>
             </div>
           ))}
+          {latest && spec.disks.length > 0 && (
+            <p className="pl-7 text-sm text-muted-foreground tabular">
+              {formatBytes(latest.disk_free_bytes)} free of {formatBytes(diskTotal)}
+              {spec.disks.length > 1 && " across all disks"}
+            </p>
+          )}
         </Panel>
       </Section>
 
@@ -287,7 +348,7 @@ function LastSeen({ at }: { at: number }) {
   return <>last seen {formatAgo(at, now)}</>
 }
 
-function HostDetail({ entry, canPause }: { entry: HostEntry; canPause: boolean }) {
+function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: boolean; silent: boolean }) {
   const { host } = entry
   const offline = host.status === "offline"
   return (
@@ -313,16 +374,19 @@ function HostDetail({ entry, canPause }: { entry: HostEntry; canPause: boolean }
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_20rem] xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-6">
-          <Section title="Live" action={<span className="text-xs text-muted-foreground">Last 2 minutes</span>}>
+          <Section
+            title="Live"
+            action={silent ? <StaleNote heardAt={entry.heardAt} /> : <span className="text-xs text-muted-foreground">Last 2 minutes</span>}
+          >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {METRICS.map((metric) => (
-                <LiveMetric key={metric.id} metric={metric} entry={entry} offline={offline} />
+                <LiveMetric key={metric.id} metric={metric} entry={entry} offline={offline} silent={silent} />
               ))}
             </div>
           </Section>
           <History host={host} />
         </div>
-        <SpecPanel host={host} />
+        <SpecPanel host={host} latest={offline ? undefined : entry.ring.at(-1)} />
       </div>
     </div>
   )
@@ -344,8 +408,10 @@ function NotFound() {
 
 export function HostDetailPage() {
   const { id } = useParams()
-  const { hosts, connection, me, retryNow } = useDashboard()
+  const dashboard = useDashboard()
+  const { hosts, silent, me, retryNow } = dashboard
   const entry = id ? hosts?.get(id) : undefined
+  const block = coordinatorBlock(dashboard)
 
   return (
     <div className="flex flex-col gap-4">
@@ -355,13 +421,19 @@ export function HostDetailPage() {
       >
         <ArrowLeft className="size-4" aria-hidden /> All hosts
       </Link>
-      {!hosts && connection.state === "reconnecting" ? (
-        <CoordinatorError retryAt={connection.retryAt} onRetry={retryNow} />
+      {block ? (
+        <CoordinatorError block={block} onRetry={retryNow} />
       ) : hosts && !entry ? (
         <NotFound />
       ) : (
         <Skeleton data={entry} sample={sampleEntry} label="Loading host">
-          {(entry) => <HostDetail entry={entry} canPause={me.status === "ok" && me.data.login === entry.host.owner} />}
+          {(entry) => (
+            <HostDetail
+              entry={entry}
+              canPause={me.status === "ok" && me.data.login === entry.host.owner}
+              silent={silent.has(entry.host.id)}
+            />
+          )}
         </Skeleton>
       )}
     </div>

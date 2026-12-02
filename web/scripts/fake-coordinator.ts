@@ -1,5 +1,7 @@
+import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { IncomingMessage, ServerResponse } from "node:http"
+import path from "node:path"
 import { parseArgs } from "node:util"
 import { WebSocket, WebSocketServer } from "ws"
 import type { BrowserEvent } from "../src/gen/BrowserEvent.ts"
@@ -27,6 +29,9 @@ const { values: options } = parseArgs({
     login: { type: "string", default: "dhruv@github" },
     hosts: { type: "string", default: "10" },
     stable: { type: "boolean" },
+    "web-dir": { type: "string" },
+    /** Answer every /api route with 401, as the real coordinator does for a caller Tailscale can't name. */
+    anonymous: { type: "boolean" },
   },
 })
 
@@ -317,10 +322,33 @@ async function readPaused(request: IncomingMessage): Promise<boolean | undefined
   }
 }
 
+/**
+ * Dev-only stall: `kill -USR2 <pid>` toggles it. While stalled, browser sockets stay open but
+ * receive nothing, not even a new connection's snapshot, as a hung coordinator or proxy would.
+ */
+let stalled = false
+const awaitingSnapshot = new Set<WebSocket>()
+
+function sendSnapshot(client: WebSocket) {
+  const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent() }
+  client.send(JSON.stringify(snapshot))
+}
+
+process.on("SIGUSR2", () => {
+  stalled = !stalled
+  console.log(stalled ? "Stalled: browser sockets get no frames (SIGUSR2 resumes)" : "Resumed browser frames")
+  if (stalled) return
+  for (const client of awaitingSnapshot) {
+    if (client.readyState === WebSocket.OPEN) sendSnapshot(client)
+  }
+  awaitingSnapshot.clear()
+})
+
 function broadcast(event: BrowserEvent) {
+  if (stalled) return
   const frame = JSON.stringify(event)
   for (const socket of events.clients) {
-    if (socket.readyState === WebSocket.OPEN) socket.send(frame)
+    if (socket.readyState === WebSocket.OPEN && !awaitingSnapshot.has(socket)) socket.send(frame)
   }
 }
 
@@ -337,6 +365,10 @@ const server = createServer(async (request, response) => {
   if (url === null) return json(response, 400, { error: "Invalid URL" })
 
   const { pathname, searchParams } = url
+  if (options.anonymous && pathname.startsWith("/api/")) {
+    response.writeHead(401, { "Content-Type": "text/plain" }).end("caller is not a known tailnet user")
+    return
+  }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 
@@ -358,18 +390,47 @@ const server = createServer(async (request, response) => {
       const paused = await readPaused(request)
       if (paused === undefined) return json(response, 400, { error: "Expected a boolean paused field" })
       if (host.status === "offline") return json(response, 409, { error: "Host is offline" })
-      setStatus(host, paused ? "paused" : "idle")
-      response.writeHead(204).end()
+      // Like the real coordinator: 202 once the agent is asked, the status change when it confirms.
+      setTimeout(() => {
+        if (host.status !== "offline") setStatus(host, paused ? "paused" : "idle")
+      }, second)
+      response.writeHead(202).end()
       return
     }
   }
 
+  if (request.method === "GET" && webDir && !pathname.startsWith("/api/")) return serveStatic(response, pathname)
   json(response, 404, { error: "Unknown route" })
 })
+
+const webDir = options["web-dir"] && path.resolve(options["web-dir"])
+const contentTypes: Record<string, string> = {
+  ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
+  ".woff2": "font/woff2", ".png": "image/png", ".json": "application/json",
+}
+
+/** Serves a built `web/dist` like the real coordinator's `--web-dir`, with index.html for client routes. */
+async function serveStatic(response: ServerResponse, pathname: string) {
+  if (!webDir) return
+  const file = path.join(webDir, path.normalize(decodeURIComponent(pathname)))
+  const target = file.startsWith(webDir + path.sep) && path.extname(file) ? file : path.join(webDir, "index.html")
+  try {
+    const body = await readFile(target)
+    response.writeHead(200, { "Content-Type": contentTypes[path.extname(target)] ?? "application/octet-stream" })
+    response.end(body)
+  } catch {
+    json(response, 404, { error: "Not found" })
+  }
+}
 
 const events = new WebSocketServer({ noServer: true })
 
 server.on("upgrade", (request, socket, head) => {
+  if (options.anonymous) {
+    console.log(`GET ${request.url} 401`)
+    socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
+    return
+  }
   if (URL.parse(request.url ?? "/", address)?.pathname !== "/api/events") {
     console.log(`GET ${request.url} 404`)
     socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
@@ -378,10 +439,13 @@ server.on("upgrade", (request, socket, head) => {
 
   events.handleUpgrade(request, socket, head, (client) => {
     console.log("WS /api/events connected")
-    client.on("close", () => console.log("WS /api/events disconnected"))
+    client.on("close", () => {
+      awaitingSnapshot.delete(client)
+      console.log("WS /api/events disconnected")
+    })
     client.on("error", () => client.terminate())
-    const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent() }
-    client.send(JSON.stringify(snapshot))
+    if (stalled) awaitingSnapshot.add(client)
+    else sendSnapshot(client)
   })
 })
 

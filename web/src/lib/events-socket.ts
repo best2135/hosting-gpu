@@ -3,6 +3,8 @@ import type { Connection } from "@/lib/hosts-store"
 
 const BASE_DELAY_MS = 500
 const MAX_DELAY_MS = 15_000
+const SNAPSHOT_DEADLINE_MS = 5_000
+const STABLE_AFTER_MS = 10_000
 const EVENT_TYPES = new Set<string>(["snapshot", "host_upserted", "host_telemetry"])
 
 function parseEvent(raw: unknown): BrowserEvent | null {
@@ -20,39 +22,64 @@ function parseEvent(raw: unknown): BrowserEvent | null {
 
 export type EventsSocket = {
   retryNow: () => void
+  /** Drops the current connection and reconnects with backoff, for a stream that went quiet without closing. */
+  reconnect: () => void
   close: () => void
 }
 
-/** One WebSocket to `/api/events` that reconnects with jittered exponential backoff. */
+/**
+ * One WebSocket to `/api/events` that reconnects with jittered exponential backoff.
+ * The connection is live once its snapshot arrives. A socket with no snapshot after
+ * SNAPSHOT_DEADLINE_MS is treated as stalled. Backoff resets only after STABLE_AFTER_MS
+ * live, so a stream that keeps stalling backs off instead of reconnecting in a loop.
+ */
 export function openEventsSocket(
-  onEvent: (event: BrowserEvent) => void,
+  onEvent: (event: BrowserEvent, receivedAt: number) => void,
   onConnection: (connection: Connection) => void,
 ): EventsSocket {
   const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/events`
   let socket: WebSocket | null = null
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let snapshotTimer: ReturnType<typeof setTimeout> | undefined
+  let stableTimer: ReturnType<typeof setTimeout> | undefined
   let attempt = 0
   let closed = false
 
+  const drop = () => {
+    clearTimeout(snapshotTimer)
+    clearTimeout(stableTimer)
+    if (!socket) return
+    socket.onmessage = null
+    socket.onclose = null
+    socket.close()
+    socket = null
+  }
+
+  const retryLater = () => {
+    drop()
+    if (closed) return
+    attempt += 1
+    const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** (attempt - 1)) * (0.75 + Math.random() * 0.5)
+    onConnection({ state: "reconnecting", attempt, retryAt: Date.now() + delay })
+    retryTimer = setTimeout(connect, delay)
+  }
+
   const connect = () => {
-    clearTimeout(timer)
+    clearTimeout(retryTimer)
     socket = new WebSocket(url)
-    socket.onopen = () => {
-      attempt = 0
-      onConnection({ state: "live" })
-    }
+    snapshotTimer = setTimeout(retryLater, SNAPSHOT_DEADLINE_MS)
     socket.onmessage = (message) => {
       const event = parseEvent(message.data)
-      if (event) onEvent(event)
+      if (!event) return
+      onEvent(event, Date.now())
+      if (event.type === "snapshot") {
+        clearTimeout(snapshotTimer)
+        clearTimeout(stableTimer)
+        stableTimer = setTimeout(() => (attempt = 0), STABLE_AFTER_MS)
+        onConnection({ state: "live" })
+      }
     }
-    socket.onclose = () => {
-      socket = null
-      if (closed) return
-      attempt += 1
-      const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** (attempt - 1)) * (0.75 + Math.random() * 0.5)
-      onConnection({ state: "reconnecting", attempt, retryAt: Date.now() + delay })
-      timer = setTimeout(connect, delay)
-    }
+    socket.onclose = retryLater
   }
 
   connect()
@@ -63,10 +90,14 @@ export function openEventsSocket(
       onConnection({ state: "connecting" })
       connect()
     },
+    reconnect: () => {
+      if (closed || !socket) return
+      retryLater()
+    },
     close: () => {
       closed = true
-      clearTimeout(timer)
-      socket?.close()
+      clearTimeout(retryTimer)
+      drop()
     },
   }
 }

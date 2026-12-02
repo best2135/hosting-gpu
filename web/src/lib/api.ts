@@ -4,11 +4,20 @@ import type { HostId } from "@/gen/HostId"
 export type Remote<T> =
   | { status: "loading" }
   | { status: "ok"; data: T; fetchedAt: number }
-  | { status: "error"; message: string }
+  /** `httpStatus` is set when the server answered; a network failure leaves it out. */
+  | { status: "error"; message: string; httpStatus?: number }
+
+class HttpError extends Error {
+  readonly status: number
+  constructor(response: Response) {
+    super(`${response.status} ${response.statusText}`)
+    this.status = response.status
+  }
+}
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
+  if (!response.ok) throw new HttpError(response)
   return (await response.json()) as T
 }
 
@@ -24,7 +33,8 @@ export function useJson<T>(url: string | null): { remote: Remote<T>; retry: () =
       (data) => setResult({ url, nonce, remote: { status: "ok", data, fetchedAt: Date.now() } }),
       (error: unknown) => {
         if (controller.signal.aborted) return
-        setResult({ url, nonce, remote: { status: "error", message: String(error) } })
+        const httpStatus = error instanceof HttpError ? error.status : undefined
+        setResult({ url, nonce, remote: { status: "error", message: String(error), httpStatus } })
       },
     )
     return () => controller.abort()

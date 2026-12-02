@@ -1,6 +1,7 @@
 import { memo, useMemo } from "react"
 import { Link } from "react-router"
 import { GpuSparkline } from "@/components/charts/gpu-sparkline"
+import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { UsageBar } from "@/components/usage-bar"
 import { formatAgo, formatBytes, formatPct, formatTemp, formatWatts } from "@/lib/format"
@@ -23,7 +24,7 @@ function Stat({ label, value }: { label: string; value: string }) {
   )
 }
 
-export const HostCard = memo(function HostCard({ entry }: { entry: HostEntry }) {
+export const HostCard = memo(function HostCard({ entry, silent }: { entry: HostEntry; silent: boolean }) {
   const { host, ring } = entry
   const offline = host.status === "offline"
   const latest = offline ? undefined : ring.at(-1)
@@ -54,24 +55,25 @@ export const HostCard = memo(function HostCard({ entry }: { entry: HostEntry }) 
         <StatusBadge status={host.status} />
       </div>
 
-      <div className="flex flex-col gap-1 overflow-hidden rounded-lg bg-muted/40 pt-2" skullet-block="">
+      <div className={cn("flex flex-col gap-1 overflow-hidden rounded-lg bg-muted/40 pt-2", silent && "opacity-60")} skullet-block="">
         <div className="flex items-baseline justify-between px-2.5 text-xs text-muted-foreground">
           <span>GPU</span>
           <span className="font-semibold text-foreground tabular">{formatPct(util)}</span>
         </div>
         <div className="h-12">
-          <GpuSparkline data={series} muted={offline || host.status === "paused"} />
+          <GpuSparkline data={series} muted={offline || silent || host.status === "paused"} />
         </div>
       </div>
 
       <UsageBar
+        className={cn(silent && "opacity-60")}
         label="VRAM"
         used={vramUsed}
         total={vramTotal}
         valueText={latest ? `${formatBytes(vramUsed)} / ${formatBytes(vramTotal)}` : `— / ${formatBytes(vramTotal)}`}
       />
 
-      <dl className="grid grid-cols-4 gap-3">
+      <dl className={cn("grid grid-cols-4 gap-3", silent && "opacity-60")}>
         <Stat label="Temp" value={latest ? formatTemp(maxGpuTemp(latest)) : "—"} />
         <Stat label="Power" value={latest ? formatWatts(totalGpuPower(latest)) : "—"} />
         <Stat label="CPU" value={latest ? formatPct(latest.cpu_util_pct) : "—"} />
@@ -83,6 +85,7 @@ export const HostCard = memo(function HostCard({ entry }: { entry: HostEntry }) 
           <LastSeen at={host.last_seen} />
         </p>
       )}
+      {silent && <StaleNote heardAt={entry.heardAt} className="-mt-1" />}
     </Link>
   )
 })
