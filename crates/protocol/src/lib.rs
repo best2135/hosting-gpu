@@ -8,6 +8,9 @@ use uuid::Uuid;
 /// Unix time in milliseconds.
 pub type UnixMs = i64;
 
+/// The largest WebSocket message either side of a connection accepts.
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct HostId(pub Uuid);

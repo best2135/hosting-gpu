@@ -11,6 +11,7 @@ use anyhow::Context;
 use axum::{Router, middleware};
 use clap::Parser;
 use protocol::UserLogin;
+use tokio::signal::unix::{SignalKind, signal};
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
@@ -33,6 +34,10 @@ struct Args {
     /// Login to use for loopback callers that Tailscale cannot identify.
     #[arg(long)]
     dev_user: Option<String>,
+    /// Another browser origin allowed to open the event socket, such as the Vite
+    /// dev server at http://localhost:5173. Repeatable.
+    #[arg(long = "allow-origin")]
+    allow_origins: Vec<String>,
     /// Built web app to serve, if the directory exists.
     #[arg(long, default_value = "web/dist")]
     web_dir: PathBuf,
@@ -56,7 +61,8 @@ async fn main() -> anyhow::Result<()> {
     let hub = Hub::start(store).await?;
     let identity = Identity::new(args.dev_user.map(UserLogin));
 
-    let api = api::routes(hub).layer(middleware::from_fn_with_state(
+    let origins = api::AllowedOrigins(args.allow_origins.into());
+    let api = api::routes(hub.clone(), origins).layer(middleware::from_fn_with_state(
         identity,
         identity::require_caller,
     ));
@@ -72,11 +78,19 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {listen}"))?;
     info!(%listen, db = args.db, "coordinator listening");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    // Open WebSockets never finish on their own, so stopping drops the server
+    // instead of waiting for connections to drain.
+    tokio::select! {
+        served = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        ) => served?,
+        _ = tokio::signal::ctrl_c() => info!("SIGINT, stopping"),
+        _ = sigterm.recv() => info!("SIGTERM, stopping"),
+    }
+    hub.shutdown().await;
+    info!("open minutes and last_seen written");
     Ok(())
 }
 

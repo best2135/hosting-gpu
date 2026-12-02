@@ -1,31 +1,45 @@
 //! HTTP and WebSocket routes under `/api`.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
     extract::{
-        Path, Query, State, WebSocketUpgrade,
+        FromRef, Path, Query, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, Utf8Bytes, WebSocket},
     },
-    http::StatusCode,
+    http::{
+        HeaderMap, StatusCode,
+        header::{HOST, ORIGIN},
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use protocol::{AgentMessage, BrowserEvent, HostId, Me, TelemetryRollup};
+use protocol::{AgentMessage, BrowserEvent, HostId, MAX_MESSAGE_BYTES, Me, TelemetryRollup};
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use tracing::{info, warn};
 
 use crate::{
     hub::{Hub, now_ms},
-    registry::{Hello, HelloError, PauseError},
+    registry::{AGENT_QUEUE, Hello, HelloError, PauseError},
     rollup::{MINUTE_MS, minute_of},
 };
 
 const MAX_HISTORY_MINUTES: i64 = 10_080;
 
-pub fn routes(hub: Hub) -> Router {
+/// Browser origins besides the coordinator's own that may open `/api/events`,
+/// such as the Vite dev server.
+#[derive(Clone, Default)]
+pub struct AllowedOrigins(pub Arc<[String]>);
+
+#[derive(Clone, FromRef)]
+struct ApiState {
+    hub: Hub,
+    origins: AllowedOrigins,
+}
+
+pub fn routes(hub: Hub, origins: AllowedOrigins) -> Router {
     Router::new()
         .route("/me", get(me))
         .route("/hosts", get(hosts))
@@ -33,7 +47,7 @@ pub fn routes(hub: Hub) -> Router {
         .route("/hosts/{id}/pause", post(pause))
         .route("/agent", get(agent_socket))
         .route("/events", get(browser_socket))
-        .with_state(hub)
+        .with_state(ApiState { hub, origins })
 }
 
 async fn me(Extension(me): Extension<Me>) -> Json<Me> {
@@ -83,12 +97,17 @@ async fn pause(
     }
 }
 
+/// Agents are not browsers, so any `Origin` means a page is trying to pose as one.
 async fn agent_socket(
     State(hub): State<Hub>,
     Extension(me): Extension<Me>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| agent_session(hub, me, socket))
+    if headers.contains_key(ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    capped(ws).on_upgrade(move |socket| agent_session(hub, me, socket))
 }
 
 async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
@@ -109,7 +128,7 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
     };
     let (host_id, hostname) = (hello.host_id, hello.spec.hostname.clone());
     let conn = hub.new_conn();
-    let (tx, mut outbox) = mpsc::unbounded_channel();
+    let (tx, mut outbox) = mpsc::channel(AGENT_QUEUE);
     match hub.hello(conn, hello, tx).await {
         Ok(()) => {}
         Err(HelloError::OwnedBy(owner)) => {
@@ -130,6 +149,9 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
             );
             return close(socket, "host is already connected").await;
         }
+        Err(HelloError::NotStored) => {
+            return close(socket, "coordinator could not store this host").await;
+        }
     }
     info!(%hostname, host = %host_id.0, owner = me.login.0, "agent connected");
     loop {
@@ -139,8 +161,9 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
                     let text = serde_json::to_string(&msg).expect("serializable");
                     if socket.send(Message::Text(text.into())).await.is_err() { break }
                 }
-                // The registry dropped this connection after telemetry timed out.
-                None => { close(socket, "telemetry timed out").await; break }
+                // The registry dropped this connection: telemetry timed out,
+                // or the coordinator is stopping.
+                None => { close(socket, "coordinator ended the session").await; break }
             },
             msg = next_agent_message(&mut socket) => match msg {
                 Some(AgentMessage::Telemetry { sample }) => hub.telemetry(conn, sample).await,
@@ -187,8 +210,39 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-async fn browser_socket(State(hub): State<Hub>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| browser_session(hub, socket))
+async fn browser_socket(
+    State(hub): State<Hub>,
+    State(origins): State<AllowedOrigins>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_allowed(&headers, &origins.0) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    capped(ws).on_upgrade(move |socket| browser_session(hub, socket))
+}
+
+/// A larger message closes the socket.
+fn capped(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+}
+
+/// No `Origin` (not a browser), the page this coordinator serves, or an
+/// origin passed with `--allow-origin`.
+fn origin_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
+    let Some(origin) = headers.get(ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok());
+    let same_origin = origin
+        .split_once("://")
+        .zip(host)
+        .is_some_and(|((_, authority), host)| authority.eq_ignore_ascii_case(host));
+    same_origin || allowed.iter().any(|a| a.eq_ignore_ascii_case(origin))
 }
 
 async fn browser_session(hub: Hub, mut socket: WebSocket) {
@@ -224,4 +278,107 @@ async fn send_event(socket: &mut WebSocket, event: &BrowserEvent) -> Result<(), 
             serde_json::to_string(event).expect("serializable").into(),
         ))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use protocol::UserLogin;
+    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
+
+    use super::*;
+    use crate::store::Store;
+
+    /// A coordinator on an ephemeral loopback port where every caller is alice.
+    async fn serve(origins: &[&str]) -> String {
+        let hub = Hub::start(Store::open("sqlite::memory:").await.unwrap())
+            .await
+            .unwrap();
+        let origins = AllowedOrigins(origins.iter().map(|o| o.to_string()).collect());
+        let me = Me {
+            login: UserLogin("alice@github".into()),
+            display_name: "Alice".into(),
+        };
+        let app = Router::new().nest("/api", routes(hub, origins).layer(Extension(me)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    /// The HTTP status of a WebSocket upgrade to `path`, 101 when it succeeds.
+    async fn upgrade(addr: &str, path: &str, origin: Option<&str>) -> u16 {
+        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert("Origin", http::HeaderValue::from_str(origin).unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((_, response)) => response.status().as_u16(),
+            Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+            Err(e) => panic!("upgrade failed: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_socket_accepts_only_its_own_or_allowed_origins() {
+        let addr = serve(&["http://localhost:5173"]).await;
+
+        assert_eq!(upgrade(&addr, "/api/events", None).await, 101);
+        assert_eq!(
+            upgrade(&addr, "/api/events", Some(&format!("http://{addr}"))).await,
+            101
+        );
+        assert_eq!(
+            upgrade(&addr, "/api/events", Some("http://localhost:5173")).await,
+            101
+        );
+        assert_eq!(
+            upgrade(&addr, "/api/events", Some("http://evil.example")).await,
+            403
+        );
+        assert_eq!(upgrade(&addr, "/api/events", Some("null")).await, 403);
+    }
+
+    #[tokio::test]
+    async fn agent_socket_refuses_any_browser_origin() {
+        let addr = serve(&["http://localhost:5173"]).await;
+
+        assert_eq!(upgrade(&addr, "/api/agent", None).await, 101);
+        assert_eq!(
+            upgrade(&addr, "/api/agent", Some(&format!("http://{addr}"))).await,
+            403
+        );
+        assert_eq!(
+            upgrade(&addr, "/api/agent", Some("http://localhost:5173")).await,
+            403
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_cap_closes_either_socket() {
+        let addr = serve(&[]).await;
+        for path in ["/api/agent", "/api/events"] {
+            let url = format!("ws://{addr}{path}");
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let oversized = "x".repeat(MAX_MESSAGE_BYTES + 1);
+            ws.send(tungstenite::Message::Text(oversized.into()))
+                .await
+                .unwrap();
+
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if msg.is_close() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "{path} still open after an oversized message"
+            );
+        }
+    }
 }

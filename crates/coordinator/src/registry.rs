@@ -5,20 +5,35 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use protocol::{
     BrowserEvent, CoordinatorMessage, Host, HostId, HostSpec, HostStatus, HostWithRecent,
-    Telemetry, TelemetryRollup, UnixMs, UserLogin,
+    Telemetry, UnixMs, UserLogin,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tracing::warn;
 
 use crate::rollup::MinuteFold;
 
 pub const RECENT_SAMPLES: usize = 120;
 pub const OFFLINE_AFTER_MS: UnixMs = 10_000;
 
+/// Milliseconds on a monotonic clock, for timeouts a wall clock step must not trip.
+pub type MonoMs = i64;
+
+/// The time of a transition: wall clock for what browsers see, monotonic
+/// clock for deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    pub wall: UnixMs,
+    pub mono: MonoMs,
+}
+
 /// One agent WebSocket connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnId(pub u64);
 
-pub type AgentTx = UnboundedSender<CoordinatorMessage>;
+/// Messages waiting for an agent's socket. Full means the agent is not reading,
+/// and a message that does not fit is dropped.
+pub type AgentTx = mpsc::Sender<CoordinatorMessage>;
+pub const AGENT_QUEUE: usize = 8;
 
 #[derive(Debug)]
 enum Presence {
@@ -32,7 +47,13 @@ struct Online {
     /// Dropping this closes the agent's socket.
     agent: AgentTx,
     paused: bool,
-    last_report: UnixMs,
+    last_report: MonoMs,
+}
+
+impl Online {
+    fn silent_at(&self, now: Now) -> bool {
+        now.mono - self.last_report >= OFFLINE_AFTER_MS
+    }
 }
 
 #[derive(Debug)]
@@ -69,7 +90,7 @@ impl Entry {
 #[allow(clippy::large_enum_variant)]
 pub enum Write {
     Host(Host),
-    Rollup(HostId, TelemetryRollup),
+    Rollup(HostId, MinuteFold),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -87,10 +108,26 @@ pub struct Hello {
     pub paused: bool,
 }
 
+/// A `Hello` that `Registry::admit` accepted, and the host record to store
+/// before `Registry::join`.
+#[derive(Debug)]
+pub struct Admission {
+    host: Host,
+    now: Now,
+}
+
+impl Admission {
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloError {
     OwnedBy(UserLogin),
     AlreadyConnected,
+    /// The host could not be stored, so it was not registered.
+    NotStored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,61 +182,84 @@ impl Registry {
         }
     }
 
-    pub fn hello(
-        &mut self,
-        conn: ConnId,
-        hello: Hello,
-        agent: AgentTx,
-        now: UnixMs,
-    ) -> Result<Effects, HelloError> {
+    /// Checks a `Hello`. A session for the same host that has been silent for
+    /// `OFFLINE_AFTER_MS` is dead, so it goes offline here and its effects come
+    /// back with the admission. `hub` stores the admitted host before `join`
+    /// puts it online, so a host is never welcomed before its ownership is durable.
+    pub fn admit(&mut self, hello: Hello, now: Now) -> Result<(Admission, Effects), HelloError> {
         let Hello {
             owner,
             host_id: id,
             spec,
             paused,
         } = hello;
+        let mut expired = Effects::default();
         if let Some(existing) = self.hosts.get(&id) {
             if existing.owner != owner {
                 return Err(HelloError::OwnedBy(existing.owner.clone()));
             }
-            if matches!(existing.presence, Presence::Online(_)) {
-                return Err(HelloError::AlreadyConnected);
+            match &existing.presence {
+                Presence::Online(online) if online.silent_at(now) => expired = self.go_offline(id),
+                Presence::Online(_) => return Err(HelloError::AlreadyConnected),
+                Presence::Offline => {}
             }
         }
+        let status = if paused {
+            HostStatus::Paused
+        } else {
+            HostStatus::Idle
+        };
+        let host = Host {
+            id,
+            owner,
+            spec,
+            status,
+            last_seen: now.wall,
+        };
+        Ok((Admission { host, now }, expired))
+    }
+
+    /// Puts an admitted host online and welcomes its agent.
+    pub fn join(&mut self, admission: Admission, conn: ConnId, agent: AgentTx) -> BrowserEvent {
+        let Admission { host, now } = admission;
         // The agent hears Welcome before anything the registry sends later.
-        let _ = agent.send(CoordinatorMessage::Welcome {
-            owner: owner.clone(),
+        let _ = agent.try_send(CoordinatorMessage::Welcome {
+            owner: host.owner.clone(),
         });
         let online = Online {
             conn,
             agent,
-            paused,
-            last_report: now,
+            paused: host.status == HostStatus::Paused,
+            last_report: now.mono,
         };
-        let entry = self.hosts.entry(id).or_insert_with(|| Entry {
-            owner,
-            spec: spec.clone(),
-            last_seen: now,
+        let entry = self.hosts.entry(host.id).or_insert_with(|| Entry {
+            owner: host.owner.clone(),
+            spec: host.spec.clone(),
+            last_seen: host.last_seen,
             presence: Presence::Offline,
             recent: VecDeque::new(),
             minute: None,
         });
-        entry.spec = spec;
-        entry.last_seen = now;
+        entry.spec = host.spec.clone();
+        entry.last_seen = host.last_seen;
         entry.presence = Presence::Online(online);
-        self.conns.insert(conn, id);
-        Ok(upserted(id, entry))
+        self.conns.insert(conn, host.id);
+        BrowserEvent::HostUpserted { host }
     }
 
-    pub fn telemetry(&mut self, conn: ConnId, sample: Telemetry, now: UnixMs) -> Effects {
+    pub fn telemetry(&mut self, conn: ConnId, mut sample: Telemetry, now: Now) -> Effects {
         let Some((id, entry)) = self.connected(conn) else {
             return Effects::default();
         };
         let Presence::Online(online) = &mut entry.presence else {
             return Effects::default();
         };
-        online.last_report = now;
-        entry.last_seen = now;
+        online.last_report = now.mono;
+        entry.last_seen = now.wall;
+        // A GPU the hello did not register has no spec to chart or roll up against.
+        sample
+            .gpus
+            .retain(|gpu| entry.spec.gpus.iter().any(|spec| spec.index == gpu.index));
         let mut effects = Effects::default();
         match &mut entry.minute {
             None => entry.minute = Some(MinuteFold::new(&sample)),
@@ -242,15 +302,25 @@ impl Registry {
     }
 
     /// Takes offline every host whose agent has not reported for `OFFLINE_AFTER_MS`.
-    pub fn tick(&mut self, now: UnixMs) -> Effects {
-        let stale: Vec<HostId> = self
+    pub fn tick(&mut self, now: Now) -> Effects {
+        self.go_offline_where(|online| online.silent_at(now))
+    }
+
+    /// Takes every host offline because the coordinator is stopping, which
+    /// writes each open minute and `last_seen` and closes every agent socket.
+    pub fn shutdown(&mut self) -> Effects {
+        self.go_offline_where(|_| true)
+    }
+
+    fn go_offline_where(&mut self, pred: impl Fn(&Online) -> bool) -> Effects {
+        let leaving: Vec<HostId> = self
             .hosts
             .iter()
-            .filter(|(_, e)| matches!(&e.presence, Presence::Online(o) if now - o.last_report >= OFFLINE_AFTER_MS))
+            .filter(|(_, e)| matches!(&e.presence, Presence::Online(o) if pred(o)))
             .map(|(id, _)| *id)
             .collect();
         let mut effects = Effects::default();
-        for id in stale {
+        for id in leaving {
             let more = self.go_offline(id);
             effects.events.extend(more.events);
             effects.writes.extend(more.writes);
@@ -273,7 +343,12 @@ impl Registry {
         match &entry.presence {
             Presence::Offline => Err(PauseError::Offline),
             Presence::Online(online) => {
-                let _ = online.agent.send(CoordinatorMessage::SetPaused { paused });
+                if let Err(TrySendError::Full(_)) = online
+                    .agent
+                    .try_send(CoordinatorMessage::SetPaused { paused })
+                {
+                    warn!(host = %id.0, "agent is not reading; dropped a pause request");
+                }
                 Ok(())
             }
         }
@@ -296,7 +371,7 @@ impl Registry {
         self.conns.remove(&online.conn);
         let mut effects = upserted(id, entry);
         if let Some(fold) = entry.minute.take() {
-            effects.writes.push(Write::Rollup(id, fold.close()));
+            effects.writes.push(Write::Rollup(id, fold));
         }
         effects
     }
@@ -311,17 +386,22 @@ fn upserted(id: HostId, entry: &Entry) -> Effects {
 }
 
 #[cfg(test)]
-mod tests {
-    use protocol::CpuSpec;
-    use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel};
+pub(crate) mod tests {
+    use protocol::{CpuSpec, GpuSpec, GpuVendor};
+    use tokio::sync::mpsc::{Receiver, channel, error::TryRecvError};
     use uuid::Uuid;
 
     use super::*;
-    use crate::rollup::tests::sample;
+    use crate::rollup::tests::{gpu, sample};
 
     const T0: UnixMs = 1_700_000_040_000;
 
-    fn spec(hostname: &str) -> HostSpec {
+    /// Tests run both clocks together.
+    fn at(wall: UnixMs) -> Now {
+        Now { wall, mono: wall }
+    }
+
+    pub fn spec(hostname: &str) -> HostSpec {
         HostSpec {
             hostname: hostname.into(),
             os: "Linux".into(),
@@ -340,21 +420,21 @@ mod tests {
         }
     }
 
-    fn alice() -> UserLogin {
+    pub fn alice() -> UserLogin {
         UserLogin("alice@github".into())
     }
 
-    fn bob() -> UserLogin {
+    pub fn bob() -> UserLogin {
         UserLogin("bob@github".into())
     }
 
-    fn host_id(n: u128) -> HostId {
+    pub fn host_id(n: u128) -> HostId {
         HostId(Uuid::from_u128(n))
     }
 
     struct Agent {
         conn: ConnId,
-        rx: UnboundedReceiver<CoordinatorMessage>,
+        rx: Receiver<CoordinatorMessage>,
     }
 
     impl Agent {
@@ -376,18 +456,17 @@ mod tests {
         paused: bool,
         now: UnixMs,
     ) -> (Agent, Result<Effects, HelloError>) {
-        let (tx, rx) = unbounded_channel();
-        let result = reg.hello(
-            ConnId(conn),
-            Hello {
-                owner,
-                host_id: id,
-                spec: spec("box"),
-                paused,
-            },
-            tx,
-            now,
-        );
+        let (tx, rx) = channel(AGENT_QUEUE);
+        let hello = Hello {
+            owner,
+            host_id: id,
+            spec: spec("box"),
+            paused,
+        };
+        let result = reg.admit(hello, at(now)).map(|(admission, mut effects)| {
+            effects.events.push(reg.join(admission, ConnId(conn), tx));
+            effects
+        });
         (
             Agent {
                 conn: ConnId(conn),
@@ -417,11 +496,7 @@ mod tests {
             (host.id, host.owner.clone(), host.status, host.last_seen),
             (host_id(1), alice(), HostStatus::Idle, T0)
         );
-        assert_eq!(
-            effects.events,
-            vec![BrowserEvent::HostUpserted { host: host.clone() }]
-        );
-        assert_eq!(effects.writes, vec![Write::Host(host)]);
+        assert_eq!(effects.events, vec![BrowserEvent::HostUpserted { host }]);
         assert_eq!(
             agent.received(),
             vec![CoordinatorMessage::Welcome { owner: alice() }]
@@ -449,7 +524,7 @@ mod tests {
         let (first, res) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
         res.unwrap();
         reg.disconnected(first.conn);
-        let (tx, _rx) = unbounded_channel();
+        let (tx, _rx) = channel(AGENT_QUEUE);
 
         let hello = Hello {
             owner: alice(),
@@ -457,7 +532,8 @@ mod tests {
             spec: spec("renamed"),
             paused: false,
         };
-        reg.hello(ConnId(2), hello, tx, T0 + 5).unwrap();
+        let (admission, _) = reg.admit(hello, at(T0 + 5)).unwrap();
+        reg.join(admission, ConnId(2), tx);
 
         let hosts = reg.hosts();
         assert_eq!(hosts.len(), 1);
@@ -513,14 +589,14 @@ mod tests {
         assert!(!active.socket_closed());
 
         assert_eq!(
-            reg.telemetry(duplicate.conn, sample(T0 + 2, 99.0, 99, vec![]), T0 + 2),
+            reg.telemetry(duplicate.conn, sample(T0 + 2, 99.0, 99, vec![]), at(T0 + 2)),
             Effects::default()
         );
         assert_eq!(reg.disconnected(duplicate.conn), Effects::default());
         assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
         assert!(reg.hosts()[0].recent.is_empty());
 
-        let effects = reg.telemetry(active.conn, sample(T0 + 3, 25.0, 42, vec![]), T0 + 3);
+        let effects = reg.telemetry(active.conn, sample(T0 + 3, 25.0, 42, vec![]), at(T0 + 3));
         assert_eq!(effects.events.len(), 1);
         assert_eq!(reg.hosts()[0].recent.len(), 1);
     }
@@ -530,11 +606,18 @@ mod tests {
         let mut reg = Registry::default();
         let (mut first, res) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
         res.unwrap();
-        reg.tick(T0 + OFFLINE_AFTER_MS);
+        reg.tick(at(T0 + OFFLINE_AFTER_MS));
         assert!(first.socket_closed());
         assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
 
-        let (mut second, res) = connect(&mut reg, 2, alice(), host_id(1), false, T0 + OFFLINE_AFTER_MS + 1);
+        let (mut second, res) = connect(
+            &mut reg,
+            2,
+            alice(),
+            host_id(1),
+            false,
+            T0 + OFFLINE_AFTER_MS + 1,
+        );
         res.unwrap();
         assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
         assert_eq!(
@@ -547,12 +630,16 @@ mod tests {
     fn silence_for_ten_seconds_takes_the_host_offline_and_closes_its_socket() {
         let mut reg = Registry::default();
         let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
-        reg.telemetry(agent.conn, sample(T0 + 1_000, 1.0, 1, vec![]), T0 + 1_000);
+        reg.telemetry(
+            agent.conn,
+            sample(T0 + 1_000, 1.0, 1, vec![]),
+            at(T0 + 1_000),
+        );
 
-        assert_eq!(reg.tick(T0 + 10_999), Effects::default());
+        assert_eq!(reg.tick(at(T0 + 10_999)), Effects::default());
         assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
 
-        let effects = reg.tick(T0 + 11_000);
+        let effects = reg.tick(at(T0 + 11_000));
         assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
         assert!(
             matches!(&effects.events[..], [BrowserEvent::HostUpserted { host }] if host.status == HostStatus::Offline)
@@ -564,15 +651,22 @@ mod tests {
     fn going_offline_writes_the_open_minute() {
         let mut reg = Registry::default();
         let (agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
-        reg.telemetry(agent.conn, sample(T0 + 1_000, 40.0, 7, vec![]), T0 + 1_000);
+        reg.telemetry(
+            agent.conn,
+            sample(T0 + 1_000, 40.0, 7, vec![]),
+            at(T0 + 1_000),
+        );
 
         let effects = reg.disconnected(agent.conn);
 
         let rollups: Vec<_> = effects
             .writes
-            .iter()
+            .into_iter()
             .filter_map(|w| match w {
-                Write::Rollup(id, r) => Some((*id, r.minute, r.cpu_util_avg)),
+                Write::Rollup(id, fold) => {
+                    let r = fold.close();
+                    Some((id, r.minute, r.cpu_util_avg))
+                }
                 _ => None,
             })
             .collect();
@@ -586,11 +680,11 @@ mod tests {
         let mut rollups = vec![];
         let mut events = 0;
         for s in 0..150 {
-            let at = T0 + s * 1_000;
-            let effects = reg.telemetry(agent.conn, sample(at, 10.0, s as u64, vec![]), at);
+            let when = T0 + s * 1_000;
+            let effects = reg.telemetry(agent.conn, sample(when, 10.0, s as u64, vec![]), at(when));
             events += effects.events.iter().filter(|e| matches!(e, BrowserEvent::HostTelemetry { host_id: h, .. } if *h == host_id(1))).count();
             rollups.extend(effects.writes.into_iter().filter_map(|w| match w {
-                Write::Rollup(_, r) => Some(r),
+                Write::Rollup(_, fold) => Some(fold.close()),
                 _ => None,
             }));
         }
@@ -671,5 +765,119 @@ mod tests {
             .1
             .unwrap();
         assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+    }
+
+    #[test]
+    fn hello_replaces_a_session_silent_for_the_timeout_and_refuses_a_live_one() {
+        let mut reg = Registry::default();
+        let (mut dead, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        reg.telemetry(
+            dead.conn,
+            sample(T0 + 1_000, 30.0, 5, vec![]),
+            at(T0 + 1_000),
+        );
+
+        let (_, early) = connect(&mut reg, 2, alice(), host_id(1), false, T0 + 10_999);
+        assert_eq!(early.unwrap_err(), HelloError::AlreadyConnected);
+
+        let (mut fresh, result) = connect(&mut reg, 3, alice(), host_id(1), false, T0 + 11_000);
+        let effects = result.unwrap();
+        assert!(dead.socket_closed());
+        assert_eq!(
+            fresh.received(),
+            vec![CoordinatorMessage::Welcome { owner: alice() }]
+        );
+        let flushed: Vec<_> = effects
+            .writes
+            .into_iter()
+            .filter_map(|w| match w {
+                Write::Rollup(_, fold) => Some(fold.close().cpu_util_avg),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flushed, vec![30.0], "the dead session's minute is kept");
+        assert_eq!(
+            reg.telemetry(
+                dead.conn,
+                sample(T0 + 11_500, 1.0, 1, vec![]),
+                at(T0 + 11_500)
+            ),
+            Effects::default()
+        );
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+    }
+
+    #[test]
+    fn the_silence_timeout_follows_the_monotonic_clock_not_the_wall_clock() {
+        let mut reg = Registry::default();
+        let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        let wall_jumped = Now {
+            wall: T0 + 3_600_000,
+            mono: T0 + 1_000,
+        };
+
+        assert_eq!(reg.tick(wall_jumped), Effects::default());
+        assert!(!agent.socket_closed());
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+    }
+
+    #[test]
+    fn pause_requests_to_an_agent_that_is_not_reading_stay_bounded() {
+        let mut reg = Registry::default();
+        let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        agent.received();
+
+        for n in 0..100 {
+            assert_eq!(reg.request_pause(host_id(1), &alice(), n % 2 == 0), Ok(()));
+        }
+
+        assert_eq!(agent.received().len(), AGENT_QUEUE);
+    }
+
+    #[test]
+    fn telemetry_for_a_gpu_the_spec_does_not_list_is_dropped() {
+        let mut reg = Registry::default();
+        let mut with_gpu = spec("box");
+        with_gpu.gpus = vec![GpuSpec {
+            index: 0,
+            uuid: "GPU-0".into(),
+            name: "card".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_bytes: 16,
+            driver_version: "1".into(),
+            cuda_version: None,
+            power_limit_w: None,
+        }];
+        let hello = Hello {
+            owner: alice(),
+            host_id: host_id(1),
+            spec: with_gpu,
+            paused: false,
+        };
+        let (tx, _rx) = channel(AGENT_QUEUE);
+        let (admission, _) = reg.admit(hello, at(T0)).unwrap();
+        reg.join(admission, ConnId(1), tx);
+        let gpus = vec![gpu(0, 50.0, 1, 40.0, None), gpu(7, 99.0, 9, 90.0, None)];
+
+        let effects = reg.telemetry(ConnId(1), sample(T0 + 1_000, 1.0, 1, gpus), at(T0 + 1_000));
+        let flushed = reg.disconnected(ConnId(1));
+
+        let indices =
+            |gpus: &[protocol::GpuTelemetry]| gpus.iter().map(|g| g.index).collect::<Vec<_>>();
+        assert!(
+            matches!(&effects.events[..], [BrowserEvent::HostTelemetry { sample, .. }] if indices(&sample.gpus) == [0])
+        );
+        assert_eq!(indices(&reg.hosts()[0].recent[0].gpus), [0]);
+        let rolled_up: Vec<u32> = flushed
+            .writes
+            .into_iter()
+            .filter_map(|w| match w {
+                Write::Rollup(_, fold) => Some(fold.close().gpus),
+                _ => None,
+            })
+            .flatten()
+            .map(|g| g.index)
+            .collect();
+        assert_eq!(rolled_up, [0]);
     }
 }
