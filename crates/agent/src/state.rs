@@ -6,9 +6,10 @@ use std::{
 };
 
 use anyhow::Context;
-use protocol::HostId;
+use protocol::{HostId, TaskId};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct StateDir(PathBuf);
 
 impl StateDir {
@@ -39,6 +40,12 @@ impl StateDir {
             .parse()
             .with_context(|| format!("{} does not hold a UUID", path.display()))?;
         Ok(HostId(id))
+    }
+
+    pub fn work_dir(&self, task_id: TaskId, attempt: u32) -> PathBuf {
+        self.0
+            .join("work")
+            .join(format!("{}-{attempt}", task_id.0))
     }
 
     fn paused_path(&self) -> PathBuf {
