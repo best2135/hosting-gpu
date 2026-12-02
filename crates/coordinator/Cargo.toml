@@ -7,16 +7,23 @@ version.workspace = true
 anyhow = "1.0.105"
 axum = { version = "0.8", features = ["ws", "macros"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
+hex = "0.4"
+mime_guess = "2"
+percent-encoding = "2"
 protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tempfile = "3"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid.workspace = true
+zip = { version = "9", default-features = false }
 
 [dev-dependencies]
-futures-util = "0.3.34"
 tokio-tungstenite = "0.30.0"

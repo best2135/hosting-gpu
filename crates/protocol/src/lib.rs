@@ -163,6 +163,15 @@ pub enum AgentMessage {
     Telemetry { sample: Telemetry },
     /// The owner paused or resumed the host locally.
     PausedChanged { paused: bool },
+    /// The engine process for this attempt has started.
+    TaskStarted { task_id: TaskId, attempt: u32 },
+    /// `frames_done` counts finished frames in this task. `frame_progress`
+    /// is how far through the current frame the engine is, from 0 to 1.
+    TaskProgress { task_id: TaskId, attempt: u32, frames_done: u32, frame_progress: Option<f32> },
+    /// New engine output lines, stdout and stderr merged, oldest first.
+    TaskLog { task_id: TaskId, attempt: u32, lines: Vec<String> },
+    /// Sent once per attempt. On success every output blob is already uploaded.
+    TaskFinished { task_id: TaskId, attempt: u32, outcome: TaskOutcome },
 }
 
 /// Coordinator to agent.
@@ -173,6 +182,10 @@ pub enum CoordinatorMessage {
     Welcome { owner: UserLogin },
     /// The owner paused or resumed the host from the dashboard.
     SetPaused { paused: bool },
+    /// Run this task on `assignment.gpu_index`. One task per GPU.
+    AssignTask { assignment: TaskAssignment },
+    /// Kill the engine for this attempt and send `TaskFinished` with `Cancelled`.
+    CancelTask { task_id: TaskId, attempt: u32 },
 }
 
 /// Coordinator to browser, over `/api/events`.
@@ -181,10 +194,15 @@ pub enum CoordinatorMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
 pub enum BrowserEvent {
-    /// Every known host, with its recent in-memory samples (oldest first).
-    Snapshot { hosts: Vec<HostWithRecent> },
+    /// Every known host, with its recent in-memory samples (oldest first),
+    /// and every job that is not older than 7 days, newest first.
+    Snapshot { hosts: Vec<HostWithRecent>, jobs: Vec<Job> },
     HostUpserted { host: Host },
     HostTelemetry { host_id: HostId, sample: Telemetry },
+    JobUpserted { job: Job },
+    TaskUpserted { task: Task },
+    /// New log lines for a running task, for anyone watching its job.
+    TaskLog { task_id: TaskId, lines: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -236,4 +254,225 @@ mod tests {
         assert_eq!(json, r#"{"type":"paused_changed","paused":true}"#);
         assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs (phase 2). See docs/phase-2-jobs-design.md.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JobId(pub Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskId(pub Uuid);
+
+/// Lowercase hex SHA-256 of a blob's bytes. Blobs live at `/api/blobs/{hash}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BlobHash(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// `Queued` to `Assigned` when sent to an agent, to `Running` on `TaskStarted`,
+/// then one of the three end states. Host loss or an owner pause sends a task
+/// back to `Queued` with no retry penalty. An engine failure retries on
+/// another host until `max_attempts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskStatus {
+    Queued,
+    Assigned,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CyclesDevice {
+    /// Best available: OPTIX, then CUDA, then HIP, then METAL, then CPU.
+    Auto,
+    Optix,
+    Cuda,
+    Hip,
+    Metal,
+    Cpu,
+}
+
+/// One file in a job's input set, placed at `rel_path` in the task's work dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InputFile {
+    /// Relative POSIX path. No `..` and no leading `/`.
+    pub rel_path: String,
+    pub hash: BlobHash,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
+/// What a job renders. Unreal, Unity and container jobs are added later as
+/// new variants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "engine", rename_all = "snake_case")]
+#[ts(export)]
+pub enum JobSpec {
+    Blender {
+        /// Relative path of the `.blend` to open, one of the job's inputs.
+        blend_file: String,
+        scene: Option<String>,
+        /// Frame list like `"1-100"` or `"1,5-10,20"`.
+        frames: String,
+        /// Frames per task.
+        chunk_size: u32,
+        /// Blender image format, such as `"PNG"` or `"OPEN_EXR"`.
+        format: String,
+        device: CyclesDevice,
+    },
+}
+
+/// `POST /api/jobs`. Every input blob must already be uploaded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateJob {
+    pub name: String,
+    pub spec: JobSpec,
+    pub inputs: Vec<InputFile>,
+    /// Empty means any host with the engine.
+    pub target_hosts: Vec<HostId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Job {
+    pub id: JobId,
+    pub name: String,
+    pub submitter: UserLogin,
+    pub spec: JobSpec,
+    pub target_hosts: Vec<HostId>,
+    pub status: JobStatus,
+    pub tasks_total: u32,
+    pub tasks_succeeded: u32,
+    pub frames_total: u32,
+    pub frames_done: u32,
+    pub error: Option<String>,
+    #[ts(type = "number")]
+    pub created_at: UnixMs,
+    #[ts(type = "number | null")]
+    pub finished_at: Option<UnixMs>,
+}
+
+/// The engine-specific slice of a job that one task renders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "engine", rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskPayload {
+    Blender {
+        blend_file: String,
+        scene: Option<String>,
+        /// Sorted ascending.
+        frames: Vec<i32>,
+        format: String,
+        device: CyclesDevice,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Task {
+    pub id: TaskId,
+    pub job_id: JobId,
+    /// Position in the job, from 0.
+    pub index: u32,
+    pub payload: TaskPayload,
+    pub status: TaskStatus,
+    /// Incremented on every dispatch. Agent reports carry it, and the
+    /// coordinator drops any report whose attempt is not the current one.
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub host: Option<HostId>,
+    pub gpu_index: Option<u32>,
+    pub frames_done: u32,
+    pub frame_progress: Option<f32>,
+    /// Hosts whose engine failed this task. It is not retried on them.
+    pub failed_on: Vec<HostId>,
+    pub error: Option<String>,
+    #[ts(type = "number | null")]
+    pub started_at: Option<UnixMs>,
+    #[ts(type = "number | null")]
+    pub finished_at: Option<UnixMs>,
+}
+
+/// Everything an agent needs to run one attempt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskAssignment {
+    pub task_id: TaskId,
+    pub job_id: JobId,
+    pub attempt: u32,
+    pub gpu_index: u32,
+    pub inputs: Vec<InputFile>,
+    pub payload: TaskPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "result", rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskOutcome {
+    Succeeded { outputs: Vec<OutputFile> },
+    Failed { error: String },
+    Cancelled,
+}
+
+/// A file the engine wrote, already uploaded as a blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct OutputFile {
+    pub rel_path: String,
+    pub frame: Option<i32>,
+    pub hash: BlobHash,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
+/// A stored output of a finished task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Artifact {
+    pub task_id: TaskId,
+    pub rel_path: String,
+    pub frame: Option<i32>,
+    pub hash: BlobHash,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
+/// `GET /api/jobs/{id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JobDetail {
+    pub job: Job,
+    pub tasks: Vec<Task>,
+    /// Sorted by frame, then path.
+    pub artifacts: Vec<Artifact>,
+}
+
+/// `POST /api/blobs/missing` request and response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BlobList {
+    pub hashes: Vec<BlobHash>,
 }

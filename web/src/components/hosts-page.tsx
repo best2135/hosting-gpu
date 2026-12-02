@@ -7,6 +7,7 @@ import { HostCard } from "@/components/host-card"
 import { Button } from "@/components/ui/button"
 import type { HostStatus } from "@/gen/HostStatus"
 import type { HostEntry } from "@/lib/hosts-store"
+import { activeJobsForHost } from "@/lib/jobs-store"
 import { sampleEntries } from "@/lib/samples"
 
 const STATUS_ORDER: Record<HostStatus, number> = { busy: 0, idle: 1, paused: 2, offline: 3 }
@@ -46,7 +47,7 @@ function Summary({ entries }: { entries: HostEntry[] }) {
 }
 
 function HostGrid({ entries }: { entries: HostEntry[] }) {
-  const { silent } = useDashboard()
+  const { silent, jobs } = useDashboard()
   return (
     <div className="flex flex-col gap-5">
       <div>
@@ -55,7 +56,12 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
         {entries.map((entry) => (
-          <HostCard key={entry.host.id} entry={entry} silent={silent.has(entry.host.id)} />
+          <HostCard
+            key={entry.host.id}
+            entry={entry}
+            silent={silent.has(entry.host.id)}
+            activeJobs={entry.host.status === "busy" ? activeJobsForHost(jobs, entry.host.id) : undefined}
+          />
         ))}
       </div>
     </div>

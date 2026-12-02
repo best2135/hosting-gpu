@@ -5,7 +5,14 @@ const BASE_DELAY_MS = 500
 const MAX_DELAY_MS = 15_000
 const SNAPSHOT_DEADLINE_MS = 5_000
 const STABLE_AFTER_MS = 10_000
-const EVENT_TYPES = new Set<string>(["snapshot", "host_upserted", "host_telemetry"])
+const EVENT_TYPES = new Set<string>([
+  "snapshot",
+  "host_upserted",
+  "host_telemetry",
+  "job_upserted",
+  "task_upserted",
+  "task_log",
+])
 
 function parseEvent(raw: unknown): BrowserEvent | null {
   if (typeof raw !== "string") return null

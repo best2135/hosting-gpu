@@ -1,0 +1,954 @@
+//! End-to-end integration tests for `hosting-gpu-agent` against a fake
+//! coordinator serving `/api/agent` and the three `/api/blobs` routes on
+//! `127.0.0.1` ports 7450-7459, using real Blender renders.
+
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    path::{Path, PathBuf},
+    process::{Command as StdCommand, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        Path as AxumPath, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
+use protocol::{
+    AgentMessage, BlobHash, BlobList, CoordinatorMessage, CyclesDevice, Engine, InputFile, JobId,
+    OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
+};
+use sha2::{Digest, Sha256};
+use tokio::{
+    process::{Child, Command},
+    sync::{Mutex, OnceCell, mpsc, oneshot},
+    time::timeout,
+};
+use uuid::Uuid;
+
+/// Serialize tests that run real Blender on GPU 0 so they do not contend for VRAM.
+static GPU_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Cached test scenes generated once with `blender -b --python-expr`.
+static FAST_SCENE: OnceCell<Vec<u8>> = OnceCell::const_new();
+static SLOW_SCENE: OnceCell<Vec<u8>> = OnceCell::const_new();
+
+fn sha256_hex(bytes: &[u8]) -> BlobHash {
+    BlobHash(hex::encode(Sha256::digest(bytes)))
+}
+
+async fn fast_scene_bytes() -> &'static [u8] {
+    FAST_SCENE
+        .get_or_init(|| async { generate_scene(32, true, 4) })
+        .await
+}
+
+async fn slow_scene_bytes() -> &'static [u8] {
+    SLOW_SCENE
+        .get_or_init(|| async { generate_scene(512, false, 20) })
+        .await
+}
+
+fn generate_scene(samples: u32, adaptive: bool, frame_end: u32) -> Vec<u8> {
+    let tmp = std::env::temp_dir().join(format!("hosting-gpu-scene-{}.blend", Uuid::new_v4()));
+    let adaptive_py = if adaptive { "True" } else { "False" };
+    let script = format!(
+        "import bpy\n\
+         scene = bpy.context.scene\n\
+         scene.render.engine = 'CYCLES'\n\
+         scene.cycles.samples = {samples}\n\
+         scene.cycles.use_adaptive_sampling = {adaptive_py}\n\
+         scene.render.resolution_x = 640\n\
+         scene.render.resolution_y = 360\n\
+         scene.render.resolution_percentage = 100\n\
+         scene.frame_start = 1\n\
+         scene.frame_end = {frame_end}\n\
+         cube = bpy.data.objects.get('Cube')\n\
+         cube.location = (0.0, 0.0, 0.0)\n\
+         cube.keyframe_insert(data_path='location', frame=1)\n\
+         cube.location = (2.0, 1.0, 0.5)\n\
+         cube.keyframe_insert(data_path='location', frame={frame_end})\n\
+         bpy.ops.wm.save_as_mainfile(filepath={:?})\n",
+        tmp.display().to_string()
+    );
+    let output = StdCommand::new("blender")
+        .args(["-b", "--factory-startup", "--python-expr", &script])
+        .output()
+        .expect("running blender to generate test scene");
+    assert!(
+        output.status.success(),
+        "blender scene generation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&tmp).expect("reading generated .blend");
+    let _ = std::fs::remove_file(&tmp);
+    bytes
+}
+
+struct FakeState {
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    from_agent: mpsc::UnboundedSender<(Instant, AgentMessage)>,
+    to_agent: Mutex<Option<mpsc::UnboundedReceiver<CoordinatorMessage>>>,
+    close_socket: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+struct FakeCoordinator {
+    ws_url: String,
+    state: Arc<FakeState>,
+    to_agent: mpsc::UnboundedSender<CoordinatorMessage>,
+    from_agent: mpsc::UnboundedReceiver<(Instant, AgentMessage)>,
+    close_socket: Option<oneshot::Sender<()>>,
+    server_handle: tokio::task::JoinHandle<()>,
+}
+
+impl FakeCoordinator {
+    async fn start(port: u16) -> Self {
+        assert!(
+            (7450..=7459).contains(&port),
+            "test ports must stay in 7450..=7459"
+        );
+        let (from_agent_tx, from_agent_rx) = mpsc::unbounded_channel();
+        let (to_agent_tx, to_agent_rx) = mpsc::unbounded_channel();
+        let (close_tx, close_rx) = oneshot::channel();
+        let state = Arc::new(FakeState {
+            blobs: Mutex::new(HashMap::new()),
+            from_agent: from_agent_tx,
+            to_agent: Mutex::new(Some(to_agent_rx)),
+            close_socket: Mutex::new(Some(close_rx)),
+        });
+
+        let app = Router::new()
+            .route("/api/agent", get(agent_ws))
+            .route("/api/blobs/missing", post(blobs_missing))
+            .route("/api/blobs/{hash}", get(blob_get).put(blob_put))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap_or_else(|e| panic!("binding 127.0.0.1:{port}: {e}"));
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self {
+            ws_url: format!("ws://127.0.0.1:{port}/api/agent"),
+            state,
+            to_agent: to_agent_tx,
+            from_agent: from_agent_rx,
+            close_socket: Some(close_tx),
+            server_handle,
+        }
+    }
+
+    async fn put_blob(&self, bytes: Vec<u8>) -> (BlobHash, u64) {
+        let hash = sha256_hex(&bytes);
+        let len = bytes.len() as u64;
+        self.state.blobs.lock().await.insert(hash.0.clone(), bytes);
+        (hash, len)
+    }
+
+    async fn get_blob(&self, hash: &BlobHash) -> Option<Vec<u8>> {
+        self.state.blobs.lock().await.get(&hash.0).cloned()
+    }
+
+    fn send(&self, msg: CoordinatorMessage) {
+        self.to_agent.send(msg).expect("sending coordinator message");
+    }
+
+    fn force_disconnect(&mut self) {
+        if let Some(tx) = self.close_socket.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    async fn recv(&mut self, limit: Duration) -> (Instant, AgentMessage) {
+        timeout(limit, self.from_agent.recv())
+            .await
+            .expect("timed out waiting for agent message")
+            .expect("agent message channel closed")
+    }
+}
+
+impl Drop for FakeCoordinator {
+    fn drop(&mut self) {
+        self.server_handle.abort();
+    }
+}
+
+async fn agent_ws(ws: WebSocketUpgrade, State(state): State<Arc<FakeState>>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_agent_socket(socket, state))
+}
+
+async fn handle_agent_socket(mut socket: WebSocket, state: Arc<FakeState>) {
+    // Expect Hello first, then reply with Welcome.
+    loop {
+        match socket.recv().await {
+            Some(Ok(WsMessage::Text(text))) => {
+                let msg: AgentMessage =
+                    serde_json::from_str(&text).expect("valid AgentMessage JSON");
+                let is_hello = matches!(msg, AgentMessage::Hello { .. });
+                let _ = state.from_agent.send((Instant::now(), msg));
+                if is_hello {
+                    let welcome = CoordinatorMessage::Welcome {
+                        owner: UserLogin("test@local".into()),
+                    };
+                    let json = serde_json::to_string(&welcome).unwrap();
+                    if socket.send(WsMessage::Text(json.into())).await.is_err() {
+                        return;
+                    }
+                    break;
+                }
+            }
+            Some(Ok(WsMessage::Ping(payload))) => {
+                let _ = socket.send(WsMessage::Pong(payload)).await;
+            }
+            Some(Ok(_)) => {}
+            _ => return,
+        }
+    }
+
+    let Some(mut to_agent) = state.to_agent.lock().await.take() else {
+        return;
+    };
+    let mut close_rx = state.close_socket.lock().await.take();
+
+    loop {
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut rx) = close_rx {
+                    let _ = rx.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = socket.send(WsMessage::Close(None)).await;
+                return;
+            }
+            outgoing = to_agent.recv() => {
+                let Some(msg) = outgoing else { return };
+                let json = serde_json::to_string(&msg).unwrap();
+                if socket.send(WsMessage::Text(json.into())).await.is_err() {
+                    return;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(msg) = serde_json::from_str::<AgentMessage>(&text) {
+                            let _ = state.from_agent.send((Instant::now(), msg));
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = socket.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn blobs_missing(
+    State(state): State<Arc<FakeState>>,
+    Json(list): Json<BlobList>,
+) -> Json<BlobList> {
+    let blobs = state.blobs.lock().await;
+    let missing = list
+        .hashes
+        .into_iter()
+        .filter(|h| !blobs.contains_key(&h.0))
+        .collect();
+    Json(BlobList { hashes: missing })
+}
+
+async fn blob_get(
+    State(state): State<Arc<FakeState>>,
+    AxumPath(hash): AxumPath<String>,
+) -> impl IntoResponse {
+    let blobs = state.blobs.lock().await;
+    match blobs.get(&hash) {
+        Some(bytes) => (StatusCode::OK, bytes.clone()),
+        None => (StatusCode::NOT_FOUND, Vec::new()),
+    }
+}
+
+async fn blob_put(
+    State(state): State<Arc<FakeState>>,
+    AxumPath(hash): AxumPath<String>,
+    body: Bytes,
+) -> StatusCode {
+    if sha256_hex(&body).0 != hash {
+        return StatusCode::BAD_REQUEST;
+    }
+    let mut blobs = state.blobs.lock().await;
+    if let Entry::Vacant(entry) = blobs.entry(hash) {
+        entry.insert(body.to_vec());
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    }
+}
+
+struct AgentProc {
+    child: Child,
+    base_dir: PathBuf,
+    state_dir: PathBuf,
+    cache_dir: PathBuf,
+}
+
+impl AgentProc {
+    fn spawn(ws_url: &str, label: &str) -> Self {
+        let base_dir = std::env::temp_dir().join(format!(
+            "hosting-gpu-it-{label}-{}",
+            Uuid::new_v4()
+        ));
+        let state_dir = base_dir.join("state");
+        let cache_dir = base_dir.join("cache");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let child = Command::new(env!("CARGO_BIN_EXE_hosting-gpu-agent"))
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "run",
+                "--coordinator",
+                ws_url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawning hosting-gpu-agent");
+
+        Self {
+            child,
+            base_dir,
+            state_dir,
+            cache_dir,
+        }
+    }
+
+    async fn stop(mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        if timeout(Duration::from_secs(6), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
+        let _ = std::fs::remove_dir_all(&self.base_dir);
+    }
+}
+
+impl Drop for AgentProc {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = std::fs::remove_dir_all(&self.base_dir);
+    }
+}
+
+/// Checks `pgrep -af blender` for any blender process referencing `work_root`.
+fn stray_blender_processes(work_root: &Path) -> Vec<String> {
+    let needle = work_root.to_string_lossy();
+    let out = StdCommand::new("pgrep")
+        .args(["-af", "blender"])
+        .output()
+        .expect("running pgrep -af blender");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(needle.as_ref()))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Verifies `bytes` is a valid PNG with expected `(width, height)` in IHDR and an IEND chunk.
+fn assert_valid_png(bytes: &[u8], expected_width: u32, expected_height: u32) {
+    assert!(bytes.len() > 33, "PNG too small: {} bytes", bytes.len());
+    assert_eq!(
+        &bytes[..8],
+        b"\x89PNG\r\n\x1a\n",
+        "invalid PNG magic signature"
+    );
+    assert_eq!(&bytes[12..16], b"IHDR", "missing IHDR chunk");
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    assert_eq!((width, height), (expected_width, expected_height));
+    assert!(
+        bytes.windows(4).any(|w| w == b"IDAT"),
+        "missing PNG IDAT chunk"
+    );
+    assert!(
+        bytes.windows(4).any(|w| w == b"IEND"),
+        "missing PNG IEND chunk"
+    );
+}
+
+fn make_assignment(
+    blend_file: &str,
+    inputs: Vec<InputFile>,
+    frames: Vec<i32>,
+) -> TaskAssignment {
+    TaskAssignment {
+        task_id: TaskId(Uuid::new_v4()),
+        job_id: JobId(Uuid::new_v4()),
+        attempt: 1,
+        gpu_index: 0,
+        inputs,
+        payload: TaskPayload::Blender {
+            blend_file: blend_file.into(),
+            scene: None,
+            frames,
+            format: "PNG".into(),
+            device: CyclesDevice::Auto,
+        },
+    }
+}
+
+#[tokio::test]
+async fn renders_four_frames_on_gpu_and_uploads_verified_pngs() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7450).await;
+    let (blend_hash, blend_size) = coord.put_blob(fast_scene_bytes().await.to_vec()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "render4");
+
+    // Wait for Hello and confirm Blender was detected.
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    match hello {
+        AgentMessage::Hello { spec, paused, .. } => {
+            assert!(!paused);
+            assert!(
+                spec.engines.iter().any(|e| e.engine == Engine::Blender),
+                "expected detected Blender in Hello spec: {:?}",
+                spec.engines
+            );
+        }
+        other => panic!("expected Hello first, got {other:?}"),
+    }
+
+    let assignment = make_assignment(
+        "scene.blend",
+        vec![InputFile {
+            rel_path: "scene.blend".into(),
+            hash: blend_hash.clone(),
+            size_bytes: blend_size,
+        }],
+        vec![1, 2, 3, 4],
+    );
+    let task_id = assignment.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    let mut saw_started = false;
+    let mut progress_events: Vec<(u32, Option<f32>)> = Vec::new();
+    let mut log_batches = 0usize;
+    let mut all_logs = Vec::new();
+    let outputs: Vec<OutputFile>;
+
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(60)).await;
+        match msg {
+            AgentMessage::TaskStarted {
+                task_id: id,
+                attempt,
+            } => {
+                assert_eq!(id, task_id);
+                assert_eq!(attempt, 1);
+                saw_started = true;
+            }
+            AgentMessage::TaskProgress {
+                task_id: id,
+                attempt,
+                frames_done,
+                frame_progress,
+            } => {
+                assert_eq!(id, task_id);
+                assert_eq!(attempt, 1);
+                progress_events.push((frames_done, frame_progress));
+            }
+            AgentMessage::TaskLog {
+                task_id: id,
+                attempt,
+                lines,
+            } => {
+                assert_eq!(id, task_id);
+                assert_eq!(attempt, 1);
+                assert!(!lines.is_empty());
+                log_batches += 1;
+                all_logs.extend(lines);
+            }
+            AgentMessage::TaskFinished {
+                task_id: id,
+                attempt,
+                outcome,
+            } => {
+                assert_eq!(id, task_id);
+                assert_eq!(attempt, 1);
+                match outcome {
+                    TaskOutcome::Succeeded { outputs: files } => {
+                        outputs = files;
+                        break;
+                    }
+                    other => panic!("expected Succeeded, got {other:?}"),
+                }
+            }
+            AgentMessage::Telemetry { .. } => {}
+            other => panic!("unexpected agent message: {other:?}"),
+        }
+    }
+
+    assert!(saw_started, "missing TaskStarted");
+    assert!(log_batches >= 1, "expected at least one TaskLog batch");
+    assert!(
+        progress_events.iter().any(|(done, _)| *done == 4),
+        "expected progress reaching 4 frames done, got {progress_events:?}"
+    );
+    assert!(
+        all_logs.iter().any(|l| l.contains("OptiX") || l.contains("Cycles")),
+        "expected Cycles/OptiX output in logs"
+    );
+
+    assert_eq!(outputs.len(), 4, "expected 4 output frames: {outputs:?}");
+    for (idx, out) in outputs.iter().enumerate() {
+        let frame = (idx + 1) as i32;
+        assert_eq!(out.frame, Some(frame));
+        assert_eq!(out.rel_path, format!("frame_{frame:05}.png"));
+        let blob = coord
+            .get_blob(&out.hash)
+            .await
+            .unwrap_or_else(|| panic!("output blob {} not uploaded", out.hash.0));
+        assert_eq!(blob.len() as u64, out.size_bytes);
+        assert_eq!(sha256_hex(&blob), out.hash);
+        assert_valid_png(&blob, 640, 360);
+    }
+
+    // Verify input blob was cached and work dir was cleaned up.
+    let cached_blend = agent
+        .cache_dir
+        .join("blobs")
+        .join(&blend_hash.0[..2])
+        .join(&blend_hash.0[2..]);
+    assert!(cached_blend.is_file(), "input blob not cached at expected path");
+    let work_dir = agent.state_dir.join("work").join(format!("{}-1", task_id.0));
+    assert!(!work_dir.exists(), "work dir was not cleaned up");
+
+    eprintln!(
+        "[verify 1] 4-frame GPU render succeeded: logs={log_batches} batches ({} lines), progress={progress_events:?}, outputs={:?}",
+        all_logs.len(),
+        outputs
+            .iter()
+            .map(|o| format!("{} ({} B, {})", o.rel_path, o.size_bytes, &o.hash.0[..12]))
+            .collect::<Vec<_>>()
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn cancel_task_mid_render_kills_blender_within_5s_and_refuses_busy_gpu() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7451).await;
+    let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "cancel");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    let assignment = make_assignment(
+        "slow.blend",
+        vec![InputFile {
+            rel_path: "slow.blend".into(),
+            hash: blend_hash.clone(),
+            size_bytes: blend_size,
+        }],
+        (1..=20).collect(),
+    );
+    let task_id = assignment.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    // Wait until Blender has started AND is actively rendering on the GPU.
+    let mut saw_started = false;
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(15)).await;
+        match msg {
+            AgentMessage::TaskStarted { task_id: id, attempt: 1 } if id == task_id => {
+                saw_started = true;
+            }
+            AgentMessage::TaskProgress { task_id: id, attempt: 1, .. } if id == task_id && saw_started => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // A second task assigned to the same busy GPU must be refused immediately.
+    let second = make_assignment("other.blend", vec![], vec![1]);
+    let second_id = second.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment: second });
+
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(5)).await;
+        if let AgentMessage::TaskFinished {
+            task_id: id,
+            attempt: 1,
+            outcome,
+        } = msg
+            && id == second_id
+        {
+            assert_eq!(
+                outcome,
+                TaskOutcome::Failed {
+                    error: "gpu busy".into()
+                }
+            );
+            break;
+        }
+    }
+
+    // Cancel the running render and verify it exits within 5 seconds.
+    let cancel_sent_at = Instant::now();
+    coord.send(CoordinatorMessage::CancelTask {
+        task_id,
+        attempt: 1,
+    });
+
+    let elapsed = loop {
+        let (at, msg) = coord.recv(Duration::from_secs(6)).await;
+        if let AgentMessage::TaskFinished {
+            task_id: id,
+            attempt: 1,
+            outcome,
+        } = msg
+            && id == task_id
+        {
+            assert_eq!(outcome, TaskOutcome::Cancelled);
+            break at.saturating_duration_since(cancel_sent_at);
+        }
+    };
+
+    assert!(
+        elapsed <= Duration::from_secs(5),
+        "CancelTask took {elapsed:?} (> 5 s)"
+    );
+
+    let work_root = agent.state_dir.join("work");
+    let stray = stray_blender_processes(&work_root);
+    assert!(stray.is_empty(), "stray blender processes remain: {stray:?}");
+    assert!(
+        !work_root.join(format!("{}-1", task_id.0)).exists(),
+        "work dir was not removed after cancel"
+    );
+
+    eprintln!(
+        "[verify 2] CancelTask killed Blender in {:?}; busy GPU refused; stray blender processes: {}",
+        elapsed,
+        stray.len()
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn cli_pause_mid_render_kills_blender_and_reports_cancelled() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7452).await;
+    let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "pause");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    let assignment = make_assignment(
+        "slow.blend",
+        vec![InputFile {
+            rel_path: "slow.blend".into(),
+            hash: blend_hash,
+            size_bytes: blend_size,
+        }],
+        (1..=20).collect(),
+    );
+    let task_id = assignment.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    // Wait until Blender has started AND is actively rendering on the GPU.
+    let mut saw_started = false;
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(15)).await;
+        match msg {
+            AgentMessage::TaskStarted { task_id: id, attempt: 1 } if id == task_id => {
+                saw_started = true;
+            }
+            AgentMessage::TaskProgress { task_id: id, attempt: 1, .. } if id == task_id && saw_started => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Pause the agent via the real CLI subcommand.
+    let pause_at = Instant::now();
+    let status = StdCommand::new(env!("CARGO_BIN_EXE_hosting-gpu-agent"))
+        .args(["--state-dir", agent.state_dir.to_str().unwrap(), "pause"])
+        .status()
+        .expect("running hosting-gpu-agent pause");
+    assert!(status.success(), "pause command failed");
+
+    let mut saw_paused = false;
+    let mut cancelled_after = None;
+    while !saw_paused || cancelled_after.is_none() {
+        let (at, msg) = coord.recv(Duration::from_secs(7)).await;
+        match msg {
+            AgentMessage::PausedChanged { paused: true } => saw_paused = true,
+            AgentMessage::TaskFinished {
+                task_id: id,
+                attempt: 1,
+                outcome,
+            } if id == task_id => {
+                assert_eq!(outcome, TaskOutcome::Cancelled);
+                cancelled_after = Some(at.saturating_duration_since(pause_at));
+            }
+            _ => {}
+        }
+    }
+
+    let elapsed = cancelled_after.unwrap();
+    // Local pause is polled at 1 Hz, then kill completes within 5 s.
+    assert!(
+        elapsed <= Duration::from_secs(6),
+        "pause took {elapsed:?} to cancel task"
+    );
+
+    let work_root = agent.state_dir.join("work");
+    let stray = stray_blender_processes(&work_root);
+    assert!(stray.is_empty(), "stray blender processes remain: {stray:?}");
+    assert!(
+        !work_root.join(format!("{}-1", task_id.0)).exists(),
+        "work dir was not removed after pause"
+    );
+
+    eprintln!(
+        "[verify 3] `hosting-gpu-agent pause` reported PausedChanged + Cancelled in {:?}; stray blender processes: {}",
+        elapsed,
+        stray.len()
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn broken_blend_path_reports_failed_with_log_tail() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7453).await;
+    let agent = AgentProc::spawn(&coord.ws_url, "broken");
+
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    let assignment = make_assignment("missing/nonexistent.blend", vec![], vec![1]);
+    let task_id = assignment.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    let mut saw_started = false;
+    let error = loop {
+        let (_, msg) = coord.recv(Duration::from_secs(20)).await;
+        match msg {
+            AgentMessage::TaskStarted {
+                task_id: id,
+                attempt: 1,
+            } if id == task_id => saw_started = true,
+            AgentMessage::TaskFinished {
+                task_id: id,
+                attempt: 1,
+                outcome,
+            } if id == task_id => match outcome {
+                TaskOutcome::Failed { error } => break error,
+                other => panic!("expected Failed, got {other:?}"),
+            },
+            _ => {}
+        }
+    };
+
+    assert!(saw_started, "expected TaskStarted before Blender exited");
+    assert!(
+        error.contains("exited with status"),
+        "expected exit status in error: {error}"
+    );
+    assert!(
+        error.contains("Cannot read file") || error.contains("No such file"),
+        "expected Blender log tail in error: {error}"
+    );
+    assert!(
+        !agent
+            .state_dir
+            .join("work")
+            .join(format!("{}-1", task_id.0))
+            .exists(),
+        "work dir was not removed after failure"
+    );
+
+    eprintln!("[verify 4] broken .blend reported Failed:\n{error}");
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn telemetry_keeps_arriving_at_1hz_during_a_render() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7454).await;
+    let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "telemetry");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    // 5 frames of 512 samples runs for ~5 seconds on RTX 4070 Ti SUPER.
+    let assignment = make_assignment(
+        "slow.blend",
+        vec![InputFile {
+            rel_path: "slow.blend".into(),
+            hash: blend_hash,
+            size_bytes: blend_size,
+        }],
+        vec![1, 2, 3, 4, 5],
+    );
+    let task_id = assignment.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    let mut started_at = None;
+    let mut telemetry_times: Vec<Instant> = Vec::new();
+    let finished_at = loop {
+        let (at, msg) = coord.recv(Duration::from_secs(60)).await;
+        match msg {
+            AgentMessage::TaskStarted {
+                task_id: id,
+                attempt: 1,
+            } if id == task_id => {
+                started_at = Some(at);
+            }
+            AgentMessage::Telemetry { .. } => {
+                if started_at.is_some() {
+                    telemetry_times.push(at);
+                }
+            }
+            AgentMessage::TaskFinished {
+                task_id: id,
+                attempt: 1,
+                outcome: TaskOutcome::Succeeded { outputs },
+            } if id == task_id => {
+                assert_eq!(outputs.len(), 5);
+                break at;
+            }
+            AgentMessage::TaskFinished { outcome, .. } => {
+                panic!("expected Succeeded, got {outcome:?}");
+            }
+            _ => {}
+        }
+    };
+
+    let render_duration = finished_at.saturating_duration_since(started_at.unwrap());
+    assert!(
+        telemetry_times.len() >= 3,
+        "expected >= 3 telemetry samples during {:?} render, got {}",
+        render_duration,
+        telemetry_times.len()
+    );
+    let gaps: Vec<Duration> = telemetry_times
+        .windows(2)
+        .map(|w| w[1].saturating_duration_since(w[0]))
+        .collect();
+    for gap in &gaps {
+        assert!(
+            *gap <= Duration::from_millis(2000),
+            "telemetry stalled during render: gap={gap:?}, all gaps={gaps:?}"
+        );
+    }
+
+    eprintln!(
+        "[verify 5] {} telemetry samples arrived during {:?} render; gaps={:?}",
+        telemetry_times.len(),
+        render_duration,
+        gaps
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn losing_coordinator_connection_kills_blender() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7455).await;
+    let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "disconnect");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    let assignment = make_assignment(
+        "slow.blend",
+        vec![InputFile {
+            rel_path: "slow.blend".into(),
+            hash: blend_hash,
+            size_bytes: blend_size,
+        }],
+        (1..=20).collect(),
+    );
+    let task_id = assignment.task_id;
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    // Wait until Blender has started AND is actively rendering on the GPU.
+    let mut saw_started = false;
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(15)).await;
+        match msg {
+            AgentMessage::TaskStarted { task_id: id, attempt: 1 } if id == task_id => {
+                saw_started = true;
+            }
+            AgentMessage::TaskProgress { task_id: id, attempt: 1, .. } if id == task_id && saw_started => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let work_root = agent.state_dir.join("work");
+    let disconnected_at = Instant::now();
+    coord.force_disconnect();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if stray_blender_processes(&work_root).is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "blender still alive after disconnect: {:?}",
+            stray_blender_processes(&work_root)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    eprintln!(
+        "[verify 6] disconnect killed Blender in {:?}",
+        disconnected_at.elapsed()
+    );
+
+    agent.stop().await;
+}

@@ -1,16 +1,20 @@
-//! What the coordinator knows about every host. Pure state: each transition
+//! What the coordinator knows about hosts and active jobs. Each transition
 //! returns the browser events and database writes it causes, and `hub` runs them.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use protocol::{
-    BrowserEvent, CoordinatorMessage, Host, HostId, HostSpec, HostStatus, HostWithRecent,
-    Telemetry, UnixMs, UserLogin,
+    BrowserEvent, CoordinatorMessage, Engine, Host, HostId, HostSpec, HostStatus, HostWithRecent,
+    Job, JobId, JobStatus, OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskStatus, Telemetry,
+    UnixMs, UserLogin,
 };
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::warn;
 
-use crate::rollup::MinuteFold;
+use crate::{
+    jobs::{JobChange, JobKey, Jobs, RenderJob, TaskUpdate, live, progress, requeue},
+    rollup::MinuteFold,
+};
 
 pub const RECENT_SAMPLES: usize = 120;
 pub const OFFLINE_AFTER_MS: UnixMs = 10_000;
@@ -48,6 +52,7 @@ struct Online {
     agent: AgentTx,
     paused: bool,
     last_report: MonoMs,
+    pending_cancels: VecDeque<(TaskId, u32)>,
 }
 
 impl Online {
@@ -67,20 +72,21 @@ struct Entry {
 }
 
 impl Entry {
-    fn status(&self) -> HostStatus {
+    fn status(&self, busy: bool) -> HostStatus {
         match &self.presence {
             Presence::Offline => HostStatus::Offline,
             Presence::Online(Online { paused: true, .. }) => HostStatus::Paused,
-            Presence::Online(Online { paused: false, .. }) => HostStatus::Idle,
+            Presence::Online(_) if busy => HostStatus::Busy,
+            Presence::Online(_) => HostStatus::Idle,
         }
     }
 
-    fn host(&self, id: HostId) -> Host {
+    fn host(&self, id: HostId, busy: bool) -> Host {
         Host {
             id,
             owner: self.owner.clone(),
             spec: self.spec.clone(),
-            status: self.status(),
+            status: self.status(busy),
             last_seen: self.last_seen,
         }
     }
@@ -97,6 +103,22 @@ pub enum Write {
 pub struct Effects {
     pub events: Vec<BrowserEvent>,
     pub writes: Vec<Write>,
+    pub jobs: BTreeMap<JobId, JobChange>,
+    pub logs: Vec<LogWrite>,
+    pub reschedule: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LogWrite {
+    Append(TaskId, Vec<String>),
+    Reset(TaskId),
+}
+
+/// Assignments reserve space in the bounded channel before a task can leave
+/// the queue. The hub delivers them after persisting the new attempt.
+pub struct Dispatch {
+    pub permit: mpsc::OwnedPermit<CoordinatorMessage>,
+    pub assignment: TaskAssignment,
 }
 
 /// What an agent's `Hello` claims, plus the login of the connection that sent it.
@@ -143,6 +165,8 @@ pub enum PauseError {
 pub struct Registry {
     hosts: BTreeMap<HostId, Entry>,
     conns: HashMap<ConnId, HostId>,
+    jobs: Jobs,
+    log_batches: BTreeMap<TaskId, Vec<String>>,
 }
 
 impl Registry {
@@ -164,7 +188,7 @@ impl Registry {
             .collect();
         Registry {
             hosts,
-            conns: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -172,15 +196,16 @@ impl Registry {
         self.hosts
             .iter()
             .map(|(id, e)| HostWithRecent {
-                host: e.host(*id),
+                host: e.host(*id, self.busy(*id)),
                 recent: e.recent.iter().cloned().collect(),
             })
             .collect()
     }
 
-    pub fn snapshot(&self) -> BrowserEvent {
+    pub fn snapshot(&self, jobs: Vec<Job>) -> BrowserEvent {
         BrowserEvent::Snapshot {
             hosts: self.hosts(),
+            jobs,
         }
     }
 
@@ -201,7 +226,9 @@ impl Registry {
                 return Err(HelloError::OwnedBy(existing.owner.clone()));
             }
             match &existing.presence {
-                Presence::Online(online) if online.silent_at(now) => expired = self.go_offline(id),
+                Presence::Online(online) if online.silent_at(now) => {
+                    self.go_offline(id, &mut expired)
+                }
                 Presence::Online(_) => return Err(HelloError::AlreadyConnected),
                 Presence::Offline => {}
             }
@@ -233,6 +260,7 @@ impl Registry {
             agent,
             paused: host.status == HostStatus::Paused,
             last_report: now.mono,
+            pending_cancels: VecDeque::new(),
         };
         let entry = self.hosts.entry(host.id).or_insert_with(|| Entry {
             owner: host.owner.clone(),
@@ -293,19 +321,32 @@ impl Registry {
             return Effects::default();
         }
         online.paused = paused;
-        upserted(id, entry)
+        let now = entry.last_seen;
+        let mut effects = upserted(id, entry);
+        if paused {
+            self.requeue_host(id, now, &mut effects);
+        }
+        effects.reschedule = true;
+        effects
     }
 
     pub fn disconnected(&mut self, conn: ConnId) -> Effects {
-        match self.conns.get(&conn) {
-            Some(&id) => self.go_offline(id),
-            None => Effects::default(),
+        let mut effects = Effects::default();
+        if let Some(&id) = self.conns.get(&conn) {
+            self.go_offline(id, &mut effects);
         }
+        effects
     }
 
     /// Takes offline every host whose agent has not reported for `OFFLINE_AFTER_MS`.
     pub fn tick(&mut self, now: Now) -> Effects {
-        self.go_offline_where(|online| online.silent_at(now))
+        let mut effects = self.go_offline_where(|online| online.silent_at(now));
+        effects.events.extend(
+            std::mem::take(&mut self.log_batches)
+                .into_iter()
+                .map(|(task_id, lines)| BrowserEvent::TaskLog { task_id, lines }),
+        );
+        effects
     }
 
     /// Takes every host offline because the coordinator is stopping, which
@@ -323,9 +364,7 @@ impl Registry {
             .collect();
         let mut effects = Effects::default();
         for id in leaving {
-            let more = self.go_offline(id);
-            effects.events.extend(more.events);
-            effects.writes.extend(more.writes);
+            self.go_offline(id, &mut effects);
         }
         effects
     }
@@ -364,28 +403,342 @@ impl Registry {
         Some((id, self.hosts.get_mut(&id)?))
     }
 
-    fn go_offline(&mut self, id: HostId) -> Effects {
-        let Some(entry) = self.hosts.get_mut(&id) else {
-            return Effects::default();
-        };
+    fn go_offline(&mut self, id: HostId, effects: &mut Effects) {
+        let entry = self.hosts.get_mut(&id).expect("known host");
         let Presence::Online(online) = std::mem::replace(&mut entry.presence, Presence::Offline)
         else {
-            return Effects::default();
+            return;
         };
         self.conns.remove(&online.conn);
-        let mut effects = upserted(id, entry);
+        let host = entry.host(id, false);
+        effects
+            .events
+            .push(BrowserEvent::HostUpserted { host: host.clone() });
+        effects.writes.push(Write::Host(host));
         if let Some(fold) = entry.minute.take() {
             effects.writes.push(Write::Rollup(id, fold));
         }
+        let now = entry.last_seen;
+        // If the old socket is still open, it drains these before closing.
+        for task_id in self.jobs.host_tasks(id) {
+            let task = self.jobs.task(task_id).expect("assigned task");
+            let _ = online.agent.try_send(CoordinatorMessage::CancelTask {
+                task_id,
+                attempt: task.attempt,
+            });
+        }
+        self.requeue_host(id, now, effects);
+    }
+
+    fn busy(&self, host: HostId) -> bool {
+        self.jobs.host_tasks(host).next().is_some()
+    }
+
+    pub fn insert_job(&mut self, entry: RenderJob) {
+        self.jobs.insert(entry);
+    }
+
+    pub fn recover_jobs(&mut self, jobs: Vec<RenderJob>, now: UnixMs) -> Effects {
+        let mut effects = Effects::default();
+        for entry in jobs {
+            let active: Vec<_> = entry
+                .tasks
+                .iter()
+                .filter(|task| live(task))
+                .map(|task| task.id)
+                .collect();
+            self.insert_job(entry);
+            for id in active {
+                self.requeue_task(id, now, &mut effects);
+            }
+        }
         effects
+    }
+
+    fn requeue_task(&mut self, id: TaskId, now: UnixMs, effects: &mut Effects) {
+        self.jobs.mutate(id, now, &mut effects.jobs, requeue);
+        self.reset_log(id, effects);
+        effects.reschedule = true;
+    }
+
+    fn reset_log(&mut self, id: TaskId, effects: &mut Effects) {
+        self.log_batches.remove(&id);
+        effects.logs.push(LogWrite::Reset(id));
+    }
+
+    fn requeue_host(&mut self, host: HostId, now: UnixMs, effects: &mut Effects) {
+        let tasks: Vec<_> = self.jobs.host_tasks(host).collect();
+        for id in tasks {
+            self.queue_cancel(id);
+            self.requeue_task(id, now, effects);
+        }
+    }
+
+    fn queue_cancel(&mut self, id: TaskId) {
+        let task = self.jobs.task(id).expect("live task");
+        if let Some(host) = task.host
+            && let Presence::Online(online) =
+                &mut self.hosts.get_mut(&host).expect("assigned host").presence
+        {
+            online.pending_cancels.push_back((id, task.attempt));
+        }
+    }
+
+    fn flush_cancels(&mut self) {
+        for entry in self.hosts.values_mut() {
+            if let Presence::Online(online) = &mut entry.presence {
+                while let Some(&(task_id, attempt)) = online.pending_cancels.front() {
+                    if online
+                        .agent
+                        .try_send(CoordinatorMessage::CancelTask { task_id, attempt })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    online.pending_cancels.pop_front();
+                }
+            }
+        }
+    }
+
+    pub fn schedule(&mut self, now: UnixMs) -> (Effects, Vec<Dispatch>) {
+        self.flush_cancels();
+        let mut free = Vec::new();
+        for (&host, entry) in &self.hosts {
+            let Presence::Online(online) = &entry.presence else {
+                continue;
+            };
+            if online.paused
+                || online.agent.is_closed()
+                || online.agent.capacity() == 0
+                || !entry
+                    .spec
+                    .engines
+                    .iter()
+                    .any(|install| install.engine == Engine::Blender)
+            {
+                continue;
+            }
+            let indices: BTreeSet<_> = entry.spec.gpus.iter().map(|gpu| gpu.index).collect();
+            for gpu in indices {
+                if !self.jobs.occupied(host, gpu) {
+                    free.push((host, gpu, &online.agent));
+                }
+            }
+        }
+        let mut reservations = Vec::new();
+        for entry in self.jobs.entries.values() {
+            if free.is_empty() {
+                break;
+            }
+            let eligible = |host: &HostId| {
+                entry.job.target_hosts.is_empty() || entry.job.target_hosts.contains(host)
+            };
+            if !free.iter().any(|(host, _, _)| eligible(host)) {
+                continue;
+            }
+
+            for task in entry.queued() {
+                while let Some(index) = free
+                    .iter()
+                    .position(|(host, _, _)| eligible(host) && !task.failed_on.contains(host))
+                {
+                    let (host, gpu, tx) = free.swap_remove(index);
+                    match tx.clone().try_reserve_owned() {
+                        Ok(permit) => {
+                            reservations.push((task.id, host, gpu, permit));
+                            break;
+                        }
+                        Err(_) => free.retain(|(other, _, _)| *other != host),
+                    }
+                }
+                if free.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let mut effects = Effects::default();
+        let mut dispatches = Vec::new();
+        for (id, host, gpu, permit) in reservations {
+            let before = self.host_status(host);
+            self.jobs.mutate(id, now, &mut effects.jobs, |task| {
+                task.status = TaskStatus::Assigned;
+                task.attempt += 1;
+                task.host = Some(host);
+                task.gpu_index = Some(gpu);
+                task.error = None;
+            });
+            self.reset_log(id, &mut effects);
+            self.emit_status_if_changed(host, before, &mut effects);
+            let key = self.jobs.key_for_task(id);
+            let entry = &self.jobs.entries[&key];
+            let task = self.jobs.task(id).expect("assigned task");
+            dispatches.push(Dispatch {
+                permit,
+                assignment: TaskAssignment {
+                    task_id: id,
+                    job_id: task.job_id,
+                    attempt: task.attempt,
+                    gpu_index: gpu,
+                    inputs: entry.inputs.clone(),
+                    payload: task.payload.clone(),
+                },
+            });
+        }
+        (effects, dispatches)
+    }
+
+    pub fn output_path_conflicts(&self, id: TaskId, outputs: &[OutputFile]) -> bool {
+        self.jobs.output_path_conflicts(id, outputs)
+    }
+
+    pub fn accepts(&self, conn: ConnId, id: TaskId, attempt: u32) -> bool {
+        self.conns.get(&conn).is_some_and(|host| {
+            self.jobs.task(id).is_some_and(|task| {
+                live(task) && task.host.as_ref() == Some(host) && task.attempt == attempt
+            })
+        })
+    }
+
+    pub fn report(
+        &mut self,
+        conn: ConnId,
+        id: TaskId,
+        attempt: u32,
+        update: TaskUpdate,
+        now: Now,
+    ) -> Effects {
+        if !self.accepts(conn, id, attempt) {
+            return Effects::default();
+        }
+        let (host, entry) = self.connected(conn).expect("accepted connection");
+        if let Presence::Online(online) = &mut entry.presence {
+            online.last_report = now.mono;
+        }
+        entry.last_seen = now.wall;
+
+        let mut effects = Effects::default();
+        match update {
+            TaskUpdate::Started => {
+                if self.jobs.task(id).expect("accepted task").status == TaskStatus::Assigned {
+                    self.jobs.mutate(id, now.wall, &mut effects.jobs, |task| {
+                        task.status = TaskStatus::Running;
+                        task.started_at = Some(now.wall);
+                    });
+                }
+            }
+            TaskUpdate::Progress {
+                frames_done,
+                frame_progress,
+            } => {
+                self.jobs.mutate(id, now.wall, &mut effects.jobs, |task| {
+                    progress(task, frames_done, frame_progress)
+                });
+            }
+            TaskUpdate::Log(lines) if !lines.is_empty() => {
+                self.log_batches
+                    .entry(id)
+                    .or_default()
+                    .extend(lines.iter().cloned());
+                effects.logs.push(LogWrite::Append(id, lines));
+            }
+            TaskUpdate::Log(_) => {}
+            TaskUpdate::Finished(TaskOutcome::Cancelled) => {
+                // A current cancellation is a local pause. Acknowledgements of
+                // coordinator cancels are stale by the time they arrive.
+                return self.paused_changed(conn, true);
+            }
+            TaskUpdate::Finished(outcome) => {
+                let mut statuses = BTreeMap::from([(host, self.host_status(host))]);
+                let task = self.jobs.task(id).expect("accepted task");
+                if matches!(outcome, TaskOutcome::Failed { .. })
+                    && task.failed_on.len() + 1 >= task.max_attempts as usize
+                {
+                    let key = self.jobs.key_for_task(id);
+                    statuses.extend(self.queue_job_cancels(key, Some(id)));
+                }
+                self.jobs
+                    .finish(id, host, outcome, now.wall, &mut effects.jobs);
+                if self
+                    .jobs
+                    .task(id)
+                    .is_some_and(|task| task.status == TaskStatus::Queued)
+                {
+                    self.reset_log(id, &mut effects);
+                }
+                for (id, before) in statuses {
+                    self.emit_status_if_changed(id, before, &mut effects);
+                }
+                effects.reschedule = true;
+                self.remove_finished(&effects);
+            }
+        }
+        effects
+    }
+
+    pub fn cancel_job(&mut self, job: &Job, now: UnixMs) -> Effects {
+        let mut effects = Effects::default();
+        let key = (job.created_at, job.id);
+        let statuses = self.queue_job_cancels(key, None);
+        self.jobs
+            .end(key, JobStatus::Cancelled, now, &mut effects.jobs);
+        for (id, before) in statuses {
+            self.emit_status_if_changed(id, before, &mut effects);
+        }
+        effects.reschedule = true;
+        self.remove_finished(&effects);
+        effects
+    }
+
+    fn queue_job_cancels(
+        &mut self,
+        key: JobKey,
+        except: Option<TaskId>,
+    ) -> BTreeMap<HostId, HostStatus> {
+        let tasks: Vec<_> = self.jobs.entries[&key]
+            .tasks
+            .iter()
+            .filter(|task| live(task) && Some(task.id) != except)
+            .map(|task| (task.id, task.host.expect("assigned host")))
+            .collect();
+        let mut statuses = BTreeMap::new();
+        for (id, host) in tasks {
+            statuses
+                .entry(host)
+                .or_insert_with(|| self.host_status(host));
+            self.queue_cancel(id);
+        }
+        statuses
+    }
+
+    fn remove_finished(&mut self, effects: &Effects) {
+        for change in effects.jobs.values() {
+            self.jobs.remove_finished(&change.job);
+        }
+    }
+
+    fn host_status(&self, id: HostId) -> HostStatus {
+        self.hosts[&id].status(self.busy(id))
+    }
+
+    fn emit_status_if_changed(&self, id: HostId, before: HostStatus, effects: &mut Effects) {
+        let entry = &self.hosts[&id];
+        let busy = self.busy(id);
+        if entry.status(busy) != before {
+            effects.events.push(BrowserEvent::HostUpserted {
+                host: entry.host(id, busy),
+            });
+        }
     }
 }
 
 fn upserted(id: HostId, entry: &Entry) -> Effects {
-    let host = entry.host(id);
+    let host = entry.host(id, false);
     Effects {
         events: vec![BrowserEvent::HostUpserted { host: host.clone() }],
         writes: vec![Write::Host(host)],
+        ..Effects::default()
     }
 }
 
@@ -889,3 +1242,7 @@ pub(crate) mod tests {
         assert_eq!(rolled_up, [0]);
     }
 }
+
+#[cfg(test)]
+#[path = "registry_job_tests.rs"]
+pub(crate) mod job_tests;

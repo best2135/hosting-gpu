@@ -10,18 +10,23 @@ use axum::{
     },
     http::{
         HeaderMap, StatusCode,
-        header::{HOST, ORIGIN},
+        header::{CONTENT_TYPE, HOST, ORIGIN},
     },
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
-use protocol::{AgentMessage, BrowserEvent, HostId, MAX_MESSAGE_BYTES, Me, TelemetryRollup};
+use protocol::{
+    AgentMessage, BrowserEvent, CreateJob, HostId, Job, JobDetail, JobId, MAX_MESSAGE_BYTES, Me,
+    TaskId, TelemetryRollup,
+};
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
-    hub::{Hub, now_ms},
+    files::{Files, file_response, get_blob, missing_blobs, put_blob},
+    hub::{CancelResult, Hub, now_ms},
+    jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{AGENT_QUEUE, Hello, HelloError, PauseError},
     rollup::{MINUTE_MS, minute_of},
 };
@@ -37,17 +42,30 @@ pub struct AllowedOrigins(pub Arc<[String]>);
 struct ApiState {
     hub: Hub,
     origins: AllowedOrigins,
+    files: Files,
 }
 
-pub fn routes(hub: Hub, origins: AllowedOrigins) -> Router {
+pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files) -> Router {
     Router::new()
         .route("/me", get(me))
         .route("/hosts", get(hosts))
         .route("/hosts/{id}/history", get(history))
         .route("/hosts/{id}/pause", post(pause))
+        .route("/blobs/missing", post(missing_blobs))
+        .route("/blobs/{hash}", get(get_blob))
+        .route("/blobs/{hash}", put(put_blob))
+        .route("/jobs", get(jobs).post(create_job))
+        .route("/jobs/{id}", get(job_detail))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/jobs/{id}/outputs.zip", get(job_outputs))
+        .route("/tasks/{id}/log", get(task_log))
         .route("/agent", get(agent_socket))
         .route("/events", get(browser_socket))
-        .with_state(ApiState { hub, origins })
+        .with_state(ApiState {
+            hub,
+            origins,
+            files,
+        })
 }
 
 async fn me(Extension(me): Extension<Me>) -> Json<Me> {
@@ -95,6 +113,112 @@ async fn pause(
         Err(PauseError::NotOwner) => StatusCode::FORBIDDEN,
         Err(PauseError::Offline) => StatusCode::CONFLICT,
         Err(PauseError::AgentBusy) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn internal(error: anyhow::Error) -> Response {
+    error!("render job request: {error:#}");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+async fn create_job(
+    State(hub): State<Hub>,
+    State(files): State<Files>,
+    Extension(me): Extension<Me>,
+    Json(request): Json<CreateJob>,
+) -> Result<(StatusCode, Json<Job>), Response> {
+    let bad_request = |reason| (StatusCode::BAD_REQUEST, reason).into_response();
+    let entry = RenderJob::new(request, me.login, now_ms()).map_err(bad_request)?;
+    for input in &entry.inputs {
+        if !files
+            .has_blob(&input.hash)
+            .await
+            .map_err(IntoResponse::into_response)?
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("missing input blob {}", input.hash.0),
+            )
+                .into_response());
+        }
+    }
+    let job = hub.create_job(entry).await.map_err(internal)?;
+    Ok((StatusCode::CREATED, Json(job)))
+}
+
+async fn jobs(State(hub): State<Hub>) -> Result<Json<Vec<Job>>, Response> {
+    Ok(Json(
+        hub.store
+            .jobs(now_ms() - JOB_HISTORY_MS)
+            .await
+            .map_err(internal)?,
+    ))
+}
+
+async fn job_detail(
+    State(hub): State<Hub>,
+    Path(id): Path<JobId>,
+) -> Result<Json<JobDetail>, Response> {
+    hub.store
+        .job_detail(id)
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+async fn cancel_job(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<JobId>,
+) -> Result<StatusCode, Response> {
+    Ok(
+        match hub.cancel_job(id, me.login).await.map_err(internal)? {
+            CancelResult::Cancelled => StatusCode::ACCEPTED,
+            CancelResult::UnknownJob => StatusCode::NOT_FOUND,
+            CancelResult::NotSubmitter => StatusCode::FORBIDDEN,
+            CancelResult::Ended => StatusCode::CONFLICT,
+        },
+    )
+}
+
+async fn job_outputs(
+    State(hub): State<Hub>,
+    State(files): State<Files>,
+    Path(id): Path<JobId>,
+) -> Result<Response, Response> {
+    let outputs = hub
+        .store
+        .outputs(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    let file = files
+        .archive(outputs)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    file_response(file, "application/zip", Some("outputs.zip"))
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+async fn task_log(
+    State(hub): State<Hub>,
+    State(files): State<Files>,
+    Path(id): Path<TaskId>,
+) -> Result<Response, Response> {
+    if !hub.store.task_exists(id).await.map_err(internal)? {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    const MIME: &str = "text/plain; charset=utf-8";
+    match tokio::fs::File::open(files.log_path(id)).await {
+        Ok(file) => file_response(file, MIME, None)
+            .await
+            .map_err(IntoResponse::into_response),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(([(CONTENT_TYPE, MIME)], "").into_response())
+        }
+        Err(error) => Err(internal(error.into())),
     }
 }
 
@@ -170,6 +294,14 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
                 Some(AgentMessage::Telemetry { sample }) => hub.telemetry(conn, sample).await,
                 Some(AgentMessage::PausedChanged { paused }) => hub.paused_changed(conn, paused).await,
                 Some(AgentMessage::Hello { .. }) => warn!(%hostname, "ignoring a second hello"),
+                Some(AgentMessage::TaskStarted { task_id, attempt }) =>
+                    hub.task(conn, task_id, attempt, TaskUpdate::Started).await,
+                Some(AgentMessage::TaskProgress { task_id, attempt, frames_done, frame_progress }) =>
+                    hub.task(conn, task_id, attempt, TaskUpdate::Progress { frames_done, frame_progress }).await,
+                Some(AgentMessage::TaskLog { task_id, attempt, lines }) =>
+                    hub.task(conn, task_id, attempt, TaskUpdate::Log(lines)).await,
+                Some(AgentMessage::TaskFinished { task_id, attempt, outcome }) =>
+                    hub.task(conn, task_id, attempt, TaskUpdate::Finished(outcome)).await,
                 None => break,
             },
         }
@@ -292,7 +424,8 @@ mod tests {
 
     /// A coordinator on an ephemeral loopback port where every caller is alice.
     async fn serve(origins: &[&str]) -> String {
-        let hub = Hub::start(Store::open("sqlite::memory:").await.unwrap())
+        let files = Files::new(std::env::temp_dir());
+        let hub = Hub::start(Store::open("sqlite::memory:").await.unwrap(), files.clone())
             .await
             .unwrap();
         let origins = AllowedOrigins(origins.iter().map(|o| o.to_string()).collect());
@@ -300,7 +433,7 @@ mod tests {
             login: UserLogin("alice@github".into()),
             display_name: "Alice".into(),
         };
-        let app = Router::new().nest("/api", routes(hub, origins).layer(Extension(me)));
+        let app = Router::new().nest("/api", routes(hub, origins, files).layer(Extension(me)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

@@ -1,7 +1,10 @@
 import type { BrowserEvent } from "@/gen/BrowserEvent"
 import type { Host } from "@/gen/Host"
 import type { HostId } from "@/gen/HostId"
+import type { JobDetail } from "@/gen/JobDetail"
+import type { TaskId } from "@/gen/TaskId"
 import type { Telemetry } from "@/gen/Telemetry"
+import { initialJobsState, jobsReducer, type JobsState } from "./jobs-store.ts"
 
 export const RING_SIZE = 120
 /** A sample this much older than the latest means the agent's clock went back, not a late delivery. */
@@ -25,15 +28,21 @@ export type Connection =
 export type DashboardState = {
   /** Null until the first snapshot arrives. */
   hosts: ReadonlyMap<HostId, HostEntry> | null
+  jobs: JobsState
   connection: Connection
 }
 
 export type DashboardAction =
   | { type: "event"; event: BrowserEvent; receivedAt: number }
   | { type: "connection"; connection: Connection }
+  | { type: "job_detail_loaded"; detail: JobDetail }
+  | { type: "task_log_loading"; taskId: TaskId }
+  | { type: "task_log_loaded"; taskId: TaskId; lines: readonly string[] }
+  | { type: "task_log_error"; taskId: TaskId }
 
 export const initialDashboardState: DashboardState = {
   hosts: null,
+  jobs: initialJobsState,
   connection: { state: "connecting" },
 }
 
@@ -81,6 +90,9 @@ function applyEvent(
       next.set(event.host_id, { host: entry.host, ring, heardAt: receivedAt })
       return next
     }
+    default:
+      // Job events are handled by the jobs store.
+      return hosts
   }
 }
 
@@ -100,9 +112,17 @@ export function dashboardReducer(state: DashboardState, action: DashboardAction)
   switch (action.type) {
     case "event": {
       const hosts = applyEvent(state.hosts, action.event, action.receivedAt)
-      return hosts === state.hosts ? state : { ...state, hosts }
+      const jobs = jobsReducer(state.jobs, { type: "event", event: action.event })
+      return hosts === state.hosts && jobs === state.jobs ? state : { ...state, hosts, jobs }
     }
     case "connection":
       return { ...state, connection: action.connection }
+    case "job_detail_loaded":
+    case "task_log_loading":
+    case "task_log_loaded":
+    case "task_log_error": {
+      const jobs = jobsReducer(state.jobs, action)
+      return jobs === state.jobs ? state : { ...state, jobs }
+    }
   }
 }
