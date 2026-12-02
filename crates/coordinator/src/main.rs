@@ -68,8 +68,8 @@ async fn main() -> anyhow::Result<()> {
 
     let store = Store::open(&args.db).await?;
     let files = files::Files::new(args.data_dir);
+    let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
     let hub = Hub::start(store, files.clone()).await?;
-    let identity = Identity::new(args.dev_user.map(UserLogin));
 
     let origins = api::AllowedOrigins(args.allow_origins.into());
     let mut app = authenticated_routes(hub.clone(), origins, files, identity)?;

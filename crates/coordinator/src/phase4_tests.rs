@@ -180,7 +180,7 @@ async fn exercise_session(runtime: SessionRuntime, disconnect: bool) {
             hub.clone(),
             AllowedOrigins::default(),
             files.clone(),
-            Identity::new(caller),
+            Identity::new(caller, store.clone()),
         )
         .unwrap()
     };
@@ -429,7 +429,7 @@ async fn gang_assignments_and_sibling_cancellation_are_persisted_as_one_change()
                 hub,
                 AllowedOrigins::default(),
                 files,
-                Identity::new(Some(alice())),
+                Identity::new(Some(alice()), store.clone()),
             )
             .unwrap(),
         )

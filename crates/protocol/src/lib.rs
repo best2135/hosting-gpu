@@ -282,6 +282,22 @@ pub struct GpuRollup {
 pub struct Me {
     pub login: UserLogin,
     pub display_name: String,
+    /// The Tailscale account's avatar, when its identity provider has one.
+    #[serde(default)]
+    pub profile_pic_url: Option<String>,
+}
+
+/// `GET /api/members`: a person the coordinator has identified at least once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Member {
+    pub login: UserLogin,
+    pub display_name: String,
+    pub profile_pic_url: Option<String>,
+    #[ts(type = "number")]
+    pub first_seen_ms: UnixMs,
+    #[ts(type = "number")]
+    pub last_seen_ms: UnixMs,
 }
 
 #[cfg(test)]

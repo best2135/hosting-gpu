@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use anyhow::Context;
 use protocol::{
-    Artifact, BlobHash, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Task, TaskId,
-    TelemetryRollup, UnixMs, UserLogin,
+    Artifact, BlobHash, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Me, Member,
+    Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
 };
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
@@ -404,6 +404,46 @@ impl Store {
         Ok(folds.into_values().map(MinuteFold::close).collect())
     }
 
+    /// Records that `me` was just identified. Safe to repeat.
+    pub async fn record_member(&self, me: &Me, at: UnixMs) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO members (login, display_name, profile_pic_url, first_seen_ms, last_seen_ms)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (login) DO UPDATE SET
+                display_name = excluded.display_name,
+                profile_pic_url = excluded.profile_pic_url,
+                last_seen_ms = max(last_seen_ms, excluded.last_seen_ms)",
+        )
+        .bind(&me.login.0)
+        .bind(&me.display_name)
+        .bind(&me.profile_pic_url)
+        .bind(at)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Everyone identified so far, most recently seen first.
+    pub async fn members(&self) -> anyhow::Result<Vec<Member>> {
+        let rows = sqlx::query(
+            "SELECT login, display_name, profile_pic_url, first_seen_ms, last_seen_ms
+             FROM members ORDER BY last_seen_ms DESC, login",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| Member {
+                login: UserLogin(row.get("login")),
+                display_name: row.get("display_name"),
+                profile_pic_url: row.get("profile_pic_url"),
+                first_seen_ms: row.get("first_seen_ms"),
+                last_seen_ms: row.get("last_seen_ms"),
+            })
+            .collect())
+    }
+
     pub async fn prune_rollups(&self, before: UnixMs) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM gpu_minute_folds WHERE minute < ?")
@@ -584,5 +624,53 @@ mod tests {
         let store = Store::open(&url).await.unwrap();
 
         assert_eq!(store.history(id, 0).await.unwrap(), vec![old]);
+    }
+
+    #[tokio::test]
+    async fn members_upsert_and_list_most_recent_first() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let person = |login: &str, name: &str, pic: Option<&str>| Me {
+            login: UserLogin(login.into()),
+            display_name: name.into(),
+            profile_pic_url: pic.map(Into::into),
+        };
+        store
+            .record_member(&person("alice@github", "Alice", None), 1_000)
+            .await
+            .unwrap();
+        store
+            .record_member(&person("bob@github", "Bob", None), 2_000)
+            .await
+            .unwrap();
+        store
+            .record_member(&person("alice@github", "Alice L", Some("https://a/p.png")), 3_000)
+            .await
+            .unwrap();
+        // A late write from a stale cache entry never moves last_seen back.
+        store
+            .record_member(&person("bob@github", "Bob", None), 1_500)
+            .await
+            .unwrap();
+
+        let members = store.members().await.unwrap();
+        assert_eq!(
+            members,
+            vec![
+                Member {
+                    login: UserLogin("alice@github".into()),
+                    display_name: "Alice L".into(),
+                    profile_pic_url: Some("https://a/p.png".into()),
+                    first_seen_ms: 1_000,
+                    last_seen_ms: 3_000,
+                },
+                Member {
+                    login: UserLogin("bob@github".into()),
+                    display_name: "Bob".into(),
+                    profile_pic_url: None,
+                    first_seen_ms: 2_000,
+                    last_seen_ms: 2_000,
+                },
+            ]
+        );
     }
 }

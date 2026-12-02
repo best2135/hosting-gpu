@@ -75,7 +75,7 @@ const uploadDelayMs = integerFlag("upload-delay-ms", options["upload-delay-ms"],
 const seedJobs = options.jobs !== "empty" && hostCount > 0
 const login = options.login
 const loginName = login.split("@")[0] || login
-const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1) }
+const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1), profile_pic_url: null }
 
 type GpuModel = Omit<GpuSpec, "index" | "uuid">
 
