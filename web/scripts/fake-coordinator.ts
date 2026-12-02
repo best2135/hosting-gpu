@@ -1,5 +1,7 @@
+import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { IncomingMessage, ServerResponse } from "node:http"
+import path from "node:path"
 import { parseArgs } from "node:util"
 import { WebSocket, WebSocketServer } from "ws"
 import type { BrowserEvent } from "../src/gen/BrowserEvent.ts"
@@ -27,6 +29,7 @@ const { values: options } = parseArgs({
     login: { type: "string", default: "dhruv@github" },
     hosts: { type: "string", default: "10" },
     stable: { type: "boolean" },
+    "web-dir": { type: "string" },
   },
 })
 
@@ -387,8 +390,29 @@ const server = createServer(async (request, response) => {
     }
   }
 
+  if (request.method === "GET" && webDir && !pathname.startsWith("/api/")) return serveStatic(response, pathname)
   json(response, 404, { error: "Unknown route" })
 })
+
+const webDir = options["web-dir"] && path.resolve(options["web-dir"])
+const contentTypes: Record<string, string> = {
+  ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
+  ".woff2": "font/woff2", ".png": "image/png", ".json": "application/json",
+}
+
+/** Serves a built `web/dist` like the real coordinator's `--web-dir`, with index.html for client routes. */
+async function serveStatic(response: ServerResponse, pathname: string) {
+  if (!webDir) return
+  const file = path.join(webDir, path.normalize(decodeURIComponent(pathname)))
+  const target = file.startsWith(webDir + path.sep) && path.extname(file) ? file : path.join(webDir, "index.html")
+  try {
+    const body = await readFile(target)
+    response.writeHead(200, { "Content-Type": contentTypes[path.extname(target)] ?? "application/octet-stream" })
+    response.end(body)
+  } catch {
+    json(response, 404, { error: "Not found" })
+  }
+}
 
 const events = new WebSocketServer({ noServer: true })
 
