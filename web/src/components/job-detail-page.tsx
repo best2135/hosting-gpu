@@ -966,15 +966,18 @@ export function JobDetailPage() {
   const liveJob = id ? jobsState.jobs?.get(id) : undefined
   const liveTasks = useMemo(() => (id ? tasksForJob(jobsState, id) : []), [jobsState, id])
 
-  // Refetch artifacts whenever another task in this job succeeds.
+  const jobSeq = id ? (jobsState.jobEventSeq.get(id) ?? 0) : 0
+
+  // Refetch artifacts whenever another task in this job succeeds or a post-success job update arrives (e.g. MP4 ready).
   const succeededKey = useMemo(() => {
     const succeededTaskIds = liveTasks
       .filter((t) => t.status === "succeeded")
       .map((t) => t.id)
       .sort()
       .join(",")
-    return `${liveJob?.tasks_succeeded ?? 0}:${succeededTaskIds}`
-  }, [liveJob?.tasks_succeeded, liveTasks])
+    const postSuccessSeq = liveJob?.status === "succeeded" ? jobSeq : 0
+    return `${liveJob?.tasks_succeeded ?? 0}:${succeededTaskIds}:${postSuccessSeq}`
+  }, [liveJob?.tasks_succeeded, liveJob?.status, liveTasks, jobSeq])
 
   const lastSucceededKey = useRef<{ id: string; key: string } | null>(null)
   useEffect(() => {

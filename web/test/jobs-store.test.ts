@@ -252,3 +252,24 @@ test("snapshot hydrates active_tasks directly for busy hosts and jobs", () => {
   )
   assert.equal(tasksForJob(state, "j1").length, 2)
 })
+
+test("jobEventSeq increments on repeated job_upserted events and not on job_detail_loaded", () => {
+  const j1 = makeJob({ id: "j1", status: "running", tasks_total: 1, tasks_succeeded: 0 })
+  const j1Succeeded = makeJob({ id: "j1", status: "succeeded", tasks_total: 1, tasks_succeeded: 1 })
+
+  let state = applyEvents(
+    initialJobsState,
+    { type: "snapshot", hosts: [], jobs: [j1], active_tasks: [] },
+    { type: "job_upserted", job: j1Succeeded },
+  )
+  assert.equal(state.jobEventSeq.get("j1"), 1)
+
+  state = jobsReducer(state, {
+    type: "job_detail_loaded",
+    detail: { job: j1Succeeded, tasks: [], artifacts: [] },
+  })
+  assert.equal(state.jobEventSeq.get("j1"), 1)
+
+  state = jobsReducer(state, { type: "event", event: { type: "job_upserted", job: j1Succeeded } })
+  assert.equal(state.jobEventSeq.get("j1"), 2)
+})

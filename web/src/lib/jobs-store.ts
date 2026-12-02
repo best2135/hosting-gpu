@@ -29,6 +29,8 @@ export type JobsState = {
   jobTasks: ReadonlyMap<JobId, ReadonlySet<TaskId>>
   /** Live and fetched logs per task id, including logs received before the task itself is loaded. */
   taskLogs: ReadonlyMap<TaskId, TaskLogEntry>
+  /** Monotonic counter per job incremented only on WebSocket `job_upserted` events. */
+  jobEventSeq: ReadonlyMap<JobId, number>
 }
 
 export type JobsAction =
@@ -43,6 +45,7 @@ export const initialJobsState: JobsState = {
   tasks: new Map(),
   jobTasks: new Map(),
   taskLogs: new Map(),
+  jobEventSeq: new Map(),
 }
 
 const JOB_STATUS_RANK: Record<JobStatus, number> = {
@@ -173,7 +176,9 @@ export function jobsReducer(state: JobsState, action: JobsAction): JobsState {
         case "job_upserted": {
           const jobs = new Map(state.jobs ?? [])
           jobs.set(event.job.id, event.job)
-          return { ...state, jobs }
+          const jobEventSeq = new Map(state.jobEventSeq)
+          jobEventSeq.set(event.job.id, (jobEventSeq.get(event.job.id) ?? 0) + 1)
+          return { ...state, jobs, jobEventSeq }
         }
         case "task_upserted":
           return upsertTask(state, event.task, true)
