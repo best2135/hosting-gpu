@@ -9,16 +9,34 @@ use std::{
 };
 
 use protocol::{BrowserEvent, HostId, HostWithRecent, Telemetry, UnixMs, UserLogin};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot},
+    time::Instant,
+};
 use tracing::{error, info};
 
 use crate::{
-    registry::{AgentTx, ConnId, Effects, Hello, HelloError, PauseError, Registry, Write},
+    registry::{
+        AgentTx, ConnId, Effects, Hello, HelloError, MonoMs, Now, PauseError, Registry, Write,
+    },
     rollup::MINUTE_MS,
     store::Store,
 };
 
 const ROLLUP_RETENTION_MS: UnixMs = 7 * 24 * 60 * MINUTE_MS;
+
+/// Reads both clocks. `mono` counts from the hub's start on tokio's clock.
+#[derive(Clone, Copy)]
+struct Clock(Instant);
+
+impl Clock {
+    fn now(self) -> Now {
+        Now {
+            wall: now_ms(),
+            mono: self.0.elapsed().as_millis() as MonoMs,
+        }
+    }
+}
 
 pub fn now_ms() -> UnixMs {
     SystemTime::now()
@@ -149,16 +167,17 @@ impl Hub {
 }
 
 async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<Command>) {
+    let clock = Clock(Instant::now());
     let (events, _) = broadcast::channel(256);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut prune = tokio::time::interval(Duration::from_secs(3600));
     loop {
         let effects = tokio::select! {
             command = commands.recv() => match command {
-                Some(command) => handle(&mut registry, &store, &events, command).await,
+                Some(command) => handle(&mut registry, &store, &events, clock.now(), command).await,
                 None => break,
             },
-            _ = tick.tick() => registry.tick(now_ms()),
+            _ = tick.tick() => registry.tick(clock.now()),
             _ = prune.tick() => {
                 match store.prune_rollups(now_ms() - ROLLUP_RETENTION_MS).await {
                     Ok(n) => info!(rows = n, "pruned rollups older than 7 days"),
@@ -167,13 +186,17 @@ async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<
                 Effects::default()
             }
         };
-        for write in &effects.writes {
-            if let Err(e) = store.apply(write).await {
-                error!("writing {write:?}: {e:#}");
-            }
-        }
+        apply(&store, &effects.writes).await;
         for event in effects.events {
             let _ = events.send(event);
+        }
+    }
+}
+
+async fn apply(store: &Store, writes: &[Write]) {
+    for write in writes {
+        if let Err(e) = store.apply(write).await {
+            error!("writing {write:?}: {e:#}");
         }
     }
 }
@@ -186,23 +209,29 @@ async fn hello_command(
     conn: ConnId,
     hello: Hello,
     agent: AgentTx,
+    now: Now,
 ) -> (Result<(), HelloError>, Effects) {
-    let admission = match registry.admit(hello, now_ms()) {
-        Ok(admission) => admission,
+    let (admission, mut effects) = match registry.admit(hello, now) {
+        Ok(admitted) => admitted,
         Err(e) => return (Err(e), Effects::default()),
     };
+    // A dead session this hello replaced is written first, so its last_seen
+    // never lands after the new one's.
+    apply(store, &std::mem::take(&mut effects.writes)).await;
     let host = admission.host().clone();
     if let Err(e) = store.apply(&Write::Host(host)).await {
         error!("storing host on hello: {e:#}");
-        return (Err(HelloError::NotStored), Effects::default());
+        return (Err(HelloError::NotStored), effects);
     }
-    (Ok(()), registry.join(admission, conn, agent))
+    effects.events.push(registry.join(admission, conn, agent));
+    (Ok(()), effects)
 }
 
 async fn handle(
     registry: &mut Registry,
     store: &Store,
     events: &broadcast::Sender<BrowserEvent>,
+    now: Now,
     command: Command,
 ) -> Effects {
     match command {
@@ -212,11 +241,11 @@ async fn handle(
             agent,
             reply,
         } => {
-            let (result, effects) = hello_command(registry, store, conn, hello, agent).await;
+            let (result, effects) = hello_command(registry, store, conn, hello, agent, now).await;
             let _ = reply.send(result);
             effects
         }
-        Command::Telemetry { conn, sample } => registry.telemetry(conn, sample, now_ms()),
+        Command::Telemetry { conn, sample } => registry.telemetry(conn, sample, now),
         Command::PausedChanged { conn, paused } => registry.paused_changed(conn, paused),
         Command::Disconnected { conn } => registry.disconnected(conn),
         Command::Hosts { reply } => {
