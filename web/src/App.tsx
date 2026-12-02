@@ -3,6 +3,7 @@ import { SkulletProvider } from "skullet/react"
 import { DashboardProvider } from "@/app/dashboard"
 import { useTheme } from "@/app/theme"
 import { AppHeader } from "@/components/app-header"
+import { ConnectorsPage } from "@/components/connectors-page"
 import { HostDetailPage } from "@/components/host-detail-page"
 import { HostsPage } from "@/components/hosts-page"
 import { JobDetailPage } from "@/components/job-detail-page"
@@ -24,6 +25,7 @@ export function App() {
               <Route path="/jobs" element={<JobsPage />} />
               <Route path="/jobs/new" element={<NewJobPage />} />
               <Route path="/jobs/:id" element={<JobDetailPage />} />
+              <Route path="/connectors" element={<ConnectorsPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </main>

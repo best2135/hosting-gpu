@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { CreateJob } from "../src/gen/CreateJob.ts"
 import type { Job } from "../src/gen/Job.ts"
 import { hashBlobChunked } from "../src/lib/hash-file.ts"
-import { JobSubmitError, submitBlendJob, type UploadProgress } from "../src/lib/upload.ts"
+import { JobSubmitError, submitBlendJob, submitJob, type UploadProgress } from "../src/lib/upload.ts"
 
 function makeFakeFile(content: string, name = "scene.blend"): Blob & { name: string } {
   const blob = new Blob([content], { type: "application/octet-stream" })
@@ -86,6 +86,11 @@ test("uploads blob when coordinator reports it missing, then creates the job", a
       chunk_size: 5,
       format: "PNG",
       device: "optix",
+      render_engine: null,
+      samples: null,
+      resolution: null,
+      python_script: null,
+      encode_video: false,
     },
     inputs: [{ rel_path: "shot01.blend", hash: result.hash, size_bytes: file.size }],
     target_hosts: ["host-a"],
@@ -159,4 +164,105 @@ test("propagates 400 reason text from POST /api/jobs", async () => {
       return true
     },
   )
+})
+
+test("submitJob handles 0-file command workloads without touching blob endpoints", async () => {
+  let checkCalled = false
+  let uploadCalled = false
+  const created: CreateJob[] = []
+
+  const result = await submitJob(
+    {
+      name: "GPU Audit",
+      spec: {
+        engine: "command",
+        script: "nvidia-smi",
+        env: [{ key: "FOO", value: "bar" }],
+        tasks: 2,
+        min_vram_bytes: 0,
+        min_cuda: null,
+        whole_host: false,
+      },
+      files: [],
+      targetHosts: [],
+    },
+    {
+      deps: {
+        checkMissing: async () => {
+          checkCalled = true
+          return { hashes: [] }
+        },
+        uploadBlob: async () => {
+          uploadCalled = true
+        },
+        createJob: async (body) => {
+          created.push(body)
+          return makeCreatedJob(body)
+        },
+      },
+    },
+  )
+
+  assert.equal(checkCalled, false)
+  assert.equal(uploadCalled, false)
+  assert.equal(result.skippedUpload, true)
+  assert.equal(result.uploadedCount, 0)
+  assert.equal(created.length, 1)
+  assert.deepEqual(created[0].inputs, [])
+  assert.equal(created[0].spec.engine, "command")
+})
+
+test("submitJob deduplicates identical files across a multi-file upload and uploads only missing blobs", async () => {
+  const f1 = new Blob(["identical-texture-bytes"])
+  const f2 = new Blob(["identical-texture-bytes"])
+  const f3 = new Blob(["unique-script-bytes"])
+  let checkedHashes: string[] = []
+  const uploaded: string[] = []
+  const progressEvents: UploadProgress[] = []
+
+  const result = await submitJob(
+    {
+      name: "Multi-file Container Job",
+      spec: {
+        engine: "container",
+        image: "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+        command: ["python3", "run.py"],
+        env: [],
+        tasks: 2,
+        use_gpu: true,
+        min_vram_bytes: 8 * 1024 ** 3,
+        min_cuda: "12.0",
+        whole_host: false,
+      },
+      files: [
+        { file: f1, relPath: "textures/a.png" },
+        { file: f2, relPath: "textures/b.png" },
+        { file: f3, relPath: "run.py" },
+      ],
+      targetHosts: [],
+    },
+    {
+      onProgress: (p) => progressEvents.push(p),
+      deps: {
+        checkMissing: async (hashes) => {
+          checkedHashes = hashes
+          // Pretend only the second unique hash is missing
+          return { hashes: hashes.slice(1) }
+        },
+        uploadBlob: async (hash, blob, onProgress) => {
+          uploaded.push(hash)
+          onProgress?.(blob.size, blob.size)
+        },
+        createJob: async (body) => makeCreatedJob(body),
+      },
+    },
+  )
+
+  assert.equal(result.inputs.length, 3)
+  assert.equal(result.inputs[0].hash, result.inputs[1].hash)
+  assert.equal(checkedHashes.length, 2, "identical files should only be queried once")
+  assert.equal(uploaded.length, 1, "only the missing unique blob should be uploaded")
+  assert.equal(result.uploadedCount, 1)
+  assert.equal(result.skippedUpload, false)
+  assert.ok(progressEvents.some((p) => p.stage === "uploading" && p.bytes === p.total))
 })

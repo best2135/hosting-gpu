@@ -3,9 +3,10 @@ import type { CpuSpec } from "./CpuSpec";
 import type { DiskSpec } from "./DiskSpec";
 import type { EngineInstall } from "./EngineInstall";
 import type { GpuSpec } from "./GpuSpec";
+import type { HostCapabilities } from "./HostCapabilities";
 
 /**
  * Hardware and software that only changes when the machine changes.
  * The agent sends it once per connection.
  */
-export type HostSpec = { hostname: string, os: string, kernel: string, agent_version: string, cpu: CpuSpec, ram_bytes: number, disks: Array<DiskSpec>, gpus: Array<GpuSpec>, engines: Array<EngineInstall>, };
+export type HostSpec = { hostname: string, os: string, kernel: string, agent_version: string, cpu: CpuSpec, ram_bytes: number, disks: Array<DiskSpec>, gpus: Array<GpuSpec>, engines: Array<EngineInstall>, capabilities: HostCapabilities, };

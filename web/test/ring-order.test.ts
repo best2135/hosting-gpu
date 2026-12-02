@@ -16,7 +16,7 @@ function ringOf(state: DashboardState, id = "a"): number[] {
   return state.hosts?.get(id)?.ring.map((s) => s.at) ?? []
 }
 
-const start = apply(initialDashboardState, { type: "snapshot", hosts: [{ host: host("a"), recent: [sample(1_000), sample(2_000)] }], jobs: [] })
+const start = apply(initialDashboardState, { type: "snapshot", hosts: [{ host: host("a"), recent: [sample(1_000), sample(2_000)] }], jobs: [], active_tasks: [] })
 
 test("a newer delta appends", () => {
   assert.deepEqual(ringOf(apply(start, telemetry(3_000))), [1_000, 2_000, 3_000])
@@ -43,6 +43,7 @@ test("a snapshot keeps newer samples already held and appends only newer ones", 
     type: "snapshot",
     hosts: [{ host: host("a"), recent: [sample(2_000), sample(3_000), sample(4_000), sample(3_500), sample(4_000), sample(5_000)] }],
     jobs: [],
+    active_tasks: [],
   })
   assert.deepEqual(ringOf(resnapshot), [1_000, 2_000, 3_000, 4_000, 5_000])
 })
@@ -52,6 +53,7 @@ test("a snapshot with out-of-order samples for a new host keeps only the increas
     type: "snapshot",
     hosts: [{ host: host("b"), recent: [sample(1_000), sample(3_000), sample(2_000), sample(3_000), sample(4_000)] }],
     jobs: [],
+    active_tasks: [],
   })
   assert.deepEqual(ringOf(state, "b"), [1_000, 3_000, 4_000])
 })

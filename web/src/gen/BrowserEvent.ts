@@ -11,4 +11,4 @@ import type { Telemetry } from "./Telemetry";
  * Coordinator to browser, over `/api/events`.
  * A new connection first gets `Snapshot`, then deltas.
  */
-export type BrowserEvent = { "type": "snapshot", hosts: Array<HostWithRecent>, jobs: Array<Job>, } | { "type": "host_upserted", host: Host, } | { "type": "host_telemetry", host_id: HostId, sample: Telemetry, } | { "type": "job_upserted", job: Job, } | { "type": "task_upserted", task: Task, } | { "type": "task_log", task_id: TaskId, lines: Array<string>, };
+export type BrowserEvent = { "type": "snapshot", hosts: Array<HostWithRecent>, jobs: Array<Job>, active_tasks: Array<Task>, } | { "type": "host_upserted", host: Host, } | { "type": "host_telemetry", host_id: HostId, sample: Telemetry, } | { "type": "job_upserted", job: Job, } | { "type": "task_upserted", task: Task, } | { "type": "task_log", task_id: TaskId, lines: Array<string>, };

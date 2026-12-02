@@ -29,6 +29,8 @@ export type JobsState = {
   jobTasks: ReadonlyMap<JobId, ReadonlySet<TaskId>>
   /** Live and fetched logs per task id, including logs received before the task itself is loaded. */
   taskLogs: ReadonlyMap<TaskId, TaskLogEntry>
+  /** Monotonic counter per job incremented only on WebSocket `job_upserted` events. */
+  jobEventSeq: ReadonlyMap<JobId, number>
 }
 
 export type JobsAction =
@@ -43,6 +45,7 @@ export const initialJobsState: JobsState = {
   tasks: new Map(),
   jobTasks: new Map(),
   taskLogs: new Map(),
+  jobEventSeq: new Map(),
 }
 
 const JOB_STATUS_RANK: Record<JobStatus, number> = {
@@ -147,12 +150,35 @@ export function jobsReducer(state: JobsState, action: JobsAction): JobsState {
       switch (event.type) {
         case "snapshot": {
           const jobs = new Map<JobId, Job>(event.jobs.map((job) => [job.id, job]))
-          return { ...state, jobs }
+          const tasks = new Map<TaskId, Task>()
+          const jobTasks = new Map<JobId, Set<TaskId>>()
+          let taskLogs: ReadonlyMap<TaskId, TaskLogEntry> = state.taskLogs
+
+          for (const task of event.active_tasks ?? []) {
+            tasks.set(task.id, task)
+            let set = jobTasks.get(task.job_id)
+            if (!set) {
+              set = new Set<TaskId>()
+              jobTasks.set(task.job_id, set)
+            }
+            set.add(task.id)
+
+            const previous = state.tasks.get(task.id)
+            if (previous && task.attempt > previous.attempt && taskLogs.has(task.id)) {
+              const nextLogs = new Map(taskLogs)
+              nextLogs.delete(task.id)
+              taskLogs = nextLogs
+            }
+          }
+
+          return { ...state, jobs, tasks, jobTasks, taskLogs }
         }
         case "job_upserted": {
           const jobs = new Map(state.jobs ?? [])
           jobs.set(event.job.id, event.job)
-          return { ...state, jobs }
+          const jobEventSeq = new Map(state.jobEventSeq)
+          jobEventSeq.set(event.job.id, (jobEventSeq.get(event.job.id) ?? 0) + 1)
+          return { ...state, jobs, jobEventSeq }
         }
         case "task_upserted":
           return upsertTask(state, event.task, true)

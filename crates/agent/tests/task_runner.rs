@@ -22,8 +22,8 @@ use axum::{
     routing::{get, post},
 };
 use protocol::{
-    AgentMessage, BlobHash, BlobList, CoordinatorMessage, CyclesDevice, Engine, InputFile, JobId,
-    OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
+    AgentMessage, BlobHash, BlobList, CoordinatorMessage, CyclesDevice, Engine, EnvVar, InputFile,
+    JobId, OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -419,6 +419,10 @@ fn make_assignment(
             frames,
             format: "PNG".into(),
             device: CyclesDevice::Auto,
+            render_engine: None,
+            samples: None,
+            resolution: None,
+            python_script: None,
         },
     }
 }
@@ -949,6 +953,332 @@ async fn losing_coordinator_connection_kills_blender() {
         "[verify 6] disconnect killed Blender in {:?}",
         disconnected_at.elapsed()
     );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn command_workload_streams_progress_logs_and_uploads_nested_outputs() {
+    let mut coord = FakeCoordinator::start(7456).await;
+    let input_bytes = b"hello from staged input\n".to_vec();
+    let (input_hash, input_size) = coord.put_blob(input_bytes.clone()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "command");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    match hello {
+        AgentMessage::Hello { spec, .. } => {
+            assert!(
+                spec.capabilities.python.is_some(),
+                "expected python3 capability to be detected: {:?}",
+                spec.capabilities
+            );
+        }
+        other => panic!("expected Hello first, got {other:?}"),
+    }
+
+    let script = r#"
+python3 - <<'PY'
+import os, pathlib, time
+
+work = pathlib.Path(os.environ["WORK_DIR"])
+out = pathlib.Path(os.environ["OUT_DIR"])
+staged = (work / "data/input.txt").read_text()
+assert staged == "hello from staged input\n", f"unexpected staged input: {staged!r}"
+assert os.environ["TASK_INDEX"] == "2"
+assert os.environ["TASK_COUNT"] == "5"
+assert os.environ["CUSTOM_GREETING"] == "phase3"
+assert len(os.environ["JOB_ID"]) == 36
+
+print("PROGRESS: 25", flush=True)
+time.sleep(0.05)
+print("PROGRESS: 0.75", flush=True)
+(out / "summary.txt").write_text(f"greeting={os.environ['CUSTOM_GREETING']} idx={os.environ['TASK_INDEX']}\n")
+nested = out / "nested" / "sub"
+nested.mkdir(parents=True, exist_ok=True)
+(nested / "result.json").write_text('{"ok": true}\n')
+print("PROGRESS: 100", flush=True)
+print("command done", flush=True)
+PY
+"#;
+
+    let job_id = JobId(Uuid::new_v4());
+    let task_id = TaskId(Uuid::new_v4());
+    let assignment = TaskAssignment {
+        task_id,
+        job_id,
+        attempt: 1,
+        gpu_index: 0,
+        inputs: vec![InputFile {
+            rel_path: "data/input.txt".into(),
+            hash: input_hash,
+            size_bytes: input_size,
+        }],
+        payload: TaskPayload::Command {
+            script: script.into(),
+            env: vec![EnvVar {
+                key: "CUSTOM_GREETING".into(),
+                value: "phase3".into(),
+            }],
+            task_index: 2,
+            task_count: 5,
+            whole_host: false,
+        },
+    };
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    let mut saw_started = false;
+    let mut progress_values: Vec<(u32, Option<f32>)> = Vec::new();
+    let mut all_logs: Vec<String> = Vec::new();
+    let outputs = loop {
+        let (_, msg) = coord.recv(Duration::from_secs(30)).await;
+        match msg {
+            AgentMessage::TaskStarted {
+                task_id: id,
+                attempt: 1,
+            } if id == task_id => saw_started = true,
+            AgentMessage::TaskProgress {
+                task_id: id,
+                attempt: 1,
+                frames_done,
+                frame_progress,
+            } if id == task_id => progress_values.push((frames_done, frame_progress)),
+            AgentMessage::TaskLog {
+                task_id: id,
+                attempt: 1,
+                lines,
+            } if id == task_id => all_logs.extend(lines),
+            AgentMessage::TaskFinished {
+                task_id: id,
+                attempt: 1,
+                outcome,
+            } if id == task_id => match outcome {
+                TaskOutcome::Succeeded { outputs } => break outputs,
+                other => panic!("expected Succeeded, got {other:?}"),
+            },
+            AgentMessage::Telemetry { .. } => {}
+            other => panic!("unexpected agent message: {other:?}"),
+        }
+    };
+
+    assert!(saw_started, "missing TaskStarted");
+    assert!(
+        all_logs.iter().any(|l| l.contains("command done")),
+        "expected command log output, got {all_logs:?}"
+    );
+    assert!(
+        !progress_values.is_empty(),
+        "expected TaskProgress updates from PROGRESS: lines"
+    );
+    assert!(
+        progress_values.iter().all(|(done, _)| *done == 0),
+        "expected frames_done == 0 for Command workload: {progress_values:?}"
+    );
+    assert!(
+        progress_values
+            .iter()
+            .any(|(_, p)| p.is_some_and(|v| (v - 0.25).abs() < 1e-4)),
+        "expected 0.25 progress update, got {progress_values:?}"
+    );
+    assert!(
+        progress_values
+            .iter()
+            .any(|(_, p)| p.is_some_and(|v| (v - 1.0).abs() < 1e-4)),
+        "expected 1.0 final progress update, got {progress_values:?}"
+    );
+
+    assert_eq!(outputs.len(), 2, "expected 2 output files: {outputs:?}");
+    let by_path: HashMap<&str, &OutputFile> =
+        outputs.iter().map(|o| (o.rel_path.as_str(), o)).collect();
+
+    let summary = by_path
+        .get("summary.txt")
+        .expect("missing summary.txt output");
+    assert_eq!(summary.frame, None);
+    let summary_bytes = coord
+        .get_blob(&summary.hash)
+        .await
+        .expect("summary.txt blob not uploaded");
+    assert_eq!(summary_bytes, b"greeting=phase3 idx=2\n");
+    assert_eq!(sha256_hex(&summary_bytes), summary.hash);
+
+    let nested = by_path
+        .get("nested/sub/result.json")
+        .expect("missing nested/sub/result.json output");
+    assert_eq!(nested.frame, None);
+    let nested_bytes = coord
+        .get_blob(&nested.hash)
+        .await
+        .expect("nested result.json blob not uploaded");
+    assert_eq!(nested_bytes, b"{\"ok\": true}\n");
+    assert_eq!(sha256_hex(&nested_bytes), nested.hash);
+
+    assert!(
+        !agent
+            .state_dir
+            .join("work")
+            .join(format!("{}-1", task_id.0))
+            .exists(),
+        "work dir was not removed after command task"
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn blender_overrides_samples_and_resolution() {
+    let _gpu = GPU_LOCK.lock().await;
+    let mut coord = FakeCoordinator::start(7457).await;
+    let (blend_hash, blend_size) = coord.put_blob(fast_scene_bytes().await.to_vec()).await;
+
+    let agent = AgentProc::spawn(&coord.ws_url, "blender-overrides");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    let task_id = TaskId(Uuid::new_v4());
+    let assignment = TaskAssignment {
+        task_id,
+        job_id: JobId(Uuid::new_v4()),
+        attempt: 1,
+        gpu_index: 0,
+        inputs: vec![InputFile {
+            rel_path: "scene.blend".into(),
+            hash: blend_hash,
+            size_bytes: blend_size,
+        }],
+        payload: TaskPayload::Blender {
+            blend_file: "scene.blend".into(),
+            scene: None,
+            frames: vec![1],
+            format: "PNG".into(),
+            device: CyclesDevice::Auto,
+            render_engine: Some("CYCLES".into()),
+            samples: Some(4),
+            resolution: Some([320, 180]),
+            python_script: None,
+        },
+    };
+    coord.send(CoordinatorMessage::AssignTask { assignment });
+
+    let outputs = loop {
+        let (_, msg) = coord.recv(Duration::from_secs(60)).await;
+        if let AgentMessage::TaskFinished {
+            task_id: id,
+            attempt: 1,
+            outcome,
+        } = msg
+            && id == task_id
+        {
+            match outcome {
+                TaskOutcome::Succeeded { outputs } => break outputs,
+                other => panic!("expected Succeeded, got {other:?}"),
+            }
+        }
+    };
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].frame, Some(1));
+    assert_eq!(outputs[0].rel_path, "frame_00001.png");
+    let blob = coord
+        .get_blob(&outputs[0].hash)
+        .await
+        .expect("output blob not uploaded");
+    assert_eq!(sha256_hex(&blob), outputs[0].hash);
+    assert_valid_png(&blob, 320, 180);
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn whole_host_task_refuses_other_gpu_slot_and_cancels_cleanly() {
+    let mut coord = FakeCoordinator::start(7458).await;
+    let agent = AgentProc::spawn(&coord.ws_url, "whole-host");
+    let (_, hello) = coord.recv(Duration::from_secs(10)).await;
+    assert!(matches!(hello, AgentMessage::Hello { .. }));
+
+    let whole_id = TaskId(Uuid::new_v4());
+    coord.send(CoordinatorMessage::AssignTask {
+        assignment: TaskAssignment {
+            task_id: whole_id,
+            job_id: JobId(Uuid::new_v4()),
+            attempt: 1,
+            gpu_index: 0,
+            inputs: vec![],
+            payload: TaskPayload::Command {
+                script: "sleep 30".into(),
+                env: vec![],
+                task_index: 0,
+                task_count: 1,
+                whole_host: true,
+            },
+        },
+    });
+
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(10)).await;
+        if matches!(msg, AgentMessage::TaskStarted { task_id, attempt: 1 } if task_id == whole_id)
+        {
+            break;
+        }
+    }
+
+    // Assigning another task even on a different GPU slot must be refused while whole_host runs.
+    let other_id = TaskId(Uuid::new_v4());
+    coord.send(CoordinatorMessage::AssignTask {
+        assignment: TaskAssignment {
+            task_id: other_id,
+            job_id: JobId(Uuid::new_v4()),
+            attempt: 1,
+            gpu_index: 1,
+            inputs: vec![],
+            payload: TaskPayload::Command {
+                script: "echo should-not-run".into(),
+                env: vec![],
+                task_index: 0,
+                task_count: 1,
+                whole_host: false,
+            },
+        },
+    });
+
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(5)).await;
+        if let AgentMessage::TaskFinished {
+            task_id,
+            attempt: 1,
+            outcome,
+        } = msg
+            && task_id == other_id
+        {
+            match outcome {
+                TaskOutcome::Failed { error } => {
+                    assert!(
+                        error.contains("host busy"),
+                        "expected host busy error, got {error:?}"
+                    );
+                }
+                other => panic!("expected Failed(host busy), got {other:?}"),
+            }
+            break;
+        }
+    }
+
+    coord.send(CoordinatorMessage::CancelTask {
+        task_id: whole_id,
+        attempt: 1,
+    });
+    loop {
+        let (_, msg) = coord.recv(Duration::from_secs(6)).await;
+        if let AgentMessage::TaskFinished {
+            task_id,
+            attempt: 1,
+            outcome,
+        } = msg
+            && task_id == whole_id
+        {
+            assert_eq!(outcome, TaskOutcome::Cancelled);
+            break;
+        }
+    }
 
     agent.stop().await;
 }

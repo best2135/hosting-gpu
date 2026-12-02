@@ -1,16 +1,24 @@
-import { Clapperboard } from "lucide-react"
 import { memo, useMemo } from "react"
 import { Link } from "react-router"
 import { GpuSparkline } from "@/components/charts/gpu-sparkline"
 import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { UsageBar } from "@/components/usage-bar"
+import { WorkloadIcon } from "@/components/workload-badge"
+import type { Engine } from "@/gen/Engine"
 import type { Job } from "@/gen/Job"
 import { formatAgo, formatBytes, formatPct, formatTemp, formatWatts } from "@/lib/format"
 import type { HostEntry } from "@/lib/hosts-store"
 import { gpuSummary, maxGpuTemp, meanGpuUtil, totalGpuPower, totalVram, usedVram, utilSeries } from "@/lib/telemetry"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
+import { hostCapabilityPills, jobProgress } from "@/lib/workloads"
+
+const ENGINE_SHORT: Record<Engine, string> = {
+  blender: "Blender",
+  unreal: "UE5",
+  unity: "Unity",
+}
 
 function LastSeen({ at }: { at: number }) {
   const now = useNow(15_000)
@@ -43,6 +51,11 @@ export const HostCard = memo(function HostCard({
   const vramUsed = latest ? usedVram(latest) : 0
   const util = latest ? meanGpuUtil(latest) : null
   const primaryJob = host.status === "busy" ? activeJobs[0] : undefined
+  const capabilityPills = useMemo(() => hostCapabilityPills(host), [host])
+  const engineNames = useMemo(
+    () => [...new Set(host.spec.engines.map((install) => ENGINE_SHORT[install.engine]))],
+    [host.spec.engines],
+  )
 
   return (
     <div
@@ -72,13 +85,13 @@ export const HostCard = memo(function HostCard({
           to={`/jobs/${primaryJob.id}`}
           className="relative z-10 -mt-1 flex items-center gap-2 rounded-lg bg-status-busy/10 px-2.5 py-1.5 text-xs text-status-busy-fg ring-1 ring-status-busy/25 ring-inset transition-colors hover:bg-status-busy/16 outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <Clapperboard aria-hidden className="size-3.5 shrink-0" />
+          <WorkloadIcon engine={primaryJob.spec.engine} />
           <span className="min-w-0 flex-1 truncate font-medium">
             {primaryJob.name}
             {activeJobs.length > 1 ? ` +${activeJobs.length - 1}` : ""}
           </span>
           <span className="shrink-0 tabular">
-            {primaryJob.frames_done}/{primaryJob.frames_total}
+            {jobProgress(primaryJob).shortLabel}
           </span>
         </Link>
       )}
@@ -107,6 +120,27 @@ export const HostCard = memo(function HostCard({
         <Stat label="CPU" value={latest ? formatPct(latest.cpu_util_pct) : "—"} />
         <Stat label="RAM" value={latest ? formatBytes(latest.ram_used_bytes, 0) : "—"} />
       </dl>
+
+      {(engineNames.length > 0 || capabilityPills.length > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+          {engineNames.map((label) => (
+            <span
+              key={label}
+              className="inline-flex items-center rounded-md bg-muted/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground/80"
+            >
+              {label}
+            </span>
+          ))}
+          {capabilityPills.map((pill) => (
+            <span
+              key={pill.id}
+              className="inline-flex items-center rounded-md bg-muted/45 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-border/70 ring-inset"
+            >
+              {pill.label}
+            </span>
+          ))}
+        </div>
+      )}
 
       {offline && (
         <p className="-mt-1 text-xs text-muted-foreground">
