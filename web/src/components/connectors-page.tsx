@@ -2,6 +2,8 @@ import { Check, Clapperboard, Copy, Download, Film, Layers, Plug, Terminal } fro
 import { useState } from "react"
 import { Link } from "react-router"
 import { Button, buttonVariants } from "@/components/ui/button"
+import { surface } from "@/components/ui/section-card"
+import { cn } from "@/lib/utils"
 
 type ConnectorSpec = {
   id: string
@@ -78,7 +80,7 @@ function ConnectorIcon({ kind }: { kind: ConnectorSpec["icon"] }) {
   }
 }
 
-function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
+function CopyButton({ value, label = "Copy", tone = "default" }: { value: string; label?: string; tone?: "default" | "terminal" }) {
   const [copied, setCopied] = useState(false)
 
   const onCopy = () => {
@@ -92,7 +94,13 @@ function CopyButton({ value, label = "Copy" }: { value: string; label?: string }
   }
 
   return (
-    <Button type="button" variant="outline" size="sm" onClick={onCopy}>
+    <Button
+      type="button"
+      variant={tone === "terminal" ? "ghost" : "outline"}
+      size={tone === "terminal" ? "xs" : "sm"}
+      onClick={onCopy}
+      className={cn(tone === "terminal" && "text-terminal-foreground/75 hover:bg-white/10 hover:text-terminal-foreground")}
+    >
       {copied ? <Check data-icon="inline-start" className="text-status-idle" /> : <Copy data-icon="inline-start" />}
       {copied ? "Copied" : label}
     </Button>
@@ -106,99 +114,81 @@ export function ConnectorsPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-semibold tracking-tight">Engine Connectors</h1>
-          </div>
+          <h1 className="text-2xl font-semibold tracking-tight">Connectors</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Install native submitters inside Blender, Unity, or Unreal Engine 5 to send jobs straight to this farm.
+            Native submitters for Blender, Unity, and Unreal Engine 5 that send jobs straight to this farm.
           </p>
         </div>
         <Link to="/jobs/new" className={buttonVariants({ variant: "outline" })}>
-          Open Web Studio
+          Open web submitter
         </Link>
       </div>
 
-      {/* Coordinator URL banner */}
-      <div className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:flex-row sm:items-center sm:justify-between sm:p-5">
-        <div className="flex items-start gap-3">
-          <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand/12 text-brand ring-1 ring-brand/25 ring-inset">
-            <Plug aria-hidden className="size-5" />
+      <div className={cn(surface, "flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between")}>
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand/12 text-brand">
+            <Plug aria-hidden className="size-4" />
           </div>
           <div className="min-w-0">
-            <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Coordinator URL</p>
+            <p className="text-xs text-muted-foreground">Coordinator URL, paste into any connector</p>
             <p className="mt-0.5 truncate font-mono text-sm font-semibold">{coordinatorUrl}</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              Paste this address into any connector plugin or script so uploads and jobs target this coordinator.
-            </p>
           </div>
         </div>
-        <div className="shrink-0">
-          <CopyButton value={coordinatorUrl} label="Copy URL" />
-        </div>
+        <CopyButton value={coordinatorUrl} label="Copy URL" />
       </div>
 
-      {/* Connector cards */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         {CONNECTORS.map((connector) => {
           const snippetText = connector.snippet?.code(coordinatorUrl)
           return (
-            <section
-              key={connector.id}
-              className="flex flex-col gap-4 rounded-xl bg-card p-5 text-card-foreground ring-1 ring-foreground/10"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-foreground ring-1 ring-border ring-inset">
-                    <ConnectorIcon kind={connector.icon} />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-base font-semibold tracking-tight">{connector.name}</h2>
-                    <span className="mt-1 inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      {connector.compatibility}
-                    </span>
-                  </div>
+            <section key={connector.id} className={cn(surface, "flex flex-col overflow-hidden")}>
+              <header className="flex items-start gap-3 p-5 pb-4">
+                <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-foreground ring-1 ring-border ring-inset">
+                  <ConnectorIcon kind={connector.icon} />
                 </div>
-              </div>
+                <div className="min-w-0">
+                  <h2 className="text-[15px] font-semibold tracking-tight">{connector.name}</h2>
+                  <p className="mt-0.5 text-[11px] font-medium text-muted-foreground">{connector.compatibility}</p>
+                </div>
+              </header>
+              <p className="px-5 text-xs leading-relaxed text-muted-foreground">{connector.subtitle}</p>
 
-              <p className="text-xs leading-relaxed text-muted-foreground">{connector.subtitle}</p>
-
-              <ol className="flex flex-1 flex-col gap-2 text-xs text-muted-foreground">
+              <ol className="relative mx-5 mt-4 flex flex-1 flex-col gap-3 text-xs">
                 {connector.steps.map((step, index) => (
-                  <li key={step} className="flex items-start gap-2">
-                    <span className="mt-0.5 grid size-4 shrink-0 place-items-center rounded-full bg-muted font-mono text-[10px] font-semibold text-foreground tabular">
+                  <li key={step} className="relative flex items-start gap-2.5">
+                    {index < connector.steps.length - 1 && (
+                      <span aria-hidden className="absolute top-5 bottom-[-0.75rem] left-[9px] w-px bg-border" />
+                    )}
+                    <span className="relative grid size-[19px] shrink-0 place-items-center rounded-full bg-card font-mono text-[10px] font-semibold text-muted-foreground ring-1 ring-border tabular">
                       {index + 1}
                     </span>
-                    <span className="leading-relaxed">{step}</span>
+                    <span className="pt-px leading-relaxed text-foreground/85">{step}</span>
                   </li>
                 ))}
               </ol>
 
               {connector.snippet && snippetText && (
-                <div className="flex flex-col gap-1.5 rounded-lg bg-zinc-950 p-3 text-zinc-100 ring-1 ring-foreground/15">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                <div className="mx-5 mt-4 overflow-hidden rounded-lg bg-terminal text-terminal-foreground ring-1 ring-border">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/8 py-1 pr-1 pl-3 text-[11px] text-terminal-foreground/60">
                     <span className="inline-flex items-center gap-1.5 font-medium">
                       <Terminal aria-hidden className="size-3.5" />
                       {connector.snippet.label}
                     </span>
-                    <CopyButton value={snippetText} label="Copy" />
+                    <CopyButton value={snippetText} label="Copy" tone="terminal" />
                   </div>
-                  <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-zinc-200">
+                  <pre className="overflow-x-auto p-3 font-mono text-[11px] leading-relaxed">
                     <code>{snippetText}</code>
                   </pre>
                 </div>
               )}
 
-              <div className="mt-auto flex items-center justify-between gap-2 border-t pt-3">
+              <footer className="mt-5 flex items-center justify-between gap-2 border-t bg-muted/30 px-5 py-3">
                 <span className="truncate font-mono text-[11px] text-muted-foreground">{connector.filename}</span>
-                <a
-                  href={connector.href}
-                  download={connector.filename}
-                  className={buttonVariants({ size: "sm" })}
-                >
+                <a href={connector.href} download={connector.filename} className={buttonVariants({ variant: "brand", size: "sm" })}>
                   <Download data-icon="inline-start" />
                   Download
                 </a>
-              </div>
+              </footer>
             </section>
           )
         })}

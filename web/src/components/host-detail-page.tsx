@@ -9,6 +9,7 @@ import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { WorkloadIcon } from "@/components/workload-badge"
 import { Button } from "@/components/ui/button"
+import { surface } from "@/components/ui/section-card"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { Engine } from "@/gen/Engine"
 import type { Host } from "@/gen/Host"
@@ -47,7 +48,7 @@ function Section({ title, action, children, className }: { title: string; action
 }
 
 function Panel({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("rounded-xl bg-card p-4 ring-1 ring-foreground/10", className)}>{children}</div>
+  return <div className={cn(surface, "p-4", className)}>{children}</div>
 }
 
 const CONFIRM_TIMEOUT_MS = 10_000
