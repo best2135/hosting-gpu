@@ -1,20 +1,35 @@
-//! The connection to the coordinator: hello, then telemetry every second.
+//! The connection to the coordinator: hello, telemetry every second, and task
+//! dispatch with one worker task per GPU.
 
-use std::{convert::Infallible, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentMessage, CoordinatorMessage, EngineInstall, HostId, MAX_MESSAGE_BYTES, UserLogin,
+    AgentMessage, CoordinatorMessage, Engine, EngineInstall, HostId, MAX_MESSAGE_BYTES,
+    TaskAssignment, TaskId, TaskOutcome, UserLogin,
 };
-use tokio::time::{Instant, timeout};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, timeout},
+};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{self, Message, protocol::WebSocketConfig},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::{hardware::Hardware, state::StateDir};
+use crate::{
+    blobs::BlobStore,
+    hardware::Hardware,
+    runner::{self, CancelReason, TaskEvent},
+    state::StateDir,
+};
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// The coordinator refuses a second session until the old one has been silent
@@ -26,28 +41,108 @@ const WELCOME_TIMEOUT: Duration = Duration::from_secs(5);
 /// means the connection is gone even if writes still succeed.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn run(url: String, state: StateDir, engines: Vec<EngineInstall>) -> anyhow::Result<()> {
+struct ActiveTask {
+    task_id: TaskId,
+    attempt: u32,
+    cancel: watch::Sender<Option<CancelReason>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+pub async fn run(
+    url: String,
+    state: StateDir,
+    cache_dir: PathBuf,
+    engines: Vec<EngineInstall>,
+) -> anyhow::Result<()> {
     let host_id = state.host_id()?;
+    let blobs = BlobStore::new(&url, cache_dir)?;
     let mut hardware = Hardware::new()?;
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    spawn_signal_watcher(shutdown_tx);
+
     info!(host = %host_id.0, "agent starting");
     let mut backoff = MIN_BACKOFF;
     loop {
-        let Err(e) = connect(&url, host_id, &state, &engines, &mut hardware, &mut backoff).await;
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+        let Err(e) = connect(
+            &url,
+            host_id,
+            &state,
+            &blobs,
+            &engines,
+            &mut hardware,
+            &mut backoff,
+            &mut shutdown_rx,
+        )
+        .await;
+        if *shutdown_rx.borrow() {
+            info!("agent stopped");
+            return Ok(());
+        }
         warn!("connection to {url}: {e:#}");
         info!("reconnecting in {backoff:?}");
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                info!("agent stopped");
+                return Ok(());
+            }
+        }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
-/// One session, until it fails.
+fn spawn_signal_watcher(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = shutdown_tx.send(true);
+    });
+}
+
+async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+/// One session, until it fails. Any running tasks are always terminated and
+/// awaited before returning.
+#[allow(clippy::too_many_arguments)]
 async fn connect(
     url: &str,
     host_id: HostId,
     state: &StateDir,
+    blobs: &BlobStore,
     engines: &[EngineInstall],
     hardware: &mut Hardware,
     backoff: &mut Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
@@ -58,12 +153,14 @@ async fn connect(
     )
     .await
     .context("timed out connecting")??;
+    let spec = hardware.spec(engines);
+    let blender_path = select_blender_path(&spec.engines, engines);
     let mut reported_paused = state.is_paused();
     send(
         &mut socket,
         &AgentMessage::Hello {
             host_id,
-            spec: hardware.spec(engines),
+            spec,
             paused: reported_paused,
         },
     )
@@ -74,24 +171,59 @@ async fn connect(
     info!(owner = owner.0, "registered with coordinator");
     *backoff = MIN_BACKOFF;
 
+    let mut active: HashMap<u32, ActiveTask> = HashMap::new();
+    let result = session_loop(
+        &mut socket,
+        state,
+        blobs,
+        blender_path,
+        hardware,
+        &mut reported_paused,
+        &mut active,
+        shutdown_rx,
+    )
+    .await;
+    shutdown_tasks(&mut active).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_loop(
+    socket: &mut Socket,
+    state: &StateDir,
+    blobs: &BlobStore,
+    blender_path: Option<PathBuf>,
+    hardware: &mut Hardware,
+    reported_paused: &mut bool,
+    active: &mut HashMap<u32, ActiveTask>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> anyhow::Result<Infallible> {
+    let (task_events_tx, mut task_events_rx) = mpsc::unbounded_channel::<TaskEvent>();
     let mut last_heard = Instant::now();
     let mut tick = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(1),
         Duration::from_secs(1),
     );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = wait_shutdown(shutdown_rx) => {
+                anyhow::bail!("agent shutting down");
+            }
             _ = tick.tick() => {
                 anyhow::ensure!(
                     last_heard.elapsed() < SILENCE_TIMEOUT,
                     "coordinator stopped answering"
                 );
+                if state.is_paused() {
+                    cancel_all(active, CancelReason::ReportCancelled);
+                }
                 // A stalled write would otherwise hold the loop here past the
                 // silence deadline, so the whole tick shares that deadline.
                 timeout(SILENCE_TIMEOUT, async {
-                    sync_paused(&mut socket, state, &mut reported_paused).await?;
-                    send(&mut socket, &AgentMessage::Telemetry { sample: hardware.sample() }).await?;
+                    sync_paused(socket, state, reported_paused).await?;
+                    send(socket, &AgentMessage::Telemetry { sample: hardware.sample() }).await?;
                     socket.send(Message::Ping(Default::default())).await?;
                     anyhow::Ok(())
                 })
@@ -104,17 +236,183 @@ async fn connect(
                     Some(CoordinatorMessage::SetPaused { paused }) => {
                         info!(paused, "coordinator asked to change pause");
                         state.set_paused(paused)?;
-                        sync_paused(&mut socket, state, &mut reported_paused).await?;
+                        if paused {
+                            cancel_all(active, CancelReason::ReportCancelled);
+                        }
+                        timeout(SILENCE_TIMEOUT, sync_paused(socket, state, reported_paused))
+                            .await
+                            .context("coordinator stopped reading")??;
+                    }
+                    Some(CoordinatorMessage::AssignTask { assignment }) => {
+                        handle_assign(
+                            assignment,
+                            socket,
+                            state,
+                            blobs,
+                            &blender_path,
+                            reported_paused,
+                            active,
+                            &task_events_tx,
+                        )
+                        .await?;
+                    }
+                    Some(CoordinatorMessage::CancelTask { task_id, attempt }) => {
+                        handle_cancel(task_id, attempt, active);
                     }
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
-                    Some(other @ (CoordinatorMessage::AssignTask { .. } | CoordinatorMessage::CancelTask { .. })) => {
-                        warn!("this agent does not run tasks yet; ignoring {other:?}")
-                    }
                     None => {}
+                }
+            }
+            Some(event) = task_events_rx.recv() => {
+                match event {
+                    TaskEvent::Message(msg) => {
+                        send_with_timeout(socket, &msg).await?;
+                    }
+                    TaskEvent::Done { gpu_index, task_id, attempt, outcome } => {
+                        if active
+                            .get(&gpu_index)
+                            .is_some_and(|t| t.task_id == task_id && t.attempt == attempt)
+                        {
+                            active.remove(&gpu_index);
+                        }
+                        if let Some(outcome) = outcome {
+                            send_with_timeout(
+                                socket,
+                                &AgentMessage::TaskFinished {
+                                    task_id,
+                                    attempt,
+                                    outcome,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_assign(
+    assignment: TaskAssignment,
+    socket: &mut Socket,
+    state: &StateDir,
+    blobs: &BlobStore,
+    blender_path: &Option<PathBuf>,
+    reported_paused: &mut bool,
+    active: &mut HashMap<u32, ActiveTask>,
+    task_events_tx: &mpsc::UnboundedSender<TaskEvent>,
+) -> anyhow::Result<()> {
+    if state.is_paused() {
+        timeout(SILENCE_TIMEOUT, sync_paused(socket, state, reported_paused))
+            .await
+            .context("coordinator stopped reading")??;
+        send_with_timeout(
+            socket,
+            &AgentMessage::TaskFinished {
+                task_id: assignment.task_id,
+                attempt: assignment.attempt,
+                outcome: TaskOutcome::Cancelled,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if active.contains_key(&assignment.gpu_index) {
+        warn!(
+            task = %assignment.task_id.0,
+            attempt = assignment.attempt,
+            gpu = assignment.gpu_index,
+            "refusing task assignment: gpu busy"
+        );
+        send_with_timeout(
+            socket,
+            &AgentMessage::TaskFinished {
+                task_id: assignment.task_id,
+                attempt: assignment.attempt,
+                outcome: TaskOutcome::Failed {
+                    error: "gpu busy".into(),
+                },
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let task_id = assignment.task_id;
+    let attempt = assignment.attempt;
+    let gpu_index = assignment.gpu_index;
+    let (cancel_tx, cancel_rx) = watch::channel(None);
+    let handle = tokio::spawn(runner::run_task(
+        assignment,
+        blender_path.clone(),
+        blobs.clone(),
+        state.clone(),
+        task_events_tx.clone(),
+        cancel_rx,
+    ));
+    active.insert(
+        gpu_index,
+        ActiveTask {
+            task_id,
+            attempt,
+            cancel: cancel_tx,
+            handle,
+        },
+    );
+    Ok(())
+}
+
+fn handle_cancel(task_id: TaskId, attempt: u32, active: &HashMap<u32, ActiveTask>) {
+    for task in active.values() {
+        if task.task_id == task_id && task.attempt == attempt {
+            info!(task = %task_id.0, attempt, "cancelling running task");
+            request_cancel(&task.cancel, CancelReason::ReportCancelled);
+            return;
+        }
+    }
+    debug!(task = %task_id.0, attempt, "ignoring cancel for inactive task");
+}
+
+fn cancel_all(active: &HashMap<u32, ActiveTask>, reason: CancelReason) {
+    for task in active.values() {
+        request_cancel(&task.cancel, reason);
+    }
+}
+
+fn request_cancel(tx: &watch::Sender<Option<CancelReason>>, reason: CancelReason) {
+    tx.send_if_modified(|current| {
+        if current.is_none() {
+            *current = Some(reason);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+async fn shutdown_tasks(active: &mut HashMap<u32, ActiveTask>) {
+    if active.is_empty() {
+        return;
+    }
+    info!(count = active.len(), "stopping active tasks after session end");
+    cancel_all(active, CancelReason::Disconnect);
+    for (_, task) in active.drain() {
+        let _ = task.handle.await;
+    }
+}
+
+fn select_blender_path(
+    all_engines: &[EngineInstall],
+    cli_engines: &[EngineInstall],
+) -> Option<PathBuf> {
+    cli_engines
+        .iter()
+        .chain(all_engines.iter())
+        .find(|e| e.engine == Engine::Blender)
+        .map(|e| PathBuf::from(&e.path))
 }
 
 type Socket =
@@ -177,9 +475,16 @@ async fn send(socket: &mut Socket, msg: &AgentMessage) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn send_with_timeout(socket: &mut Socket, msg: &AgentMessage) -> anyhow::Result<()> {
+    timeout(SILENCE_TIMEOUT, send(socket, msg))
+        .await
+        .context("coordinator stopped reading")?
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::net::TcpListener;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -221,19 +526,25 @@ mod tests {
             }
             std::future::pending::<()>().await;
         });
-        let dir = std::env::temp_dir().join(format!("hosting-gpu-session-{}", std::process::id()));
-        let state = StateDir::new(dir).unwrap();
+        let base = std::env::temp_dir().join(format!("hosting-gpu-session-{}", Uuid::new_v4()));
+        let state = StateDir::new(base.join("state")).unwrap();
+        let blobs = BlobStore::new(&url, base.join("cache")).unwrap();
         let mut hardware = Hardware::new().unwrap();
         let mut backoff = MIN_BACKOFF;
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let session = connect(
             &url,
             HostId(Default::default()),
             &state,
+            &blobs,
             &[],
             &mut hardware,
             &mut backoff,
+            &mut shutdown_rx,
         );
-        timeout(limit, session).await.ok().map(|Err(e)| e)
+        let res = timeout(limit, session).await.ok().map(|Err(e)| e);
+        let _ = std::fs::remove_dir_all(&base);
+        res
     }
 
     #[tokio::test]

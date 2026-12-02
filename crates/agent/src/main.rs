@@ -1,7 +1,5 @@
-#[allow(dead_code)]
 mod blobs;
 mod hardware;
-#[allow(dead_code)]
 mod runner;
 mod session;
 mod state;
@@ -12,15 +10,19 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use protocol::{Engine, EngineInstall};
 
-use crate::state::StateDir;
+use crate::{blobs::BlobStore, state::StateDir};
 
 /// Reports this machine's hardware to a hosting-gpu coordinator.
 #[derive(Parser)]
 struct Args {
-    /// Where the agent keeps `host_id` and the `paused` flag.
+    /// Where the agent keeps `host_id`, the `paused` flag and task work dirs.
     /// Defaults to ~/.local/state/hosting-gpu-agent.
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
+    /// Where the agent caches downloaded input blobs.
+    /// Defaults to ~/.cache/hosting-gpu-agent.
+    #[arg(long, global = true)]
+    cache_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -85,7 +87,13 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Run {
             coordinator,
             engines,
-        } => session::run(coordinator, state, engines).await,
+        } => {
+            let cache_dir = match args.cache_dir {
+                Some(dir) => dir,
+                None => BlobStore::default_cache_dir()?,
+            };
+            session::run(coordinator, state, cache_dir, engines).await
+        }
         Cmd::Pause => state.set_paused(true),
         Cmd::Resume => state.set_paused(false),
     }
