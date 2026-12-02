@@ -88,7 +88,7 @@ cargo run -p hosting-gpu-agent -- run --coordinator ws://127.0.0.1:7420/api/agen
 ## Add a host
 
 A friend joins from a machine signed in to the tailnet as themselves. Do not tag host machines. Tailscale reports
-every tagged device under one shared identity, so the coordinator could not tell owners apart.
+every tagged device under one shared identity, so the coordinator refuses tagged devices.
 
 ```bash
 cargo install --path crates/agent
