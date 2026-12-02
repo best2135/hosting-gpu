@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { Engine } from "@/gen/Engine"
 import type { Host } from "@/gen/Host"
+import type { Telemetry } from "@/gen/Telemetry"
 import type { TelemetryRollup } from "@/gen/TelemetryRollup"
 import { setHostPaused, useJson } from "@/lib/api"
 import { formatAgo, formatBytes, formatMhz } from "@/lib/format"
@@ -251,8 +252,9 @@ function SpecRow({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function SpecPanel({ host }: { host: Host }) {
+function SpecPanel({ host, latest }: { host: Host; latest: Telemetry | undefined }) {
   const { spec } = host
+  const diskTotal = spec.disks.reduce((sum, disk) => sum + disk.total_bytes, 0)
   return (
     <div className="flex flex-col gap-4">
       <Section title="System">
@@ -289,6 +291,12 @@ function SpecPanel({ host }: { host: Host }) {
               </p>
             </div>
           ))}
+          {latest && spec.disks.length > 0 && (
+            <p className="pl-7 text-sm text-muted-foreground tabular">
+              {formatBytes(latest.disk_free_bytes)} free of {formatBytes(diskTotal)}
+              {spec.disks.length > 1 && " across all disks"}
+            </p>
+          )}
         </Panel>
       </Section>
 
@@ -378,7 +386,7 @@ function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: b
           </Section>
           <History host={host} />
         </div>
-        <SpecPanel host={host} />
+        <SpecPanel host={host} latest={offline ? undefined : entry.ring.at(-1)} />
       </div>
     </div>
   )
