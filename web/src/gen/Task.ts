@@ -18,4 +18,13 @@ attempt: number, max_attempts: number, host: HostId | null, gpu_index: number | 
 /**
  * Hosts whose engine failed this task. It is not retried on them.
  */
-failed_on: Array<HostId>, error: string | null, started_at: number | null, finished_at: number | null, };
+failed_on: Array<HostId>, error: string | null, started_at: number | null, finished_at: number | null, 
+/**
+ * Coordinator-relative URL for interactive sessions once ready (e.g. `/sessions/{task_id}/`).
+ * Never exposes raw host IPs/ports directly to browsers; coordinator proxies to the agent's upstream.
+ */
+endpoint_url: string | null, 
+/**
+ * If the host owner initiated a soft reclaim (60s grace), the UnixMs deadline before SIGKILL.
+ */
+reclaim_deadline_at: number | null, };

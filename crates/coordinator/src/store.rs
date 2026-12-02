@@ -241,6 +241,16 @@ impl Store {
         Ok(found.is_some())
     }
 
+    pub async fn session_task_exists(&self, id: TaskId) -> anyhow::Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks WHERE id = ? AND json_extract(record, '$.payload.engine') = 'session'",
+        )
+        .bind(id.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// Every stored host. Status is not stored, so these come back offline.
     pub async fn hosts(&self) -> anyhow::Result<Vec<Host>> {
         let rows = sqlx::query("SELECT id, owner, spec, last_seen FROM hosts")

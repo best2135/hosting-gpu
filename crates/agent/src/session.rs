@@ -108,6 +108,8 @@ fn is_whole_host(payload: &TaskPayload) -> bool {
         payload,
         TaskPayload::Command { whole_host: true, .. }
             | TaskPayload::Container { whole_host: true, .. }
+            | TaskPayload::Session { whole_host: true, .. }
+            | TaskPayload::Distributed { whole_host: true, .. }
     )
 }
 
@@ -220,6 +222,8 @@ async fn connect(
     let runner_env = RunnerEnv {
         engines: ordered_engines(&spec.engines, engines),
         gpu_count: spec.gpus.len(),
+        capabilities: spec.capabilities.clone(),
+        reclaim_grace: runner::DEFAULT_RECLAIM_GRACE,
     };
     let mut reported_paused = state.is_paused();
     send(
@@ -283,7 +287,7 @@ async fn session_loop(
                     "coordinator stopped answering"
                 );
                 if state.is_paused() {
-                    cancel_all(active, CancelReason::ReportCancelled);
+                    cancel_all(active, CancelReason::PauseReclaim);
                 }
                 // A stalled write would otherwise hold the loop here past the
                 // silence deadline, so the whole tick shares that deadline.
@@ -303,7 +307,7 @@ async fn session_loop(
                         info!(paused, "coordinator asked to change pause");
                         state.set_paused(paused)?;
                         if paused {
-                            cancel_all(active, CancelReason::ReportCancelled);
+                            cancel_all(active, CancelReason::PauseReclaim);
                         }
                         timeout(SILENCE_TIMEOUT, sync_paused(socket, state, reported_paused))
                             .await
@@ -434,7 +438,7 @@ fn handle_cancel(task_id: TaskId, attempt: u32, active: &ActiveTasks) {
     for task in active.values() {
         if task.task_id == task_id && task.attempt == attempt {
             info!(task = %task_id.0, attempt, "cancelling running task");
-            request_cancel(&task.cancel, CancelReason::ReportCancelled);
+            request_cancel(&task.cancel, CancelReason::ImmediateCancel);
             return;
         }
     }
@@ -447,14 +451,19 @@ fn cancel_all(active: &ActiveTasks, reason: CancelReason) {
     }
 }
 
+/// Sets the first cancel reason, and lets a user cancel or a disconnect cut
+/// short an owner pause that is still inside its soft-reclaim grace period.
 fn request_cancel(tx: &watch::Sender<Option<CancelReason>>, reason: CancelReason) {
-    tx.send_if_modified(|current| {
-        if current.is_none() {
+    tx.send_if_modified(|current| match current {
+        None => {
             *current = Some(reason);
             true
-        } else {
-            false
         }
+        Some(CancelReason::PauseReclaim) if reason != CancelReason::PauseReclaim => {
+            *current = Some(reason);
+            true
+        }
+        Some(_) => false,
     });
 }
 
@@ -691,5 +700,54 @@ mod tests {
         active.remove_if_match(0, t2, 1);
         assert_eq!(active.conflict_reason(0, false), None);
         assert_eq!(active.conflict_reason(1, false), None);
+    }
+
+    #[test]
+    fn a_cancel_or_disconnect_escalates_a_pause_reclaim_but_nothing_downgrades() {
+        let (tx, rx) = watch::channel(None);
+        request_cancel(&tx, CancelReason::PauseReclaim);
+        assert_eq!(*rx.borrow(), Some(CancelReason::PauseReclaim));
+        request_cancel(&tx, CancelReason::PauseReclaim);
+        assert_eq!(*rx.borrow(), Some(CancelReason::PauseReclaim));
+        request_cancel(&tx, CancelReason::ImmediateCancel);
+        assert_eq!(*rx.borrow(), Some(CancelReason::ImmediateCancel));
+        request_cancel(&tx, CancelReason::PauseReclaim);
+        request_cancel(&tx, CancelReason::Disconnect);
+        assert_eq!(*rx.borrow(), Some(CancelReason::ImmediateCancel));
+
+        let (tx, rx) = watch::channel(None);
+        request_cancel(&tx, CancelReason::PauseReclaim);
+        request_cancel(&tx, CancelReason::Disconnect);
+        assert_eq!(*rx.borrow(), Some(CancelReason::Disconnect));
+    }
+
+    #[test]
+    fn session_and_distributed_whole_host_payloads_claim_the_whole_host() {
+        let dist = TaskPayload::Distributed {
+            image: "img".into(),
+            command: vec![],
+            env: vec![],
+            node_rank: 0,
+            world_size: 2,
+            master_addr: "100.64.0.1".into(),
+            master_port: 29500,
+            use_gpu: true,
+            whole_host: true,
+        };
+        assert!(is_whole_host(&dist));
+        let session = TaskPayload::Session {
+            runtime: protocol::SessionRuntime::Jupyter,
+            image: "img".into(),
+            command: vec![],
+            env: vec![],
+            port: 8888,
+            persist_workspace: true,
+            owner: UserLogin("alice".into()),
+            base_path: "/sessions/x".into(),
+            auth_token: "t".into(),
+            use_gpu: true,
+            whole_host: false,
+        };
+        assert!(!is_whole_host(&session));
     }
 }

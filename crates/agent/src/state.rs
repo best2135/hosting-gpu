@@ -1,4 +1,5 @@
-//! Files the agent keeps between runs: its `host_id` and the `paused` flag.
+//! Files the agent keeps between runs: its `host_id`, the `paused` flag, and
+//! per-user session workspaces.
 
 use std::{
     fs, io,
@@ -48,6 +49,11 @@ impl StateDir {
             .join(format!("{}-{attempt}", task_id.0))
     }
 
+    /// Persistent `/workspace` for `owner`'s interactive sessions on this host.
+    pub fn workspace_dir(&self, owner: &str) -> PathBuf {
+        self.0.join("workspaces").join(sanitize_owner(owner))
+    }
+
     fn paused_path(&self) -> PathBuf {
         self.0.join("paused")
     }
@@ -68,6 +74,24 @@ impl StateDir {
         };
         result.with_context(|| format!("updating {}", path.display()))
     }
+}
+
+/// A single path component made of `[A-Za-z0-9._-]`. Never empty, `.` or `..`.
+pub fn sanitize_owner(owner: &str) -> String {
+    let clean: String = owner
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.chars().all(|c| c == '.') {
+        return "_unknown".into();
+    }
+    clean
 }
 
 /// Puts a complete file with `contents` at `path` unless one is already there.
@@ -152,6 +176,22 @@ mod tests {
 
         assert!(state.set_paused(true).is_err());
         assert!(state.set_paused(false).is_ok());
+    }
+
+    #[test]
+    fn owner_logins_become_one_safe_path_component() {
+        assert_eq!(sanitize_owner("alice@github"), "alice_github");
+        assert_eq!(sanitize_owner("bob.smith-2_x"), "bob.smith-2_x");
+        assert_eq!(sanitize_owner("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(sanitize_owner("a b/c\\d\0"), "a_b_c_d_");
+        assert_eq!(sanitize_owner("zoë"), "zo_");
+        assert_eq!(sanitize_owner(""), "_unknown");
+        assert_eq!(sanitize_owner("."), "_unknown");
+        assert_eq!(sanitize_owner(".."), "_unknown");
+
+        let state = StateDir::new(temp_dir("workspace")).unwrap();
+        let dir = state.workspace_dir("../alice@github");
+        assert_eq!(dir, state.0.join("workspaces").join(".._alice_github"));
     }
 
     fn state_files(dir: &Path) -> Vec<String> {

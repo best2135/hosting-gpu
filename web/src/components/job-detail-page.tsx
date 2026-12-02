@@ -5,14 +5,22 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Clock,
+  Cpu,
   Download,
+  ExternalLink,
   FileImage,
   FileText,
   Film,
+  Globe,
+  HardDrive,
   LoaderCircle,
   Maximize2,
+  Network,
   RotateCcw,
   SearchX,
+  Server,
+  Square,
   Terminal,
   TriangleAlert,
   X,
@@ -24,10 +32,12 @@ import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { JobStatusBadge, TaskStatusBadge } from "@/components/job-status-badge"
+import { ReclaimCountdownBanner } from "@/components/reclaim-banner"
 import { WorkloadBadge } from "@/components/workload-badge"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import type { Artifact } from "@/gen/Artifact"
+import type { Host } from "@/gen/Host"
 import type { HostId } from "@/gen/HostId"
 import type { Job } from "@/gen/Job"
 import type { JobDetail } from "@/gen/JobDetail"
@@ -46,12 +56,16 @@ import { sampleJobDetail } from "@/lib/samples"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
 import {
+  earliestReclaimDeadline,
   jobProgress,
   jobSpecDetailParts,
+  sessionGpuDescription,
+  sessionRuntimeLabel,
   taskHasFrames,
   taskPayloadLabel,
   taskProgressPct,
   taskProgressText,
+  taskReservesWholeHost,
 } from "@/lib/workloads"
 
 const MAX_INLINE_TEXT_CHARS = 120_000
@@ -100,10 +114,11 @@ function defaultTaskId(tasks: readonly Task[]): TaskId | null {
   )
 }
 
-function CancelJobControl({ job }: { job: Job }) {
+function CancelJobControl({ job, label }: { job: Job; label?: string }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const active = isJobActive(job.status)
+  const isSession = job.spec.engine === "session"
 
   if (pending && !active) {
     setPending(false)
@@ -125,10 +140,12 @@ function CancelJobControl({ job }: { job: Job }) {
       <Button variant="destructive" onClick={onCancel} disabled={pending} focusableWhenDisabled>
         {pending ? (
           <LoaderCircle data-icon="inline-start" className="animate-spin motion-reduce:animate-none" />
+        ) : isSession ? (
+          <Square data-icon="inline-start" />
         ) : (
           <XCircle data-icon="inline-start" />
         )}
-        {pending ? "Cancelling…" : "Cancel job"}
+        {pending ? (isSession ? "Stopping…" : "Cancelling…") : (label ?? (isSession ? "Stop Session" : "Cancel job"))}
       </Button>
       {error && (
         <p role="alert" className="flex items-center gap-1 text-xs text-destructive">
@@ -137,6 +154,278 @@ function CancelJobControl({ job }: { job: Job }) {
         </p>
       )}
     </div>
+  )
+}
+
+function SessionElapsed({ startedAt }: { startedAt: number }) {
+  const now = useNow(1_000)
+  return <span className="tabular">{formatDuration(Math.max(0, now - startedAt))}</span>
+}
+
+function SessionControlPanel({
+  job,
+  task,
+  host,
+  hostLabel,
+  canCancel,
+}: {
+  job: Job
+  task: Task | undefined
+  host: Host | undefined
+  hostLabel: (id: HostId) => string
+  canCancel: boolean
+}) {
+  if (job.spec.engine !== "session") return null
+  const active = isJobActive(job.status)
+  const ready = task?.endpoint_url != null
+  const runtimeLabel = sessionRuntimeLabel(job.spec.runtime)
+  const gpuInfo = task ? sessionGpuDescription(task, host) : job.spec.use_gpu ? "GPU" : "CPU only"
+
+  return (
+    <section
+      aria-label="Interactive Session"
+      className={cn(
+        "flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-inset sm:p-5",
+        task?.reclaim_deadline_at != null
+          ? "ring-amber-500/45"
+          : ready
+            ? "ring-teal-500/35"
+            : "ring-foreground/10",
+      )}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/12 px-2.5 py-0.5 text-xs font-semibold text-teal-700 ring-1 ring-teal-500/25 ring-inset dark:text-teal-300">
+              <Globe aria-hidden className="size-3.5" />
+              {runtimeLabel}
+            </span>
+            <span className="rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+              {job.spec.image}:{job.spec.port}
+            </span>
+            {job.spec.persist_workspace && (
+              <span className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                <HardDrive aria-hidden className="size-3" />
+                Persistent /workspace
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <Server aria-hidden className="size-3.5 shrink-0" />
+              {task?.host ? (
+                <Link to={`/hosts/${task.host}`} className="font-medium text-foreground underline-offset-2 hover:underline">
+                  {hostLabel(task.host)}
+                </Link>
+              ) : (
+                <span>Waiting for host…</span>
+              )}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Cpu aria-hidden className="size-3.5 shrink-0" />
+              <span>{gpuInfo}</span>
+            </span>
+            {active && task?.started_at != null && (
+              <span className="inline-flex items-center gap-1.5">
+                <Clock aria-hidden className="size-3.5 shrink-0" />
+                Running <SessionElapsed startedAt={task.started_at} />
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {ready && task?.endpoint_url ? (
+            <a
+              href={task.endpoint_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={buttonVariants({ size: "default" })}
+            >
+              <ExternalLink data-icon="inline-start" />
+              Open Session
+            </a>
+          ) : active ? (
+            <Button type="button" variant="secondary" disabled focusableWhenDisabled>
+              <LoaderCircle data-icon="inline-start" className="animate-spin motion-reduce:animate-none" />
+              Starting container…
+            </Button>
+          ) : null}
+          {canCancel && active && <CancelJobControl job={job} label="Stop Session" />}
+        </div>
+      </div>
+
+      {task?.reclaim_deadline_at != null && (
+        <ReclaimCountdownBanner
+          deadlineAt={task.reclaim_deadline_at}
+          hostLabel={task.host ? hostLabel(task.host) : undefined}
+        />
+      )}
+    </section>
+  )
+}
+
+function distributedGpuSummary(task: Task, host: Host | undefined): string {
+  if (task.payload.engine !== "distributed") return "—"
+  if (!task.payload.use_gpu) return "CPU only"
+  if (task.payload.whole_host) {
+    const count = host?.spec.gpus.length ?? 0
+    if (count > 1) return `All ${count} GPUs (${host?.spec.gpus[0]?.name ?? "GPU"})`
+    if (count === 1) return host?.spec.gpus[0]?.name ?? "1 GPU"
+    return "All GPUs"
+  }
+  if (task.gpu_index != null) {
+    const gpu = host?.spec.gpus.find((g) => g.index === task.gpu_index)
+    return gpu ? `GPU ${task.gpu_index} · ${gpu.name}` : `GPU ${task.gpu_index}`
+  }
+  return "GPU"
+}
+
+function DistributedGangSection({
+  job,
+  tasks,
+  selectedTaskId,
+  onSelect,
+  hostLabel,
+  getHost,
+}: {
+  job: Job
+  tasks: readonly Task[]
+  selectedTaskId: TaskId | null
+  onSelect: (id: TaskId) => void
+  hostLabel: (id: HostId) => string
+  getHost: (id: HostId) => Host | undefined
+}) {
+  if (job.spec.engine !== "distributed") return null
+
+  const rankTasks = [...tasks]
+    .filter((t): t is Task & { payload: Extract<Task["payload"], { engine: "distributed" }> } => t.payload.engine === "distributed")
+    .sort((a, b) => a.payload.node_rank - b.payload.node_rank)
+
+  const masterTask = rankTasks.find((t) => t.payload.node_rank === 0) ?? rankTasks[0]
+  const masterAddr = masterTask?.payload.master_addr?.trim() || ""
+  const masterPort = masterTask?.payload.master_port ?? job.spec.master_port
+  const worldSize = masterTask?.payload.world_size ?? job.spec.nodes
+  const rendezvous = masterAddr ? `${masterAddr}:${masterPort}` : `Pending gang placement (:${masterPort})`
+
+  return (
+    <Section
+      title={`Distributed Gang (${worldSize} ${worldSize === 1 ? "node" : "nodes"})`}
+      action={
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5 rounded-md bg-muted/60 px-2 py-1 font-mono text-[11px] text-foreground ring-1 ring-border ring-inset">
+            <Network aria-hidden className="size-3.5 text-fuchsia-500" />
+            MASTER_ADDR:MASTER_PORT = {rendezvous}
+          </span>
+          <span className="rounded-md bg-muted/60 px-2 py-1 font-mono text-[11px] ring-1 ring-border ring-inset tabular">
+            WORLD_SIZE = {worldSize}
+          </span>
+        </div>
+      }
+    >
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {rankTasks.map((task) => {
+          const rank = task.payload.node_rank
+          const isMaster = rank === 0
+          const selected = task.id === selectedTaskId
+          const host = task.host ? getHost(task.host) : undefined
+          const pct = taskProgressPct(task)
+          const progressText = taskProgressText(task)
+
+          return (
+            <div
+              key={task.id}
+              role="button"
+              tabIndex={0}
+              aria-pressed={selected}
+              onClick={() => onSelect(task.id)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault()
+                  onSelect(task.id)
+                }
+              }}
+              className={cn(
+                "flex cursor-pointer flex-col gap-2.5 rounded-xl bg-card p-3.5 text-left ring-1 transition-all outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                selected
+                  ? "bg-brand/6 ring-brand/60"
+                  : isMaster
+                    ? "ring-fuchsia-500/30 hover:ring-fuchsia-500/50"
+                    : "ring-foreground/10 hover:ring-foreground/25",
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold tracking-tight">
+                    {isMaster ? "Rank 0 (Master)" : `Rank ${rank}`}
+                  </span>
+                  {isMaster && (
+                    <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-fuchsia-700 dark:text-fuchsia-300">
+                      Master
+                    </span>
+                  )}
+                </div>
+                <TaskStatusBadge status={task.status} className="h-5 px-2 text-[11px]" />
+              </div>
+
+              <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                <div className="flex items-center gap-1.5">
+                  <Server aria-hidden className="size-3.5 shrink-0" />
+                  {task.host ? (
+                    <Link
+                      to={`/hosts/${task.host}`}
+                      onClick={(event) => event.stopPropagation()}
+                      className="truncate font-medium text-foreground underline-offset-2 hover:underline"
+                    >
+                      {hostLabel(task.host)}
+                    </Link>
+                  ) : (
+                    <span>Unassigned (waiting for gang)</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Cpu aria-hidden className="size-3.5 shrink-0" />
+                  <span className="truncate">{distributedGpuSummary(task, host)}</span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 pt-0.5">
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-[width] duration-300",
+                      task.status === "succeeded"
+                        ? "bg-status-idle"
+                        : task.status === "failed"
+                          ? "bg-destructive"
+                          : task.status === "cancelled"
+                            ? "bg-muted-foreground"
+                            : "bg-brand",
+                    )}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <span className="text-[11px] font-medium text-muted-foreground tabular">{progressText}</span>
+              </div>
+
+              {task.reclaim_deadline_at != null && (
+                <ReclaimCountdownBanner
+                  deadlineAt={task.reclaim_deadline_at}
+                  hostLabel={task.host ? hostLabel(task.host) : undefined}
+                />
+              )}
+
+              {task.error && (
+                <p className="truncate text-[11px] text-destructive" title={task.error}>
+                  {task.error}
+                </p>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </Section>
   )
 }
 
@@ -174,9 +463,7 @@ function TaskTable({
               const pct = taskProgressPct(task)
               const progressText = taskProgressText(task)
               const failedHosts = task.failed_on.map(hostLabel)
-              const wholeHost =
-                (task.payload.engine === "command" || task.payload.engine === "container") &&
-                task.payload.whole_host
+              const wholeHost = taskReservesWholeHost(task.payload)
 
               return (
                 <tr
@@ -207,7 +494,26 @@ function TaskTable({
                     {taskPayloadLabel(task.payload)}
                   </td>
                   <td className="px-3 py-2.5 whitespace-nowrap">
-                    <TaskStatusBadge status={task.status} className="h-5 px-2 text-[11px]" />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <TaskStatusBadge status={task.status} className="h-5 px-2 text-[11px]" />
+                      {task.endpoint_url && (
+                        <a
+                          href={task.endpoint_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(event) => event.stopPropagation()}
+                          className="inline-flex items-center gap-1 rounded bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 ring-1 ring-teal-500/25 ring-inset hover:bg-teal-500/20 dark:text-teal-300"
+                        >
+                          <ExternalLink aria-hidden className="size-2.5" />
+                          Open
+                        </a>
+                      )}
+                      {task.reclaim_deadline_at != null && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 ring-1 ring-amber-500/35 ring-inset dark:text-amber-200">
+                          Reclaiming
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="px-3 py-2.5 whitespace-nowrap">
                     {task.host ? (
@@ -793,10 +1099,12 @@ function JobDetailContent({
   detail,
   canCancel,
   hostLabel,
+  getHost,
 }: {
   detail: JobDetail
   canCancel: boolean
   hostLabel: (id: HostId) => string
+  getHost: (id: HostId) => Host | undefined
 }) {
   const { job, tasks, artifacts } = detail
   const [selectedId, setSelectedId] = useState<TaskId | null>(null)
@@ -807,9 +1115,26 @@ function JobDetailContent({
   const progress = useMemo(() => jobProgress(job, tasks), [job, tasks])
   const detailParts = useMemo(() => jobSpecDetailParts(job.spec), [job.spec])
   const duration = job.finished_at != null ? formatDuration(job.finished_at - job.created_at) : null
+  const reclaimDeadline = useMemo(() => earliestReclaimDeadline(tasks), [tasks])
+  const reclaimingTask = useMemo(
+    () => tasks.find((t) => t.reclaim_deadline_at != null && t.reclaim_deadline_at === reclaimDeadline),
+    [tasks, reclaimDeadline],
+  )
+  const sessionTask = useMemo(
+    () => (job.spec.engine === "session" ? tasks.find((t) => t.payload.engine === "session") : undefined),
+    [job.spec.engine, tasks],
+  )
 
   return (
     <div className="flex flex-col gap-6">
+      {/* Top-level Soft-Reclaim Countdown Banner (shown for any workload with an active reclaim deadline) */}
+      {reclaimDeadline != null && job.spec.engine !== "session" && (
+        <ReclaimCountdownBanner
+          deadlineAt={reclaimDeadline}
+          hostLabel={reclaimingTask?.host ? hostLabel(reclaimingTask.host) : undefined}
+        />
+      )}
+
       {/* Header */}
       <div className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -849,7 +1174,7 @@ function JobDetailContent({
                 Download all
               </a>
             )}
-            {canCancel && <CancelJobControl job={job} />}
+            {canCancel && job.spec.engine !== "session" && <CancelJobControl job={job} />}
           </div>
         </div>
 
@@ -870,7 +1195,9 @@ function JobDetailContent({
           <span className="text-xs font-medium text-muted-foreground tabular">
             {job.frames_total > 0
               ? `${progress.label} · ${job.tasks_succeeded} / ${job.tasks_total} tasks succeeded`
-              : `${progress.label} succeeded`}
+              : job.spec.engine === "session"
+                ? progress.label
+                : `${progress.label} succeeded`}
           </span>
           <span className="ml-auto text-xs font-semibold tabular">{progress.pct}%</span>
         </Progress>
@@ -885,6 +1212,29 @@ function JobDetailContent({
           </div>
         )}
       </div>
+
+      {/* Interactive Session controls */}
+      {job.spec.engine === "session" && (
+        <SessionControlPanel
+          job={job}
+          task={sessionTask}
+          host={sessionTask?.host ? getHost(sessionTask.host) : undefined}
+          hostLabel={hostLabel}
+          canCancel={canCancel}
+        />
+      )}
+
+      {/* Distributed Gang topology & per-rank cards */}
+      {job.spec.engine === "distributed" && (
+        <DistributedGangSection
+          job={job}
+          tasks={tasks}
+          selectedTaskId={effectiveSelectedId}
+          onSelect={setSelectedId}
+          hostLabel={hostLabel}
+          getHost={getHost}
+        />
+      )}
 
       {/* Tasks */}
       <Section
@@ -1015,6 +1365,10 @@ export function JobDetailPage() {
     (hostId: HostId) => hosts?.get(hostId)?.host.spec.hostname ?? hostId.slice(0, 8),
     [hosts],
   )
+  const getHost = useCallback(
+    (hostId: HostId) => hosts?.get(hostId)?.host,
+    [hosts],
+  )
 
   return (
     <div className="flex flex-col gap-4">
@@ -1047,6 +1401,7 @@ export function JobDetailPage() {
               detail={detail}
               canCancel={me.status === "ok" && me.data.login === detail.job.submitter}
               hostLabel={hostLabel}
+              getHost={getHost}
             />
           )}
         </Skeleton>

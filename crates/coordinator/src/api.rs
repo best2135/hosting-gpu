@@ -1,11 +1,15 @@
 //! HTTP and WebSocket routes under `/api`.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Extension, Json, Router,
     extract::{
-        FromRef, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, FromRef, Path, Query, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, Utf8Bytes, WebSocket},
     },
     http::{
@@ -226,16 +230,17 @@ async fn task_log(
 async fn agent_socket(
     State(hub): State<Hub>,
     Extension(me): Extension<Me>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if headers.contains_key(ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    capped(ws).on_upgrade(move |socket| agent_session(hub, me, socket))
+    capped(ws).on_upgrade(move |socket| agent_session(hub, me, peer.ip(), socket))
 }
 
-async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
+async fn agent_session(hub: Hub, me: Me, peer_ip: IpAddr, mut socket: WebSocket) {
     let hello = match tokio::time::timeout(Duration::from_secs(10), next_agent_message(&mut socket))
         .await
     {
@@ -248,6 +253,7 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
             host_id,
             spec,
             paused,
+            peer_ip,
         },
         _ => return close(socket, "expected hello").await,
     };
@@ -300,6 +306,10 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
                     hub.task(conn, task_id, attempt, TaskUpdate::Progress { frames_done, frame_progress }).await,
                 Some(AgentMessage::TaskLog { task_id, attempt, lines }) =>
                     hub.task(conn, task_id, attempt, TaskUpdate::Log(lines)).await,
+                Some(AgentMessage::TaskEndpoint { task_id, attempt, upstream_url }) =>
+                    hub.task(conn, task_id, attempt, TaskUpdate::Endpoint(upstream_url)).await,
+                Some(AgentMessage::TaskReclaiming { task_id, attempt, deadline_at }) =>
+                    hub.task(conn, task_id, attempt, TaskUpdate::Reclaiming(deadline_at)).await,
                 Some(AgentMessage::TaskFinished { task_id, attempt, outcome }) =>
                     hub.task(conn, task_id, attempt, TaskUpdate::Finished(outcome)).await,
                 None => break,
@@ -436,7 +446,14 @@ mod tests {
         let app = Router::new().nest("/api", routes(hub, origins, files).layer(Extension(me)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
         format!("127.0.0.1:{}", addr.port())
     }
 

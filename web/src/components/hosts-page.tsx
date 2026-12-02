@@ -2,6 +2,7 @@ import { Check, Copy, PlugZap } from "lucide-react"
 import { Fragment, useMemo, useRef, useState } from "react"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
+import { ActiveSessionsSection } from "@/components/active-sessions"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { HostCard } from "@/components/host-card"
 import { Button } from "@/components/ui/button"
@@ -50,6 +51,7 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
   const { silent, jobs } = useDashboard()
   return (
     <div className="flex flex-col gap-5">
+      <ActiveSessionsSection />
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Hosts</h1>
         <Summary entries={entries} />

@@ -11,14 +11,20 @@ import {
 } from "../src/lib/frames.ts"
 import {
   compareCudaVersion,
+  earliestReclaimDeadline,
+  formatReclaimCountdown,
   hostCapabilityPills,
   hostMatchesWorkload,
   jobProgress,
   jobSpecDetailParts,
   jobSpecSummaryParts,
   parseShellArgs,
+  reclaimRemainingSeconds,
+  sessionRuntimeLabel,
   taskPayloadLabel,
   taskProgressPct,
+  taskProgressText,
+  taskReservesWholeHost,
 } from "../src/lib/workloads.ts"
 import { host as baseHost } from "./fixtures.ts"
 
@@ -147,6 +153,8 @@ test("jobProgress handles 0-frame jobs using tasks_succeeded and running frame_p
     error: null,
     started_at: 0,
     finished_at: null,
+    endpoint_url: null,
+    reclaim_deadline_at: null,
   }
 
   const progress = jobProgress(job, [runningTask])
@@ -233,4 +241,236 @@ test("jobSpecSummaryParts and jobSpecDetailParts format MP4 FPS/CRF and Unity no
   const unityNoGfxSpec: JobSpec = { ...unityGpuSpec, no_graphics: true }
   assert.ok(jobSpecSummaryParts(unityNoGfxSpec).includes("No graphics"))
   assert.ok(jobSpecDetailParts(unityNoGfxSpec).includes("No graphics (-nographics)"))
+})
+
+test("hostMatchesWorkload handles Phase 4 session and distributed constraints", () => {
+  const dockerGpuHost = makeHost({
+    gpus: [
+      { index: 0, uuid: "g0", name: "RTX 4090", vendor: "nvidia", vram_bytes: 24 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 450 },
+      { index: 1, uuid: "g1", name: "RTX 3080", vendor: "nvidia", vram_bytes: 10 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 320 },
+    ],
+    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: "100.64.0.10" },
+  })
+  const dockerCpuHost = makeHost({
+    gpus: [],
+    capabilities: { docker: true, docker_gpu: false, ffmpeg: false, python: "3.12.3", tailscale_ip: "100.64.0.11" },
+  })
+  const noDockerHost = makeHost({
+    gpus: [
+      { index: 0, uuid: "g0", name: "RTX 4090", vendor: "nvidia", vram_bytes: 24 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 450 },
+    ],
+    capabilities: { docker: false, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null },
+  })
+
+  // Session matching
+  assert.equal(
+    hostMatchesWorkload(dockerGpuHost, { engine: "session", useGpu: true, minVramBytes: 16 * GiB, minCuda: "12.0", wholeHost: false }),
+    true,
+  )
+  assert.equal(
+    hostMatchesWorkload(dockerGpuHost, { engine: "session", useGpu: true, minVramBytes: 16 * GiB, minCuda: "12.0", wholeHost: true }),
+    false,
+  )
+  assert.equal(
+    hostMatchesWorkload(noDockerHost, { engine: "session", useGpu: true, minVramBytes: 0, minCuda: null, wholeHost: false }),
+    false,
+  )
+  assert.equal(
+    hostMatchesWorkload(dockerCpuHost, { engine: "session", useGpu: true, minVramBytes: 0, minCuda: null, wholeHost: false }),
+    false,
+  )
+  assert.equal(
+    hostMatchesWorkload(dockerCpuHost, { engine: "session", useGpu: false, minVramBytes: 0, minCuda: null, wholeHost: false }),
+    true,
+  )
+
+  // Distributed matching
+  assert.equal(
+    hostMatchesWorkload(dockerGpuHost, { engine: "distributed", useGpu: true, minVramBytes: 8 * GiB, minCuda: "12.0", wholeHost: true }),
+    true,
+  )
+  assert.equal(
+    hostMatchesWorkload(dockerGpuHost, { engine: "distributed", useGpu: true, minVramBytes: 16 * GiB, minCuda: "12.0", wholeHost: true }),
+    false,
+  )
+  assert.equal(
+    hostMatchesWorkload(dockerCpuHost, { engine: "distributed", useGpu: false, minVramBytes: 0, minCuda: null, wholeHost: false }),
+    true,
+  )
+  assert.equal(
+    hostMatchesWorkload(noDockerHost, { engine: "distributed", useGpu: false, minVramBytes: 0, minCuda: null, wholeHost: false }),
+    false,
+  )
+})
+
+test("session & distributed summary, detail, payload labels, and whole-host helpers", () => {
+  assert.equal(sessionRuntimeLabel("jupyter"), "JupyterLab")
+  assert.equal(sessionRuntimeLabel("comfy_ui"), "ComfyUI")
+  assert.equal(sessionRuntimeLabel("vllm"), "vLLM")
+  assert.equal(sessionRuntimeLabel("custom"), "Custom Web")
+
+  const sessionSpec: JobSpec = {
+    engine: "session",
+    runtime: "comfy_ui",
+    image: "comfyanonymous/comfyui:latest",
+    command: [],
+    env: [],
+    port: 8188,
+    persist_workspace: true,
+    use_gpu: true,
+    min_vram_bytes: 12 * GiB,
+    min_cuda: "12.0",
+    whole_host: false,
+  }
+  const sessionSummary = jobSpecSummaryParts(sessionSpec)
+  assert.ok(sessionSummary.includes("ComfyUI"))
+  assert.ok(sessionSummary.includes(":8188"))
+  assert.ok(sessionSummary.includes("/workspace"))
+  assert.ok(sessionSummary.includes("≥12 GiB VRAM"))
+  assert.ok(sessionSummary.includes("CUDA ≥12.0"))
+
+  const sessionDetail = jobSpecDetailParts(sessionSpec)
+  assert.ok(sessionDetail.includes("Port 8188"))
+  assert.ok(sessionDetail.includes("Persistent /workspace"))
+
+  const distSpec: JobSpec = {
+    engine: "distributed",
+    image: "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+    command: ["torchrun"],
+    env: [],
+    nodes: 4,
+    master_port: 29500,
+    use_gpu: true,
+    min_vram_bytes: 16 * GiB,
+    min_cuda: "12.4",
+    whole_host: true,
+  }
+  const distSummary = jobSpecSummaryParts(distSpec)
+  assert.ok(distSummary.includes("4 nodes"))
+  assert.ok(distSummary.includes("whole host"))
+  const distDetail = jobSpecDetailParts(distSpec)
+  assert.ok(distDetail.includes("4 nodes (gang)"))
+  assert.ok(distDetail.includes("Master port 29500"))
+  assert.ok(distDetail.includes("Whole host (all GPUs)"))
+
+  const sessionPayload: Task["payload"] = {
+    engine: "session",
+    runtime: "vllm",
+    image: "vllm/vllm-openai:latest",
+    command: [],
+    env: [],
+    port: 8000,
+    persist_workspace: true,
+    owner: "me@dev",
+    base_path: "/sessions/t1",
+    auth_token: "abc",
+    use_gpu: true,
+    whole_host: true,
+  }
+  assert.equal(taskPayloadLabel(sessionPayload), "vLLM :8000")
+  assert.equal(taskReservesWholeHost(sessionPayload), true)
+
+  const rank0Payload: Task["payload"] = {
+    engine: "distributed",
+    image: distSpec.image,
+    command: distSpec.command,
+    env: [],
+    node_rank: 0,
+    world_size: 4,
+    master_addr: "100.64.0.10",
+    master_port: 29500,
+    use_gpu: true,
+    whole_host: true,
+  }
+  const rank2Payload: Task["payload"] = { ...rank0Payload, node_rank: 2 }
+  assert.equal(taskPayloadLabel(rank0Payload), "Rank 0/4 (Master)")
+  assert.equal(taskPayloadLabel(rank2Payload), "Rank 2/4")
+  assert.equal(taskReservesWholeHost(rank0Payload), true)
+
+  const sessionJob: Job = {
+    id: "j-sess",
+    name: "vLLM",
+    submitter: "me@dev",
+    spec: sessionSpec,
+    target_hosts: [],
+    status: "running",
+    tasks_total: 1,
+    tasks_succeeded: 0,
+    frames_total: 0,
+    frames_done: 0,
+    error: null,
+    created_at: 0,
+    finished_at: null,
+  }
+  const startingSessionTask: Task = {
+    id: "t-sess",
+    job_id: "j-sess",
+    index: 0,
+    payload: sessionPayload,
+    status: "running",
+    attempt: 1,
+    max_attempts: 1,
+    host: "h1",
+    gpu_index: 0,
+    frames_done: 0,
+    frame_progress: null,
+    failed_on: [],
+    error: null,
+    started_at: 1_000,
+    finished_at: null,
+    endpoint_url: null,
+    reclaim_deadline_at: null,
+  }
+  assert.equal(taskProgressText(startingSessionTask), "Starting…")
+  assert.equal(jobProgress(sessionJob, [startingSessionTask]).label, "Starting container…")
+
+  const readySessionTask: Task = { ...startingSessionTask, endpoint_url: "/sessions/t-sess/" }
+  assert.equal(taskProgressText(readySessionTask), "Ready")
+  assert.equal(jobProgress(sessionJob, [readySessionTask]).label, "Session ready")
+
+  const reclaimingSessionTask: Task = { ...readySessionTask, reclaim_deadline_at: 61_000 }
+  assert.equal(taskProgressText(reclaimingSessionTask), "Reclaiming")
+  assert.equal(jobProgress(sessionJob, [reclaimingSessionTask]).label, "Reclaiming GPU")
+})
+
+test("reclaim countdown helpers calculate remaining seconds and format banner text", () => {
+  assert.equal(reclaimRemainingSeconds(null, 10_000), null)
+  assert.equal(reclaimRemainingSeconds(undefined, 10_000), null)
+  assert.equal(reclaimRemainingSeconds(52_400, 10_000), 43)
+  assert.equal(reclaimRemainingSeconds(10_000, 10_000), 0)
+  assert.equal(reclaimRemainingSeconds(5_000, 10_000), 0)
+
+  assert.equal(
+    formatReclaimCountdown(52_000, 10_000),
+    "Host owner is reclaiming GPU in 42s — save your work to /workspace!",
+  )
+  assert.equal(
+    formatReclaimCountdown(8_000, 10_000),
+    "Host owner is reclaiming GPU in 0s — save your work to /workspace!",
+  )
+
+  const makeReclaimTask = (id: string, deadline: number | null): Task => ({
+    id,
+    job_id: "j1",
+    index: 0,
+    payload: { engine: "command", script: "echo", env: [], task_index: 0, task_count: 1, whole_host: false },
+    status: "running",
+    attempt: 1,
+    max_attempts: 1,
+    host: "h1",
+    gpu_index: 0,
+    frames_done: 0,
+    frame_progress: null,
+    failed_on: [],
+    error: null,
+    started_at: 0,
+    finished_at: null,
+    endpoint_url: null,
+    reclaim_deadline_at: deadline,
+  })
+  assert.equal(earliestReclaimDeadline([makeReclaimTask("t1", null)]), null)
+  assert.equal(
+    earliestReclaimDeadline([makeReclaimTask("t1", 90_000), makeReclaimTask("t2", 45_000), makeReclaimTask("t3", null)]),
+    45_000,
+  )
 })
