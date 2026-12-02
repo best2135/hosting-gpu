@@ -317,10 +317,33 @@ async function readPaused(request: IncomingMessage): Promise<boolean | undefined
   }
 }
 
+/**
+ * Dev-only stall: `kill -USR2 <pid>` toggles it. While stalled, browser sockets stay open but
+ * receive nothing, not even a new connection's snapshot, as a hung coordinator or proxy would.
+ */
+let stalled = false
+const awaitingSnapshot = new Set<WebSocket>()
+
+function sendSnapshot(client: WebSocket) {
+  const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent() }
+  client.send(JSON.stringify(snapshot))
+}
+
+process.on("SIGUSR2", () => {
+  stalled = !stalled
+  console.log(stalled ? "Stalled: browser sockets get no frames (SIGUSR2 resumes)" : "Resumed browser frames")
+  if (stalled) return
+  for (const client of awaitingSnapshot) {
+    if (client.readyState === WebSocket.OPEN) sendSnapshot(client)
+  }
+  awaitingSnapshot.clear()
+})
+
 function broadcast(event: BrowserEvent) {
+  if (stalled) return
   const frame = JSON.stringify(event)
   for (const socket of events.clients) {
-    if (socket.readyState === WebSocket.OPEN) socket.send(frame)
+    if (socket.readyState === WebSocket.OPEN && !awaitingSnapshot.has(socket)) socket.send(frame)
   }
 }
 
@@ -378,10 +401,13 @@ server.on("upgrade", (request, socket, head) => {
 
   events.handleUpgrade(request, socket, head, (client) => {
     console.log("WS /api/events connected")
-    client.on("close", () => console.log("WS /api/events disconnected"))
+    client.on("close", () => {
+      awaitingSnapshot.delete(client)
+      console.log("WS /api/events disconnected")
+    })
     client.on("error", () => client.terminate())
-    const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent() }
-    client.send(JSON.stringify(snapshot))
+    if (stalled) awaitingSnapshot.add(client)
+    else sendSnapshot(client)
   })
 })
 

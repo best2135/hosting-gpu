@@ -46,6 +46,7 @@ function Summary({ entries }: { entries: HostEntry[] }) {
 }
 
 function HostGrid({ entries }: { entries: HostEntry[] }) {
+  const { silent } = useDashboard()
   return (
     <div className="flex flex-col gap-5">
       <div>
@@ -54,7 +55,7 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
         {entries.map((entry) => (
-          <HostCard key={entry.host.id} entry={entry} />
+          <HostCard key={entry.host.id} entry={entry} silent={silent.has(entry.host.id)} />
         ))}
       </div>
     </div>

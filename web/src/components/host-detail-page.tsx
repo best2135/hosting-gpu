@@ -5,6 +5,7 @@ import { Skeleton } from "skullet/react"
 import { useDashboard } from "@/app/dashboard-context"
 import { MetricChart } from "@/components/charts/metric-chart"
 import { CoordinatorError } from "@/components/coordinator-error"
+import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -71,7 +72,7 @@ function PauseControl({ host }: { host: Host }) {
   )
 }
 
-function LiveMetric({ metric, entry, offline }: { metric: Metric; entry: HostEntry; offline: boolean }) {
+function LiveMetric({ metric, entry, offline, silent }: { metric: Metric; entry: HostEntry; offline: boolean; silent: boolean }) {
   const { host, ring } = entry
   const rows = useMemo(() => liveRows(metric, ring), [metric, ring])
   const series = useMemo(() => seriesFor(metric, host.spec), [metric, host.spec])
@@ -80,7 +81,7 @@ function LiveMetric({ metric, entry, offline }: { metric: Metric; entry: HostEnt
     <Panel className="flex flex-col gap-2 p-3">
       <div className="flex items-baseline justify-between gap-2">
         <h3 className="text-xs font-medium text-muted-foreground">{metric.title}</h3>
-        <div className="flex flex-wrap justify-end gap-x-3 gap-y-0.5 text-sm font-semibold tabular">
+        <div className={cn("flex flex-wrap justify-end gap-x-3 gap-y-0.5 text-sm font-semibold tabular", silent && "opacity-60")}>
           {series.map((s, index) => (
             <span key={s.key} title={s.label} className="inline-flex items-center gap-1.5">
               {series.length > 1 && (
@@ -96,7 +97,7 @@ function LiveMetric({ metric, entry, offline }: { metric: Metric; entry: HostEnt
         </div>
       </div>
       <div className="h-28" skullet-block="">
-        <MetricChart rows={rows} series={series} domain={metric.domain(host.spec)} format={metric.format} tick={metric.tick} range="live" muted={offline} />
+        <MetricChart rows={rows} series={series} domain={metric.domain(host.spec)} format={metric.format} tick={metric.tick} range="live" muted={offline || silent} />
       </div>
     </Panel>
   )
@@ -287,7 +288,7 @@ function LastSeen({ at }: { at: number }) {
   return <>last seen {formatAgo(at, now)}</>
 }
 
-function HostDetail({ entry, canPause }: { entry: HostEntry; canPause: boolean }) {
+function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: boolean; silent: boolean }) {
   const { host } = entry
   const offline = host.status === "offline"
   return (
@@ -313,10 +314,13 @@ function HostDetail({ entry, canPause }: { entry: HostEntry; canPause: boolean }
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_20rem] xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-6">
-          <Section title="Live" action={<span className="text-xs text-muted-foreground">Last 2 minutes</span>}>
+          <Section
+            title="Live"
+            action={silent ? <StaleNote heardAt={entry.heardAt} /> : <span className="text-xs text-muted-foreground">Last 2 minutes</span>}
+          >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {METRICS.map((metric) => (
-                <LiveMetric key={metric.id} metric={metric} entry={entry} offline={offline} />
+                <LiveMetric key={metric.id} metric={metric} entry={entry} offline={offline} silent={silent} />
               ))}
             </div>
           </Section>
@@ -344,7 +348,7 @@ function NotFound() {
 
 export function HostDetailPage() {
   const { id } = useParams()
-  const { hosts, connection, me, retryNow } = useDashboard()
+  const { hosts, connection, silent, me, retryNow } = useDashboard()
   const entry = id ? hosts?.get(id) : undefined
 
   return (
@@ -361,7 +365,13 @@ export function HostDetailPage() {
         <NotFound />
       ) : (
         <Skeleton data={entry} sample={sampleEntry} label="Loading host">
-          {(entry) => <HostDetail entry={entry} canPause={me.status === "ok" && me.data.login === entry.host.owner} />}
+          {(entry) => (
+            <HostDetail
+              entry={entry}
+              canPause={me.status === "ok" && me.data.login === entry.host.owner}
+              silent={silent.has(entry.host.id)}
+            />
+          )}
         </Skeleton>
       )}
     </div>

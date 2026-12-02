@@ -5,7 +5,7 @@ import { dashboardReducer, initialDashboardState, RING_SIZE, type DashboardState
 import { host, sample } from "./fixtures.ts"
 
 function apply(state: DashboardState, ...events: BrowserEvent[]): DashboardState {
-  return events.reduce((s, event) => dashboardReducer(s, { type: "event", event }), state)
+  return events.reduce((s, event) => dashboardReducer(s, { type: "event", event, receivedAt: 0 }), state)
 }
 
 function telemetry(at: number, id = "a"): BrowserEvent {

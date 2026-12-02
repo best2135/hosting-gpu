@@ -1,9 +1,12 @@
 import { createContext, use } from "react"
+import type { HostId } from "@/gen/HostId"
 import type { Me } from "@/gen/Me"
 import type { Remote } from "@/lib/api"
 import type { DashboardState } from "@/lib/hosts-store"
 
 export type DashboardContextValue = DashboardState & {
+  /** Online hosts whose readings are stale. See `silentHosts`. */
+  silent: ReadonlySet<HostId>
   me: Remote<Me>
   retryNow: () => void
 }

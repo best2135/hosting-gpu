@@ -46,6 +46,7 @@ export const sampleHost: Host = {
 export const sampleEntry: HostEntry = {
   host: sampleHost,
   ring: Array.from({ length: 120 }, (_, i) => ({ ...sampleSample, at: i * 1000 })),
+  heardAt: 0,
 }
 
 export const sampleEntries: HostEntry[] = Array.from({ length: 6 }, (_, i) => ({

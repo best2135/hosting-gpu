@@ -6,7 +6,7 @@ import { ConnectionPill } from "@/components/connection-pill"
 import { Button } from "@/components/ui/button"
 
 export function AppHeader() {
-  const { connection, me } = useDashboard()
+  const { connection, silent, me } = useDashboard()
   const [theme, toggleTheme] = useTheme()
 
   return (
@@ -17,7 +17,7 @@ export function AppHeader() {
           <span className="hidden sm:inline">hosting-gpu</span>
         </Link>
         <div className="ml-auto flex items-center gap-2">
-          <ConnectionPill connection={connection} />
+          <ConnectionPill connection={connection} stale={silent.size > 0} />
           {me.status === "ok" && (
             <span className="inline-flex min-w-0 items-center gap-1.5 px-1 text-xs text-muted-foreground" title={me.data.display_name}>
               <UserRound aria-hidden className="hidden size-3.5 sm:block" />
