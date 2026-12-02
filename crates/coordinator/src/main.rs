@@ -1,6 +1,8 @@
 mod api;
+mod files;
 mod hub;
 mod identity;
+mod jobs;
 mod registry;
 mod rollup;
 mod store;
@@ -31,6 +33,9 @@ struct Args {
     /// SQLite database file.
     #[arg(long, default_value = "./hosting-gpu.db")]
     db: String,
+    /// Directory for input blobs, output blobs, and task logs.
+    #[arg(long, default_value = "./hosting-gpu-data")]
+    data_dir: PathBuf,
     /// Login to use for loopback callers that Tailscale cannot identify.
     #[arg(long)]
     dev_user: Option<String>,
@@ -58,11 +63,12 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let store = Store::open(&args.db).await?;
-    let hub = Hub::start(store).await?;
+    let files = files::Files::new(args.data_dir);
+    let hub = Hub::start(store, files.clone()).await?;
     let identity = Identity::new(args.dev_user.map(UserLogin));
 
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let api = api::routes(hub.clone(), origins).layer(middleware::from_fn_with_state(
+    let api = api::routes(hub.clone(), origins, files).layer(middleware::from_fn_with_state(
         identity,
         identity::require_caller,
     ));
@@ -88,12 +94,13 @@ async fn main() -> anyhow::Result<()> {
         ) => served?,
         _ = tokio::signal::ctrl_c() => info!("SIGINT, stopping"),
         _ = sigterm.recv() => info!("SIGTERM, stopping"),
+        _ = hub.stopped() => anyhow::bail!("registry stopped unexpectedly"),
     }
     anyhow::ensure!(
         hub.shutdown().await,
-        "could not write open minutes and last_seen; recent history is lost"
+        "could not persist coordinator state on shutdown"
     );
-    info!("open minutes and last_seen written");
+    info!("coordinator state written");
     Ok(())
 }
 

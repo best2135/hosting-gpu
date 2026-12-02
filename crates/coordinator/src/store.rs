@@ -4,13 +4,17 @@
 use std::{collections::BTreeMap, str::FromStr};
 
 use anyhow::Context;
-use protocol::{Host, HostId, HostSpec, HostStatus, TelemetryRollup, UnixMs, UserLogin};
+use protocol::{
+    Artifact, BlobHash, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Task, TaskId,
+    TelemetryRollup, UnixMs, UserLogin,
+};
 use sqlx::{
-    Row, SqlitePool,
+    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
 
 use crate::{
+    jobs::{JobChange, RenderJob},
     registry::Write,
     rollup::{GpuFold, MinuteFold},
 };
@@ -30,6 +34,198 @@ impl Store {
             .with_context(|| format!("opening {path}"))?;
         sqlx::migrate!().run(&pool).await?;
         Ok(Store { pool })
+    }
+
+    pub async fn insert_job(&self, entry: &RenderJob) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO jobs (id, created_at, record, inputs) VALUES (?, ?, ?, ?)")
+            .bind(entry.job.id.0.to_string())
+            .bind(entry.job.created_at)
+            .bind(serde_json::to_string(&entry.job)?)
+            .bind(serde_json::to_string(&entry.inputs)?)
+            .execute(&mut *tx)
+            .await?;
+        Self::write_tasks(&mut tx, entry.tasks.iter()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn write_jobs(&self, changes: &BTreeMap<JobId, JobChange>) -> anyhow::Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for change in changes.values() {
+            sqlx::query("UPDATE jobs SET record = ?, finished_at = ? WHERE id = ?")
+                .bind(serde_json::to_string(&change.job)?)
+                .bind(change.job.finished_at)
+                .bind(change.job.id.0.to_string())
+                .execute(&mut *tx)
+                .await?;
+            Self::write_tasks(&mut tx, change.tasks.values()).await?;
+            for artifact in &change.artifacts {
+                sqlx::query(
+                    "INSERT INTO artifacts (task_id, rel_path, frame, hash, size_bytes)
+                             VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(artifact.task_id.0.to_string())
+                .bind(&artifact.rel_path)
+                .bind(artifact.frame)
+                .bind(&artifact.hash.0)
+                .bind(i64::try_from(artifact.size_bytes)?)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn write_tasks<'a>(
+        tx: &mut Transaction<'_, Sqlite>,
+        tasks: impl Iterator<Item = &'a Task>,
+    ) -> anyhow::Result<()> {
+        let mut tasks = tasks.peekable();
+        while tasks.peek().is_some() {
+            let rows = tasks
+                .by_ref()
+                .take(200)
+                .map(|task| {
+                    Ok((
+                        task.id.0.to_string(),
+                        task.job_id.0.to_string(),
+                        task.index,
+                        serde_json::to_string(task)?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut query =
+                QueryBuilder::new("INSERT INTO tasks (id, job_id, task_index, record) ");
+            query.push_values(rows, |mut row, (id, job_id, index, record)| {
+                row.push_bind(id)
+                    .push_bind(job_id)
+                    .push_bind(index)
+                    .push_bind(record);
+            });
+            query.push(" ON CONFLICT (id) DO UPDATE SET record = excluded.record");
+            query.build().execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn jobs(&self, since: UnixMs) -> anyhow::Result<Vec<Job>> {
+        let records: Vec<String> = sqlx::query_scalar(
+            "SELECT record FROM jobs WHERE created_at >= ? ORDER BY created_at DESC, id DESC",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        decode_records(records)
+    }
+
+    pub async fn unfinished_jobs(&self) -> anyhow::Result<Vec<RenderJob>> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query("SELECT record, inputs FROM jobs WHERE finished_at IS NULL")
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            let job: Job = serde_json::from_str(row.get("record"))?;
+            let inputs = serde_json::from_str(row.get("inputs"))?;
+            let tasks = Self::job_tasks(&mut tx, job.id).await?;
+            let paths = Self::job_artifacts(&mut tx, job.id)
+                .await?
+                .into_iter()
+                .map(|artifact| artifact.rel_path)
+                .collect();
+            jobs.push(RenderJob::load(job, inputs, tasks, paths));
+        }
+        tx.commit().await?;
+        Ok(jobs)
+    }
+
+    pub async fn job(&self, id: JobId) -> anyhow::Result<Option<Job>> {
+        let record: Option<String> = sqlx::query_scalar("SELECT record FROM jobs WHERE id = ?")
+            .bind(id.0.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(record
+            .map(|record| serde_json::from_str(&record))
+            .transpose()?)
+    }
+
+    pub async fn job_detail(&self, id: JobId) -> anyhow::Result<Option<JobDetail>> {
+        let mut tx = self.pool.begin().await?;
+        let record: Option<String> = sqlx::query_scalar("SELECT record FROM jobs WHERE id = ?")
+            .bind(id.0.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let detail = JobDetail {
+            job: serde_json::from_str(&record)?,
+            tasks: Self::job_tasks(&mut tx, id).await?,
+            artifacts: Self::job_artifacts(&mut tx, id).await?,
+        };
+        tx.commit().await?;
+        Ok(Some(detail))
+    }
+
+    pub async fn outputs(&self, id: JobId) -> anyhow::Result<Option<Vec<Artifact>>> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM jobs WHERE id = ?")
+            .bind(id.0.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let outputs = Self::job_artifacts(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(Some(outputs))
+    }
+
+    async fn job_tasks(tx: &mut Transaction<'_, Sqlite>, id: JobId) -> anyhow::Result<Vec<Task>> {
+        let records =
+            sqlx::query_scalar("SELECT record FROM tasks WHERE job_id = ? ORDER BY task_index")
+                .bind(id.0.to_string())
+                .fetch_all(&mut **tx)
+                .await?;
+        decode_records(records)
+    }
+
+    async fn job_artifacts(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: JobId,
+    ) -> anyhow::Result<Vec<Artifact>> {
+        let rows = sqlx::query(
+            "SELECT a.task_id, a.rel_path, a.frame, a.hash, a.size_bytes
+             FROM artifacts a JOIN tasks t ON a.task_id = t.id
+             WHERE t.job_id = ? ORDER BY a.frame, a.rel_path, t.task_index",
+        )
+        .bind(id.0.to_string())
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Artifact {
+                    task_id: TaskId(row.get::<String, _>("task_id").parse()?),
+                    rel_path: row.get("rel_path"),
+                    frame: row.get("frame"),
+                    hash: BlobHash(row.get("hash")),
+                    size_bytes: u64::try_from(row.get::<i64, _>("size_bytes"))?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn task_exists(&self, id: TaskId) -> anyhow::Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = ?")
+            .bind(id.0.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.is_some())
     }
 
     /// Every stored host. Status is not stored, so these come back offline.
@@ -198,6 +394,13 @@ impl Store {
         tx.commit().await?;
         Ok(done.rows_affected())
     }
+}
+
+fn decode_records<T: serde::de::DeserializeOwned>(records: Vec<String>) -> anyhow::Result<Vec<T>> {
+    records
+        .iter()
+        .map(|record| Ok(serde_json::from_str(record)?))
+        .collect()
 }
 
 #[cfg(test)]
