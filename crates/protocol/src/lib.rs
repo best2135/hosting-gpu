@@ -54,6 +54,29 @@ pub struct HostSpec {
     pub disks: Vec<DiskSpec>,
     pub gpus: Vec<GpuSpec>,
     pub engines: Vec<EngineInstall>,
+    #[serde(default)]
+    pub capabilities: HostCapabilities,
+}
+
+/// Optional runtime capabilities detected on a host at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HostCapabilities {
+    /// Docker daemon is reachable on this host.
+    #[serde(default)]
+    pub docker: bool,
+    /// Docker can pass NVIDIA GPUs through (`--gpus`).
+    #[serde(default)]
+    pub docker_gpu: bool,
+    /// `ffmpeg` is available on PATH.
+    #[serde(default)]
+    pub ffmpeg: bool,
+    /// Python 3 version string if `python3` is available on PATH.
+    #[serde(default)]
+    pub python: Option<String>,
+    /// Host's Tailscale IPv4 address if detected.
+    #[serde(default)]
+    pub tailscale_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -196,7 +219,12 @@ pub enum CoordinatorMessage {
 pub enum BrowserEvent {
     /// Every known host, with its recent in-memory samples (oldest first),
     /// and every job that is not older than 7 days, newest first.
-    Snapshot { hosts: Vec<HostWithRecent>, jobs: Vec<Job> },
+    Snapshot {
+        hosts: Vec<HostWithRecent>,
+        jobs: Vec<Job>,
+        #[serde(default)]
+        active_tasks: Vec<Task>,
+    },
     HostUpserted { host: Host },
     HostTelemetry { host_id: HostId, sample: Telemetry },
     JobUpserted { job: Job },
@@ -253,6 +281,188 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"paused_changed","paused":true}"#);
         assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn phase3_job_spec_and_task_payload_round_trip() {
+        let specs = vec![
+            JobSpec::Blender {
+                blend_file: "scene.blend".into(),
+                scene: Some("Main".into()),
+                frames: "1-4".into(),
+                chunk_size: 2,
+                format: "PNG".into(),
+                device: CyclesDevice::Auto,
+                render_engine: Some("CYCLES".into()),
+                samples: Some(64),
+                resolution: Some([1920, 1080]),
+                python_script: Some("setup.py".into()),
+                encode_video: true,
+            },
+            JobSpec::Container {
+                image: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-runtime".into(),
+                command: vec!["python3".into(), "train.py".into()],
+                env: vec![EnvVar {
+                    key: "EPOCHS".into(),
+                    value: "5".into(),
+                }],
+                tasks: 4,
+                use_gpu: true,
+                min_vram_bytes: 8_000_000_000,
+                min_cuda: Some("12.0".into()),
+                whole_host: true,
+            },
+            JobSpec::Command {
+                script: "python3 sweep.py".into(),
+                env: vec![EnvVar {
+                    key: "SEED".into(),
+                    value: "42".into(),
+                }],
+                tasks: 2,
+                min_vram_bytes: 0,
+                min_cuda: None,
+                whole_host: false,
+            },
+            JobSpec::Unreal {
+                project_file: "Game.uproject".into(),
+                map: "/Game/Maps/Main".into(),
+                sequence: "/Game/Seq/Shot01".into(),
+                config: "/Game/MRQ/Config".into(),
+                engine_version: Some("5.4".into()),
+                frames: "1-10".into(),
+                chunk_size: 5,
+            },
+            JobSpec::Unity {
+                project_dir: ".".into(),
+                execute_method: "BuildTool.Run".into(),
+                build_target: Some("Linux64".into()),
+                engine_version: Some("6000.0".into()),
+                extra_args: vec!["-release".into()],
+            },
+        ];
+
+        for spec in specs {
+            let json = serde_json::to_string(&spec).unwrap();
+            let decoded: JobSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, spec);
+        }
+
+        let payloads = vec![
+            TaskPayload::Blender {
+                blend_file: "scene.blend".into(),
+                scene: None,
+                frames: vec![1, 2],
+                format: "PNG".into(),
+                device: CyclesDevice::Optix,
+                render_engine: None,
+                samples: Some(32),
+                resolution: Some([1280, 720]),
+                python_script: None,
+            },
+            TaskPayload::Container {
+                image: "alpine:3.20".into(),
+                command: vec!["echo".into(), "hi".into()],
+                env: vec![],
+                task_index: 0,
+                task_count: 2,
+                use_gpu: false,
+                whole_host: false,
+            },
+            TaskPayload::Command {
+                script: "echo ok".into(),
+                env: vec![],
+                task_index: 1,
+                task_count: 2,
+                whole_host: false,
+            },
+            TaskPayload::Unreal {
+                project_file: "Game.uproject".into(),
+                map: "/Game/Maps/Main".into(),
+                sequence: "/Game/Seq/Shot01".into(),
+                config: "/Game/MRQ/Config".into(),
+                engine_version: None,
+                frames: vec![1, 2, 3],
+            },
+            TaskPayload::Unity {
+                project_dir: "Proj".into(),
+                execute_method: "Bake.Run".into(),
+                build_target: None,
+                engine_version: Some("2022.3".into()),
+                extra_args: vec![],
+            },
+        ];
+
+        for payload in payloads {
+            let json = serde_json::to_string(&payload).unwrap();
+            let decoded: TaskPayload = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, payload);
+        }
+    }
+
+    #[test]
+    fn phase2_json_deserializes_with_defaults() {
+        let old_host_spec = r#"{
+            "hostname": "node1",
+            "os": "linux",
+            "kernel": "6.12",
+            "agent_version": "0.1.0",
+            "cpu": { "model": "Ryzen", "physical_cores": 8, "threads": 16, "max_mhz": 5000 },
+            "ram_bytes": 34359738368,
+            "disks": [],
+            "gpus": [],
+            "engines": []
+        }"#;
+        let host_spec: HostSpec = serde_json::from_str(old_host_spec).unwrap();
+        assert_eq!(host_spec.capabilities, HostCapabilities::default());
+
+        let old_job_spec = r#"{
+            "engine": "blender",
+            "blend_file": "scene.blend",
+            "scene": null,
+            "frames": "1-4",
+            "chunk_size": 2,
+            "format": "PNG",
+            "device": "auto"
+        }"#;
+        let job_spec: JobSpec = serde_json::from_str(old_job_spec).unwrap();
+        assert!(matches!(
+            job_spec,
+            JobSpec::Blender {
+                encode_video: false,
+                samples: None,
+                resolution: None,
+                render_engine: None,
+                python_script: None,
+                ..
+            }
+        ));
+
+        let old_task_payload = r#"{
+            "engine": "blender",
+            "blend_file": "scene.blend",
+            "scene": null,
+            "frames": [1, 2],
+            "format": "PNG",
+            "device": "auto"
+        }"#;
+        let task_payload: TaskPayload = serde_json::from_str(old_task_payload).unwrap();
+        assert!(matches!(
+            task_payload,
+            TaskPayload::Blender {
+                samples: None,
+                resolution: None,
+                render_engine: None,
+                python_script: None,
+                ..
+            }
+        ));
+
+        let old_snapshot = r#"{"type":"snapshot","hosts":[],"jobs":[]}"#;
+        let snapshot: BrowserEvent = serde_json::from_str(old_snapshot).unwrap();
+        assert!(matches!(
+            snapshot,
+            BrowserEvent::Snapshot { active_tasks, .. } if active_tasks.is_empty()
+        ));
     }
 }
 
@@ -324,8 +534,23 @@ pub struct InputFile {
     pub size_bytes: u64,
 }
 
-/// What a job renders. Unreal, Unity and container jobs are added later as
-/// new variants.
+/// Environment variable passed to container or script workloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EnvVar {
+    pub key: String,
+    pub value: String,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// What a job runs across hosts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "engine", rename_all = "snake_case")]
 #[ts(export)]
@@ -341,6 +566,73 @@ pub enum JobSpec {
         /// Blender image format, such as `"PNG"` or `"OPEN_EXR"`.
         format: String,
         device: CyclesDevice,
+        /// Optional render engine override, such as `"CYCLES"` or `"BLENDER_EEVEE"`.
+        #[serde(default)]
+        render_engine: Option<String>,
+        /// Optional Cycles sample count override.
+        #[serde(default)]
+        samples: Option<u32>,
+        /// Optional `[width, height]` pixel resolution override.
+        #[serde(default)]
+        resolution: Option<[u32; 2]>,
+        /// Optional relative path of a Python script among the job's inputs (`--python`).
+        #[serde(default)]
+        python_script: Option<String>,
+        /// If true, assemble rendered frames into `output.mp4` via ffmpeg on completion.
+        #[serde(default)]
+        encode_video: bool,
+    },
+    Container {
+        image: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        #[serde(default = "default_one")]
+        tasks: u32,
+        #[serde(default = "default_true")]
+        use_gpu: bool,
+        #[serde(default)]
+        #[ts(type = "number")]
+        min_vram_bytes: u64,
+        #[serde(default)]
+        min_cuda: Option<String>,
+        #[serde(default)]
+        whole_host: bool,
+    },
+    Command {
+        script: String,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        #[serde(default = "default_one")]
+        tasks: u32,
+        #[serde(default)]
+        #[ts(type = "number")]
+        min_vram_bytes: u64,
+        #[serde(default)]
+        min_cuda: Option<String>,
+        #[serde(default)]
+        whole_host: bool,
+    },
+    Unreal {
+        project_file: String,
+        map: String,
+        sequence: String,
+        config: String,
+        #[serde(default)]
+        engine_version: Option<String>,
+        frames: String,
+        chunk_size: u32,
+    },
+    Unity {
+        project_dir: String,
+        execute_method: String,
+        #[serde(default)]
+        build_target: Option<String>,
+        #[serde(default)]
+        engine_version: Option<String>,
+        #[serde(default)]
+        extra_args: Vec<String>,
     },
 }
 
@@ -375,7 +667,7 @@ pub struct Job {
     pub finished_at: Option<UnixMs>,
 }
 
-/// The engine-specific slice of a job that one task renders.
+/// The engine-specific slice of a job that one task executes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "engine", rename_all = "snake_case")]
 #[ts(export)]
@@ -387,6 +679,52 @@ pub enum TaskPayload {
         frames: Vec<i32>,
         format: String,
         device: CyclesDevice,
+        #[serde(default)]
+        render_engine: Option<String>,
+        #[serde(default)]
+        samples: Option<u32>,
+        #[serde(default)]
+        resolution: Option<[u32; 2]>,
+        #[serde(default)]
+        python_script: Option<String>,
+    },
+    Container {
+        image: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        task_index: u32,
+        task_count: u32,
+        use_gpu: bool,
+        whole_host: bool,
+    },
+    Command {
+        script: String,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        task_index: u32,
+        task_count: u32,
+        whole_host: bool,
+    },
+    Unreal {
+        project_file: String,
+        map: String,
+        sequence: String,
+        config: String,
+        #[serde(default)]
+        engine_version: Option<String>,
+        frames: Vec<i32>,
+    },
+    Unity {
+        project_dir: String,
+        execute_method: String,
+        #[serde(default)]
+        build_target: Option<String>,
+        #[serde(default)]
+        engine_version: Option<String>,
+        #[serde(default)]
+        extra_args: Vec<String>,
     },
 }
 
