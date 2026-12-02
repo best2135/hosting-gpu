@@ -176,6 +176,7 @@ pub struct Host {
 
 /// Agent to coordinator, one JSON message per WebSocket text frame.
 /// The first message on a connection is always `Hello`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
@@ -198,6 +199,7 @@ pub enum AgentMessage {
 }
 
 /// Coordinator to agent.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
