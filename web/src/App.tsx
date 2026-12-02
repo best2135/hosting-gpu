@@ -5,6 +5,8 @@ import { useTheme } from "@/app/theme"
 import { AppHeader } from "@/components/app-header"
 import { HostDetailPage } from "@/components/host-detail-page"
 import { HostsPage } from "@/components/hosts-page"
+import { JobsPage } from "@/components/jobs-page"
+import { NewJobPage } from "@/components/new-job-page"
 
 export function App() {
   const [theme] = useTheme()
@@ -18,6 +20,8 @@ export function App() {
             <Routes>
               <Route path="/" element={<HostsPage />} />
               <Route path="/hosts/:id" element={<HostDetailPage />} />
+              <Route path="/jobs" element={<JobsPage />} />
+              <Route path="/jobs/new" element={<NewJobPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </main>
