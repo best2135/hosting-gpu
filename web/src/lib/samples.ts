@@ -1,4 +1,6 @@
 import type { Host } from "@/gen/Host"
+import type { Job } from "@/gen/Job"
+import type { JobDetail } from "@/gen/JobDetail"
 import type { Telemetry } from "@/gen/Telemetry"
 import type { HostEntry } from "@/lib/hosts-store"
 
@@ -53,3 +55,62 @@ export const sampleEntries: HostEntry[] = Array.from({ length: 6 }, (_, i) => ({
   ...sampleEntry,
   host: { ...sampleHost, id: `sample-${i}` },
 }))
+
+export const sampleJob: Job = {
+  id: "00000000-0000-0000-0000-000000000100",
+  name: "kitchen_interior.blend",
+  submitter: "friend@github",
+  spec: {
+    engine: "blender",
+    blend_file: "kitchen_interior.blend",
+    scene: "MainCamera",
+    frames: "1-120",
+    chunk_size: 10,
+    format: "PNG",
+    device: "auto",
+  },
+  target_hosts: [],
+  status: "running",
+  tasks_total: 12,
+  tasks_succeeded: 5,
+  frames_total: 120,
+  frames_done: 58,
+  error: null,
+  created_at: 0,
+  finished_at: null,
+}
+
+export const sampleJobs: Job[] = Array.from({ length: 4 }, (_, i) => ({
+  ...sampleJob,
+  id: `sample-job-${i}`,
+  status: i === 0 ? "running" : i === 1 ? "succeeded" : "queued",
+}))
+
+export const sampleJobDetail: JobDetail = {
+  job: sampleJob,
+  tasks: Array.from({ length: 4 }, (_, index) => ({
+    id: `sample-task-${index}`,
+    job_id: sampleJob.id,
+    index,
+    payload: {
+      engine: "blender",
+      blend_file: sampleJob.spec.blend_file,
+      scene: sampleJob.spec.scene,
+      frames: [index * 10 + 1, index * 10 + 2, index * 10 + 3, index * 10 + 4],
+      format: "PNG",
+      device: "auto",
+    },
+    status: index === 0 ? "succeeded" : index === 1 ? "running" : "queued",
+    attempt: index <= 1 ? 1 : 0,
+    max_attempts: 3,
+    host: index <= 1 ? sampleHost.id : null,
+    gpu_index: index <= 1 ? 0 : null,
+    frames_done: index === 0 ? 4 : index === 1 ? 2 : 0,
+    frame_progress: index === 1 ? 0.5 : null,
+    failed_on: [],
+    error: null,
+    started_at: index <= 1 ? 0 : null,
+    finished_at: index === 0 ? 0 : null,
+  })),
+  artifacts: [],
+}

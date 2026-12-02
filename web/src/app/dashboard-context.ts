@@ -1,6 +1,8 @@
 import { createContext, use } from "react"
 import type { HostId } from "@/gen/HostId"
+import type { JobDetail } from "@/gen/JobDetail"
 import type { Me } from "@/gen/Me"
+import type { TaskId } from "@/gen/TaskId"
 import type { Remote } from "@/lib/api"
 import type { DashboardState } from "@/lib/hosts-store"
 
@@ -9,6 +11,10 @@ export type DashboardContextValue = DashboardState & {
   silent: ReadonlySet<HostId>
   me: Remote<Me>
   retryNow: () => void
+  /** Hydrates a fetched JobDetail into the shared store without regressing newer live events. */
+  hydrateJobDetail: (detail: JobDetail) => void
+  /** Fetches `/api/tasks/{id}/log` once for the current attempt and merges with live `TaskLog` events. */
+  ensureTaskLog: (taskId: TaskId) => void
 }
 
 export const DashboardContext = createContext<DashboardContextValue | null>(null)
