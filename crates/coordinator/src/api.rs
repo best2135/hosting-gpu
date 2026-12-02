@@ -170,6 +170,12 @@ async fn agent_session(hub: Hub, me: Me, mut socket: WebSocket) {
                 Some(AgentMessage::Telemetry { sample }) => hub.telemetry(conn, sample).await,
                 Some(AgentMessage::PausedChanged { paused }) => hub.paused_changed(conn, paused).await,
                 Some(AgentMessage::Hello { .. }) => warn!(%hostname, "ignoring a second hello"),
+                Some(
+                    other @ (AgentMessage::TaskStarted { .. }
+                    | AgentMessage::TaskProgress { .. }
+                    | AgentMessage::TaskLog { .. }
+                    | AgentMessage::TaskFinished { .. }),
+                ) => warn!(%hostname, "no jobs yet; ignoring {other:?}"),
                 None => break,
             },
         }

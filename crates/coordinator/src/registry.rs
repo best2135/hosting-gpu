@@ -181,6 +181,7 @@ impl Registry {
     pub fn snapshot(&self) -> BrowserEvent {
         BrowserEvent::Snapshot {
             hosts: self.hosts(),
+            jobs: Vec::new(),
         }
     }
 

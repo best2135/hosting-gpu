@@ -19,7 +19,7 @@ function at(state: DashboardState, receivedAt: number, ...events: BrowserEvent[]
 const silentAt = (state: DashboardState, now: number) => [...silentHosts(state.hosts, now)]
 
 test("an empty fleet is never stale", () => {
-  const state = at(initialDashboardState, 0, { type: "snapshot", hosts: [] })
+  const state = at(initialDashboardState, 0, { type: "snapshot", hosts: [], jobs: [] })
   assert.deepEqual(silentAt(state, 600_000), [])
 })
 
@@ -27,6 +27,7 @@ test("an all-offline fleet is never stale", () => {
   const state = at(initialDashboardState, 0, {
     type: "snapshot",
     hosts: [{ host: host("a", "offline"), recent: [sample(1)] }, { host: host("b", "offline"), recent: [] }],
+    jobs: [],
   })
   assert.deepEqual(silentAt(state, 600_000), [])
 })
@@ -35,13 +36,14 @@ test("an online host goes stale after SILENT_AFTER_MS without a new sample", () 
   const state = at(initialDashboardState, 1_000, {
     type: "snapshot",
     hosts: [{ host: host("a"), recent: [] }, { host: host("b", "paused"), recent: [] }, { host: host("c", "offline"), recent: [] }],
+    jobs: [],
   })
   assert.deepEqual(silentAt(state, 1_000 + SILENT_AFTER_MS), [])
   assert.deepEqual(silentAt(state, 1_001 + SILENT_AFTER_MS), ["a", "b"])
 })
 
 test("any telemetry frame refreshes the host, even a late sample after an agent clock step back", () => {
-  const snapshot = at(initialDashboardState, 0, { type: "snapshot", hosts: [{ host: host("a"), recent: [sample(10_000)] }] })
+  const snapshot = at(initialDashboardState, 0, { type: "snapshot", hosts: [{ host: host("a"), recent: [sample(10_000)] }], jobs: [] })
   const fresh = at(snapshot, 4_000, { type: "host_telemetry", host_id: "a", sample: sample(11_000) })
   assert.deepEqual(silentAt(fresh, 8_000), [])
   const stepped_back = at(snapshot, 4_000, { type: "host_telemetry", host_id: "a", sample: sample(10_000 - 30_000) })
@@ -53,6 +55,7 @@ test("a host coming online gets a fresh grace period; a status change while onli
   const snapshot = at(initialDashboardState, 0, {
     type: "snapshot",
     hosts: [{ host: host("a", "offline"), recent: [] }, { host: host("b"), recent: [] }],
+    jobs: [],
   })
   const later = at(snapshot, 4_000, { type: "host_upserted", host: host("a") }, { type: "host_upserted", host: host("b", "paused") })
   assert.deepEqual(silentAt(later, 8_000), ["b"])
@@ -60,7 +63,7 @@ test("a host coming online gets a fresh grace period; a status change while onli
 })
 
 test("a host that goes offline stops being stale", () => {
-  const snapshot = at(initialDashboardState, 0, { type: "snapshot", hosts: [{ host: host("a"), recent: [] }] })
+  const snapshot = at(initialDashboardState, 0, { type: "snapshot", hosts: [{ host: host("a"), recent: [] }], jobs: [] })
   assert.deepEqual(silentAt(snapshot, 10_000), ["a"])
   const offline = at(snapshot, 10_000, { type: "host_upserted", host: host("a", "offline") })
   assert.deepEqual(silentAt(offline, 10_000), [])
@@ -110,7 +113,7 @@ test("a socket that opens but never sends a snapshot is dropped after 5 s", () =
 
 test("the connection is live only once the snapshot arrives", () => {
   const { socket, last } = track()
-  latest().send({ type: "snapshot", hosts: [] })
+  latest().send({ type: "snapshot", hosts: [], jobs: [] })
   assert.deepEqual(last(), { state: "live" })
   mock.timers.tick(60_000)
   assert.deepEqual(last(), { state: "live" }, "an empty fleet sends nothing after its snapshot and stays live")
@@ -121,7 +124,7 @@ test("repeated stalls back off, and a stable connection resets the backoff", () 
   const { socket, last } = track()
   const delays: number[] = []
   const stall = () => {
-    latest().send({ type: "snapshot", hosts: [] })
+    latest().send({ type: "snapshot", hosts: [], jobs: [] })
     socket.reconnect()
     const connection = last()
     assert.equal(connection?.state, "reconnecting")
@@ -135,7 +138,7 @@ test("repeated stalls back off, and a stable connection resets the backoff", () 
   assert.deepEqual(delays, [1, 2, 3])
   assert.equal(FakeSocket.all.length, 4)
 
-  latest().send({ type: "snapshot", hosts: [] })
+  latest().send({ type: "snapshot", hosts: [], jobs: [] })
   mock.timers.tick(10_000)
   socket.reconnect()
   const connection = last()
@@ -146,7 +149,7 @@ test("repeated stalls back off, and a stable connection resets the backoff", () 
 test("reconnect detaches the old socket so its late close does not schedule a second retry", () => {
   const { socket, states } = track()
   const first = latest()
-  first.send({ type: "snapshot", hosts: [] })
+  first.send({ type: "snapshot", hosts: [], jobs: [] })
   socket.reconnect()
   first.onclose?.()
   assert.equal(states.filter((s) => s.state === "reconnecting").length, 1)

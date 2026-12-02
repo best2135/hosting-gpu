@@ -107,6 +107,9 @@ async fn connect(
                         sync_paused(&mut socket, state, &mut reported_paused).await?;
                     }
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
+                    Some(other @ (CoordinatorMessage::AssignTask { .. } | CoordinatorMessage::CancelTask { .. })) => {
+                        warn!("this agent does not run tasks yet; ignoring {other:?}")
+                    }
                     None => {}
                 }
             }

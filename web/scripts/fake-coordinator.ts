@@ -330,7 +330,7 @@ let stalled = false
 const awaitingSnapshot = new Set<WebSocket>()
 
 function sendSnapshot(client: WebSocket) {
-  const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent() }
+  const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent(), jobs: [] }
   client.send(JSON.stringify(snapshot))
 }
 

@@ -81,6 +81,9 @@ function applyEvent(
       next.set(event.host_id, { host: entry.host, ring, heardAt: receivedAt })
       return next
     }
+    default:
+      // Job events are handled by the jobs store.
+      return hosts
   }
 }
 
