@@ -14,7 +14,7 @@ export function AppHeader() {
       <div className="mx-auto flex h-14 max-w-7xl items-center gap-3 px-4 sm:px-6">
         <Link to="/" className="flex items-center gap-2.5 rounded-md font-semibold tracking-tight outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
           <img src="/icon.svg" alt="" className="size-7 rounded-md" />
-          <span className="hidden sm:inline">hosting-gpu</span>
+          <span className="sr-only sm:not-sr-only">hosting-gpu</span>
         </Link>
         <div className="ml-auto flex items-center gap-2">
           <ConnectionPill connection={connection} stale={silent.size > 0} />
