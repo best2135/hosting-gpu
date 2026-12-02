@@ -18,7 +18,6 @@
     <a href="#add-a-host">Add a host</a> ·
     <a href="#develop-the-dashboard">Dashboard dev</a> ·
     <a href="#check-a-change">Checks</a> ·
-    <a href="PROMPT.md">Roadmap</a> ·
     <a href="#documentation">Docs</a>
   </p>
 </div>
@@ -30,7 +29,7 @@ and one-minute history per host, and serves a web dashboard to everyone on the t
 `tailscale whois`, so there is no separate login, and only a host's owner can pause it.
 
 Phase 1, which makes hosts visible, works today. Phase 2 adds render jobs for Blender, then Unreal Engine 5 Movie
-Render Queue and Unity batchmode. The build order is in [PROMPT.md](PROMPT.md).
+Render Queue and Unity batchmode.
 
 <table>
   <tr>
@@ -133,6 +132,5 @@ cd web && pnpm lint && pnpm build
 
 ## Documentation
 
-- [PROMPT.md](PROMPT.md): product, architecture, product decisions and build order
 - [docs/phase-2-jobs-design.md](docs/phase-2-jobs-design.md): job and task design for phase 2, from a read of Flamenco
 - [crates/protocol/src/lib.rs](crates/protocol/src/lib.rs): every message between agent, coordinator and dashboard
