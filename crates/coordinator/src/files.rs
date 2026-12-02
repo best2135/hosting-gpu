@@ -1,6 +1,6 @@
 //! Files kept outside SQLite under the coordinator's data directory.
 
-use std::{io, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, io, io::Seek, path::PathBuf, sync::Arc};
 
 use axum::{
     Json,
@@ -14,15 +14,18 @@ use axum::{
 };
 use futures_util::StreamExt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use protocol::{BlobHash, BlobList};
+use protocol::{Artifact, BlobHash, BlobList, OutputFile, TaskId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
 };
 use tokio_util::io::ReaderStream;
 use tracing::error;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+use crate::{jobs::safe_relative, registry::LogWrite};
 
 #[derive(Clone)]
 pub struct Files(Arc<PathBuf>);
@@ -49,11 +52,84 @@ impl Files {
         Ok(fs::try_exists(self.blob_path(hash)?).await?)
     }
 
+    pub fn log_path(&self, task: TaskId) -> PathBuf {
+        self.0.join("logs").join(format!("{}.log", task.0))
+    }
+
+    pub async fn write_log(&self, write: &LogWrite) -> io::Result<()> {
+        match write {
+            LogWrite::Reset(task) => {
+                let path = self.log_path(*task);
+                if fs::try_exists(&path).await? {
+                    let temp =
+                        tempfile::NamedTempFile::new_in(path.parent().expect("log has a parent"))?;
+                    temp.persist(path).map_err(|failure| failure.error)?;
+                }
+                Ok(())
+            }
+            LogWrite::Append(task, lines) => {
+                let path = self.log_path(*task);
+                fs::create_dir_all(path.parent().expect("log has a parent")).await?;
+                let mut log = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .await?;
+                let mut text = lines.join("\n");
+                text.push('\n');
+                log.write_all(text.as_bytes()).await?;
+                log.flush().await
+            }
+        }
+    }
+
+    pub async fn check_outputs(&self, outputs: &[OutputFile]) -> Result<(), String> {
+        let mut paths = BTreeSet::new();
+        for output in outputs {
+            if !safe_relative(&output.rel_path) || !paths.insert(&output.rel_path) {
+                return Err(format!(
+                    "unsafe or duplicate output path {:?}",
+                    output.rel_path
+                ));
+            }
+            let path = self
+                .blob_path(&output.hash)
+                .map_err(|_| "invalid output blob hash")?;
+            let size = fs::metadata(path)
+                .await
+                .map_err(|error| format!("output blob {}: {error}", output.hash.0))?
+                .len();
+            if size != output.size_bytes || size > i64::MAX as u64 {
+                return Err(format!("output blob {} has the wrong size", output.hash.0));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn archive(&self, artifacts: Vec<Artifact>) -> Result<File, FileError> {
+        let files = self.clone();
+        let file = tokio::task::spawn_blocking(move || -> Result<_, FileError> {
+            let mut zip = ZipWriter::new(tempfile::tempfile_in(files.0.as_path())?);
+            for artifact in artifacts {
+                let mut blob = std::fs::File::open(files.blob_path(&artifact.hash)?)?;
+                let options = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .large_file(artifact.size_bytes > u32::MAX as u64);
+                zip.start_file(artifact.rel_path, options)
+                    .map_err(io::Error::other)?;
+                io::copy(&mut blob, &mut zip)?;
+            }
+            let mut file = zip.finish().map_err(io::Error::other)?;
+            file.rewind()?;
+            Ok(file)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(File::from_std(file))
+    }
+
     async fn upload(&self, hash: BlobHash, body: Body) -> Result<StatusCode, FileError> {
         let path = self.blob_path(&hash)?;
-        if fs::try_exists(&path).await? {
-            return Ok(StatusCode::OK);
-        }
         let dir = path.parent().expect("blob has a parent");
         fs::create_dir_all(dir).await?;
         let (file, temp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
@@ -153,7 +229,7 @@ pub async fn file_response(
     name: Option<&str>,
 ) -> Result<Response, FileError> {
     let len = file.metadata().await?.len();
-    let mut response = Body::from_stream(ReaderStream::new(file)).into_response();
+    let mut response = Body::from_stream(ReaderStream::new(file.take(len))).into_response();
     let headers = response.headers_mut();
     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
     headers.insert(CONTENT_TYPE, mime.parse().expect("valid MIME type"));
@@ -196,6 +272,8 @@ mod tests {
         statuses.sort();
         assert_eq!(statuses, [200, 201]);
         assert_eq!(fs::read(path).await.unwrap(), bytes);
+        let wrong = files.upload(hash.clone(), Body::from("wrong")).await;
+        assert!(matches!(wrong, Err(FileError::BadRequest(_))));
         assert!(files.has_blob(&hash).await.unwrap());
         assert!(files.blob_path(&BlobHash("../outside".into())).is_err());
     }
