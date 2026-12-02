@@ -44,6 +44,7 @@ const { values: options } = parseArgs({
     login: { type: "string", default: "dhruv@github" },
     hosts: { type: "string", default: "10" },
     jobs: { type: "string", default: "seed" },
+    "upload-delay-ms": { type: "string", default: "0" },
     stable: { type: "boolean" },
     "web-dir": { type: "string" },
     /** Answer every /api route with 401, as the real coordinator does for a caller Tailscale can't name. */
@@ -61,6 +62,7 @@ function integerFlag(flag: string, raw: string, min: number, max: number) {
 
 const port = integerFlag("port", options.port, 1, 65_535)
 const hostCount = integerFlag("hosts", options.hosts, 0, 10)
+const uploadDelayMs = integerFlag("upload-delay-ms", options["upload-delay-ms"], 0, 30_000)
 const seedJobs = options.jobs !== "empty" && hostCount > 0
 const login = options.login
 const loginName = login.split("@")[0] || login
@@ -645,10 +647,10 @@ function tickJobs() {
       if (totalFrames === 0) continue
 
       const currentFrame = task.payload.frames[Math.min(task.frames_done, totalFrames - 1)]
-      const nextProgress = (task.frame_progress ?? 0) + 0.34
+      const nextProgress = (task.frame_progress ?? 0) + 0.16
 
       // Demonstrate an engine failure once on attempt 1, then retry on another host.
-      if (simTask.failOnce && task.attempt === 1 && nextProgress >= 0.34) {
+      if (simTask.failOnce && task.attempt === 1 && nextProgress >= 0.4) {
         const failedHost = task.host
         const errorText = "CUDA error: Out of memory in cuMemAlloc (retrying on another host)"
         appendTaskLog(simTask, [
@@ -728,13 +730,13 @@ function seedInitialJobs() {
     const t2Id = "00000000-0000-4000-9000-000000000112"
     const t3Id = "00000000-0000-4000-9000-000000000113"
 
-    const t0Artifacts = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
+    const t0Artifacts = [1, 2, 3, 4, 5, 6].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
     const baseSpec = {
       engine: "blender" as const,
       blend_file: "kitchen_interior.blend",
       scene: "MainCamera",
-      frames: "1-16",
-      chunk_size: 4,
+      frames: "1-24",
+      chunk_size: 6,
       format: "PNG",
       device: "optix" as const,
     }
@@ -742,9 +744,9 @@ function seedInitialJobs() {
     const t0: SimulatedTask = {
       task: {
         id: t0Id, job_id: jobId, index: 0,
-        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [1, 2, 3, 4], format: "PNG", device: "optix" },
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [1, 2, 3, 4, 5, 6], format: "PNG", device: "optix" },
         status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
-        frames_done: 4, frame_progress: null, failed_on: [], error: null,
+        frames_done: 6, frame_progress: null, failed_on: [], error: null,
         started_at: createdAt + 2_000, finished_at: createdAt + 95_000,
       },
       logs: [
@@ -754,7 +756,9 @@ function seedInitialJobs() {
         "render | Saved: 'out/frame_00002.png'",
         "render | Saved: 'out/frame_00003.png'",
         "render | Saved: 'out/frame_00004.png'",
-        "render | Uploaded 4 output blobs. Task succeeded.",
+        "render | Saved: 'out/frame_00005.png'",
+        "render | Saved: 'out/frame_00006.png'",
+        "render | Uploaded 6 output blobs. Task succeeded.",
       ],
       failOnce: false, pendingArtifacts: [], jobSeed: seed,
     }
@@ -762,35 +766,35 @@ function seedInitialJobs() {
     const t1: SimulatedTask = {
       task: {
         id: t1Id, job_id: jobId, index: 1,
-        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [5, 6, 7, 8], format: "PNG", device: "optix" },
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [7, 8, 9, 10, 11, 12], format: "PNG", device: "optix" },
         status: "running", attempt: 1, max_attempts: 3, host: ember.id, gpu_index: 0,
-        frames_done: 1, frame_progress: 0.35, failed_on: [], error: null,
+        frames_done: 1, frame_progress: 0.25, failed_on: [], error: null,
         started_at: createdAt + 15_000, finished_at: null,
       },
       logs: [
         `render | Starting Blender 4.3.2 on ${ember.spec.hostname} (GPU 0)`,
         "render | Loading Cycles OptiX kernels",
-        "render | Fra:5 Mem:1488.40M | Sample 64/64",
-        "render | Saved: 'out/frame_00005.png'",
+        "render | Fra:7 Mem:1488.40M | Sample 64/64",
+        "render | Saved: 'out/frame_00007.png'",
         "render | Time: 00:03.12 (Saving: 00:00.05)",
-        "render | Fra:6 Mem:1491.10M | Sample 22/64",
+        "render | Fra:8 Mem:1491.10M | Sample 16/64",
       ],
       failOnce: false,
-      pendingArtifacts: [makeArtifactForFrame(t1Id, seed, 5, "PNG")],
+      pendingArtifacts: [makeArtifactForFrame(t1Id, seed, 7, "PNG")],
       jobSeed: seed,
     }
 
     const t2: SimulatedTask = {
       task: {
         id: t2Id, job_id: jobId, index: 2,
-        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [9, 10, 11, 12], format: "PNG", device: "optix" },
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [13, 14, 15, 16, 17, 18], format: "PNG", device: "optix" },
         status: "running", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
         frames_done: 0, frame_progress: 0.25, failed_on: [], error: null,
         started_at: createdAt + 100_000, finished_at: null,
       },
       logs: [
         `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
-        "render | Fra:9 Mem:21120.00M | Sample 16/64",
+        "render | Fra:13 Mem:21120.00M | Sample 16/64",
       ],
       failOnce: hostList.length >= 3,
       pendingArtifacts: [],
@@ -800,7 +804,7 @@ function seedInitialJobs() {
     const t3: SimulatedTask = {
       task: {
         id: t3Id, job_id: jobId, index: 3,
-        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [13, 14, 15, 16], format: "PNG", device: "optix" },
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [19, 20, 21, 22, 23, 24], format: "PNG", device: "optix" },
         status: "queued", attempt: 0, max_attempts: 3, host: null, gpu_index: null,
         frames_done: 0, frame_progress: null, failed_on: [], error: null,
         started_at: null, finished_at: null,
@@ -814,7 +818,7 @@ function seedInitialJobs() {
       job: {
         id: jobId, name: "kitchen_interior.blend", submitter: me.login, spec: baseSpec,
         target_hosts: [], status: "running", tasks_total: 4, tasks_succeeded: 1,
-        frames_total: 16, frames_done: 5, error: null, created_at: createdAt, finished_at: null,
+        frames_total: 24, frames_done: 7, error: null, created_at: createdAt, finished_at: null,
       },
       taskIds: [t0Id, t1Id, t2Id, t3Id],
       artifacts: sortedArtifacts(t0Artifacts),
@@ -1199,6 +1203,7 @@ const server = createServer(async (request, response) => {
     if (request.method === "PUT") {
       const bytes = await readBodyBuffer(request, MAX_BLOB_BYTES)
       if (!bytes) return text(response, 413, "blob too large")
+      if (uploadDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, uploadDelayMs))
       const actual = sha256Hex(bytes)
       if (actual !== hash) return text(response, 400, `blob bytes hash to ${actual}, expected ${hash}`)
       const { created } = storeBlob(bytes)

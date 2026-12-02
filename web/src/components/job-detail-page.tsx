@@ -273,21 +273,23 @@ function logLineTone(line: string): string {
 function TaskLogPanel({
   task,
   hostLabel,
+  isSample = false,
 }: {
   task: Task | null
   hostLabel: (id: HostId) => string
+  isSample?: boolean
 }) {
   const { jobs, ensureTaskLog } = useDashboard()
   const [follow, setFollow] = useState(true)
   const scrollerRef = useRef<HTMLDivElement>(null)
 
-  const logEntry = task ? jobs.taskLogs.get(task.id) : undefined
+  const logEntry = task && !isSample ? jobs.taskLogs.get(task.id) : undefined
   const lines = logEntry?.lines ?? []
 
   useEffect(() => {
-    if (!task) return
+    if (!task || isSample) return
     ensureTaskLog(task.id)
-  }, [task?.id, task?.attempt, ensureTaskLog, task])
+  }, [task?.id, task?.attempt, isSample, ensureTaskLog, task])
 
   useEffect(() => {
     if (!follow || !scrollerRef.current) return
@@ -710,7 +712,7 @@ function JobDetailContent({
       </Section>
 
       {/* Live log */}
-      <TaskLogPanel task={selectedTask} hostLabel={hostLabel} />
+      <TaskLogPanel task={selectedTask} hostLabel={hostLabel} isSample={detail === sampleJobDetail} />
 
       {/* Frame gallery */}
       <FrameGallery job={job} artifacts={artifacts} />
