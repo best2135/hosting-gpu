@@ -19,6 +19,7 @@ use tokio::process::Command;
 use tracing::warn;
 
 const CACHE_FOR: Duration = Duration::from_secs(60);
+const TAGGED_DEVICES: &str = "tagged-devices";
 
 #[derive(Clone)]
 pub struct Identity {
@@ -28,8 +29,16 @@ pub struct Identity {
 
 #[derive(Deserialize)]
 struct WhoIs {
+    #[serde(rename = "Node")]
+    node: WhoIsNode,
     #[serde(rename = "UserProfile")]
     user: WhoIsUser,
+}
+
+#[derive(Deserialize)]
+struct WhoIsNode {
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -88,11 +97,22 @@ async fn whois(peer: SocketAddr) -> anyhow::Result<Me> {
         "{}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    let whois: WhoIs = serde_json::from_slice(&out.stdout)?;
-    anyhow::ensure!(!whois.user.login.is_empty(), "empty LoginName");
+    parse_whois(&out.stdout)
+}
+
+/// Tailscale reports every tagged node as the one user `tagged-devices`, so a
+/// tagged peer has no identity of its own and is refused.
+fn parse_whois(json: &[u8]) -> anyhow::Result<Me> {
+    let WhoIs { node, user } = serde_json::from_slice(json)?;
+    anyhow::ensure!(
+        node.tags.is_empty() && user.login != TAGGED_DEVICES,
+        "tagged node {:?} has no user identity",
+        node.tags
+    );
+    anyhow::ensure!(!user.login.is_empty(), "empty LoginName");
     Ok(Me {
-        login: UserLogin(whois.user.login),
-        display_name: whois.user.display_name,
+        login: UserLogin(user.login),
+        display_name: user.display_name,
     })
 }
 
@@ -135,5 +155,33 @@ mod tests {
         // RFC 5737 TEST-NET address: never a Tailscale peer, must not fall back to dev_user.
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50000);
         assert_eq!(id.resolve(remote).await, None);
+    }
+
+    fn whois_json(tags: &str, login: &str) -> Vec<u8> {
+        format!(
+            r#"{{"Node":{{"ID":1,"Name":"box.ts.net.","Tags":{tags}}},
+               "UserProfile":{{"ID":2,"LoginName":"{login}","DisplayName":"Someone"}}}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_user_owned_peer_is_identified_by_its_login() {
+        let json = br#"{"Node":{"ID":1,"Name":"box.ts.net."},
+            "UserProfile":{"ID":2,"LoginName":"alice@github","DisplayName":"Alice"}}"#;
+        assert_eq!(
+            parse_whois(json).unwrap(),
+            Me {
+                login: UserLogin("alice@github".into()),
+                display_name: "Alice".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn tagged_peers_have_no_identity() {
+        assert!(parse_whois(&whois_json(r#"["tag:gpu-host"]"#, "tagged-devices")).is_err());
+        assert!(parse_whois(&whois_json(r#"["tag:gpu-host"]"#, "alice@github")).is_err());
+        assert!(parse_whois(&whois_json("[]", "tagged-devices")).is_err());
     }
 }

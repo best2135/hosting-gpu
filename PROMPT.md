@@ -36,7 +36,7 @@ Stream telemetry from agent to coordinator over one WebSocket per agent, and fro
 
 ## Networking and identity
 
-Use Tailscale. Every host and user joins one tailnet. The coordinator listens only on its tailnet address. Identify the caller of each request with the Tailscale LocalAPI `whois` on the remote address, so there is no separate login system. Use Tailscale ACL tags (`tag:gpu-host`, `tag:coordinator`) to limit which machines can reach which ports.
+Use Tailscale. Every host and user joins one tailnet. The coordinator listens only on its tailnet address. Identify the caller of each request with the Tailscale LocalAPI `whois` on the remote address, so there is no separate login system. Agent machines stay owned by their user and are never tagged, because Tailscale reports every tagged node as the shared user `tagged-devices` and the coordinator refuses tagged peers. Write ACLs by user to limit who can reach the coordinator's port. Only the coordinator itself may carry a tag (`tag:coordinator`).
 
 Move scene files and outputs as content-addressed blobs (hash the file, skip the upload if the coordinator has it). Agents pull inputs from and push outputs to the coordinator over the tailnet.
 
