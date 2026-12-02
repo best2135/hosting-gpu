@@ -1,9 +1,11 @@
+import { Clapperboard } from "lucide-react"
 import { memo, useMemo } from "react"
 import { Link } from "react-router"
 import { GpuSparkline } from "@/components/charts/gpu-sparkline"
 import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { UsageBar } from "@/components/usage-bar"
+import type { Job } from "@/gen/Job"
 import { formatAgo, formatBytes, formatPct, formatTemp, formatWatts } from "@/lib/format"
 import type { HostEntry } from "@/lib/hosts-store"
 import { gpuSummary, maxGpuTemp, meanGpuUtil, totalGpuPower, totalVram, usedVram, utilSeries } from "@/lib/telemetry"
@@ -24,7 +26,15 @@ function Stat({ label, value }: { label: string; value: string }) {
   )
 }
 
-export const HostCard = memo(function HostCard({ entry, silent }: { entry: HostEntry; silent: boolean }) {
+export const HostCard = memo(function HostCard({
+  entry,
+  silent,
+  activeJobs = [],
+}: {
+  entry: HostEntry
+  silent: boolean
+  activeJobs?: readonly Job[]
+}) {
   const { host, ring } = entry
   const offline = host.status === "offline"
   const latest = offline ? undefined : ring.at(-1)
@@ -32,21 +42,23 @@ export const HostCard = memo(function HostCard({ entry, silent }: { entry: HostE
   const vramTotal = totalVram(host.spec)
   const vramUsed = latest ? usedVram(latest) : 0
   const util = latest ? meanGpuUtil(latest) : null
+  const primaryJob = host.status === "busy" ? activeJobs[0] : undefined
 
   return (
-    <Link
-      to={`/hosts/${host.id}`}
+    <div
       className={cn(
-        "group/host flex flex-col gap-4 rounded-xl bg-card p-4 text-card-foreground ring-1 ring-foreground/10 outline-none",
+        "group/host relative flex flex-col gap-4 rounded-xl bg-card p-4 text-card-foreground ring-1 ring-foreground/10",
         "animate-in duration-300 fade-in-0 slide-in-from-bottom-1",
-        "transition-[box-shadow,background-color] hover:ring-foreground/20 focus-visible:ring-3 focus-visible:ring-ring/50",
+        "transition-[box-shadow,background-color] hover:ring-foreground/20 has-[>div>div>h2>a:focus-visible]:ring-3 has-[>div>div>h2>a:focus-visible]:ring-ring/50",
         offline && "bg-card/50",
       )}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className={cn("truncate text-base font-semibold tracking-tight", offline && "text-muted-foreground")}>
-            {host.spec.hostname}
+            <Link to={`/hosts/${host.id}`} className="outline-none after:absolute after:inset-0">
+              {host.spec.hostname}
+            </Link>
           </h2>
           <p className="truncate text-xs text-muted-foreground">
             {host.owner} · {gpuSummary(host.spec)}
@@ -54,6 +66,22 @@ export const HostCard = memo(function HostCard({ entry, silent }: { entry: HostE
         </div>
         <StatusBadge status={host.status} />
       </div>
+
+      {primaryJob && (
+        <Link
+          to={`/jobs/${primaryJob.id}`}
+          className="relative z-10 -mt-1 flex items-center gap-2 rounded-lg bg-status-busy/10 px-2.5 py-1.5 text-xs text-status-busy-fg ring-1 ring-status-busy/25 ring-inset transition-colors hover:bg-status-busy/16 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Clapperboard aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate font-medium">
+            {primaryJob.name}
+            {activeJobs.length > 1 ? ` +${activeJobs.length - 1}` : ""}
+          </span>
+          <span className="shrink-0 tabular">
+            {primaryJob.frames_done}/{primaryJob.frames_total}
+          </span>
+        </Link>
+      )}
 
       <div className={cn("flex flex-col gap-1 overflow-hidden rounded-lg bg-muted/40 pt-2", silent && "opacity-60")} skullet-block="">
         <div className="flex items-baseline justify-between px-2.5 text-xs text-muted-foreground">
@@ -86,6 +114,6 @@ export const HostCard = memo(function HostCard({ entry, silent }: { entry: HostE
         </p>
       )}
       {silent && <StaleNote heardAt={entry.heardAt} className="-mt-1" />}
-    </Link>
+    </div>
   )
 })
