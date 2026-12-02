@@ -1,0 +1,26 @@
+import { ServerOff } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { useNow } from "@/lib/use-now"
+
+export function CoordinatorError({ retryAt, onRetry }: { retryAt: number; onRetry: () => void }) {
+  const now = useNow(500)
+  const seconds = Math.max(0, Math.ceil((retryAt - now) / 1000))
+  return (
+    <div role="alert" className="mx-auto flex max-w-md flex-col items-center gap-5 py-16 text-center sm:py-24">
+      <div className="grid size-14 place-items-center rounded-2xl bg-destructive/10 text-destructive ring-1 ring-destructive/25 ring-inset">
+        <ServerOff className="size-7" aria-hidden />
+      </div>
+      <div className="space-y-2">
+        <h1 className="text-2xl font-semibold tracking-tight">Can't reach the coordinator</h1>
+        <p className="text-sm text-balance text-muted-foreground">
+          The dashboard gets its data from the coordinator on the tailnet. Check that it's running and that this device is
+          connected to Tailscale.
+        </p>
+      </div>
+      <div className="flex items-center gap-3">
+        <Button onClick={onRetry}>Retry now</Button>
+        <span className="text-sm text-muted-foreground tabular">{seconds > 0 ? `Retrying in ${seconds}s` : "Retrying…"}</span>
+      </div>
+    </div>
+  )
+}

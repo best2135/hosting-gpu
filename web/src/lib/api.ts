@@ -1,0 +1,47 @@
+import { useCallback, useEffect, useState } from "react"
+import type { HostId } from "@/gen/HostId"
+
+export type Remote<T> =
+  | { status: "loading" }
+  | { status: "ok"; data: T; fetchedAt: number }
+  | { status: "error"; message: string }
+
+async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { signal })
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
+  return (await response.json()) as T
+}
+
+/** GETs `url` whenever it changes, or stays loading while it is null. `retry` refetches the same url. */
+export function useJson<T>(url: string | null): { remote: Remote<T>; retry: () => void } {
+  const [result, setResult] = useState<{ url: string; nonce: number; remote: Remote<T> }>()
+  const [nonce, setNonce] = useState(0)
+
+  useEffect(() => {
+    if (url === null) return
+    const controller = new AbortController()
+    fetchJson<T>(url, controller.signal).then(
+      (data) => setResult({ url, nonce, remote: { status: "ok", data, fetchedAt: Date.now() } }),
+      (error: unknown) => {
+        if (controller.signal.aborted) return
+        setResult({ url, nonce, remote: { status: "error", message: String(error) } })
+      },
+    )
+    return () => controller.abort()
+  }, [url, nonce])
+
+  const retry = useCallback(() => setNonce((n) => n + 1), [])
+  const current = result && result.url === url && result.nonce === nonce ? result.remote : undefined
+  return { remote: current ?? { status: "loading" }, retry }
+}
+
+export async function setHostPaused(id: HostId, paused: boolean): Promise<void> {
+  const response = await fetch(`/api/hosts/${encodeURIComponent(id)}/pause`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ paused }),
+  })
+  if (!response.ok) {
+    throw new Error(response.status === 403 ? "Only the host's owner can pause it." : `${response.status} ${response.statusText}`)
+  }
+}
