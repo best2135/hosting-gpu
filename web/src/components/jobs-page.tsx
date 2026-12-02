@@ -1,5 +1,5 @@
-import { Clapperboard, Plus, Server, TriangleAlert } from "lucide-react"
-import { Fragment, useMemo } from "react"
+import { Clapperboard, ListFilter, Plus, Server, TriangleAlert } from "lucide-react"
+import { Fragment, useMemo, useState } from "react"
 import { Link } from "react-router"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
@@ -9,6 +9,7 @@ import { JobStatusBadge } from "@/components/job-status-badge"
 import { ReclaimCountdownBanner } from "@/components/reclaim-banner"
 import { WorkloadBadge } from "@/components/workload-badge"
 import { buttonVariants } from "@/components/ui/button"
+import { EmptyState, surface } from "@/components/ui/section-card"
 import { Progress } from "@/components/ui/progress"
 import type { HostId } from "@/gen/HostId"
 import type { Job } from "@/gen/Job"
@@ -25,31 +26,14 @@ function JobAge({ at }: { at: number }) {
   return <span title={new Date(at).toLocaleString()}>{formatAgo(at, now)}</span>
 }
 
-function Summary({ jobs }: { jobs: Job[] }) {
-  const counts = jobs.reduce<Record<JobStatus, number>>(
-    (acc, job) => ({ ...acc, [job.status]: acc[job.status] + 1 }),
-    { queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0 },
-  )
-  const parts = [
-    `${jobs.length} ${jobs.length === 1 ? "job" : "jobs"}`,
-    counts.running > 0 && `${counts.running} running`,
-    counts.queued > 0 && `${counts.queued} queued`,
-    counts.succeeded > 0 && `${counts.succeeded} succeeded`,
-    counts.failed > 0 && `${counts.failed} failed`,
-    counts.cancelled > 0 && `${counts.cancelled} cancelled`,
-  ].filter((part): part is string => typeof part === "string")
+type Filter = "all" | "active" | "succeeded" | "failed"
 
-  return (
-    <p className="text-sm text-muted-foreground tabular">
-      {parts.map((part, index) => (
-        <Fragment key={part}>
-          {index > 0 && " · "}
-          <span className="whitespace-nowrap">{part}</span>
-        </Fragment>
-      ))}
-    </p>
-  )
-}
+const FILTERS: ReadonlyArray<{ id: Filter; label: string; match: (status: JobStatus) => boolean }> = [
+  { id: "all", label: "All", match: () => true },
+  { id: "active", label: "Active", match: (status) => status === "running" || status === "queued" },
+  { id: "succeeded", label: "Succeeded", match: (status) => status === "succeeded" },
+  { id: "failed", label: "Failed", match: (status) => status === "failed" || status === "cancelled" },
+]
 
 function progressTone(status: JobStatus): string {
   switch (status) {
@@ -79,7 +63,8 @@ function JobRow({ job }: { job: Job }) {
     <Link
       to={`/jobs/${job.id}`}
       className={cn(
-        "group/job flex flex-col gap-3 rounded-xl bg-card p-4 text-card-foreground ring-1 ring-foreground/10 outline-none",
+        surface,
+        "group/job flex flex-col gap-3 p-4 outline-none",
         "animate-in duration-300 fade-in-0 slide-in-from-bottom-1",
         "transition-[box-shadow,background-color] hover:ring-foreground/20 focus-visible:ring-3 focus-visible:ring-ring/50",
         job.status === "cancelled" && "bg-card/60",
@@ -88,7 +73,7 @@ function JobRow({ job }: { job: Job }) {
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="truncate text-base font-semibold tracking-tight">{job.name}</h2>
+            <h2 className="truncate text-[15px] font-semibold tracking-tight">{job.name}</h2>
             <WorkloadBadge engine={job.spec.engine} />
             <JobStatusBadge status={job.status} />
           </div>
@@ -139,7 +124,7 @@ function JobRow({ job }: { job: Job }) {
               {activeHostIds.map((id) => (
                 <span
                   key={id}
-                  className="inline-flex items-center rounded-md bg-status-busy/12 px-2 py-0.5 font-medium text-status-busy-fg ring-1 ring-status-busy/25 ring-inset"
+                  className="inline-flex items-center rounded-md bg-status-busy/10 px-1.5 py-0.5 font-medium text-status-busy-fg"
                 >
                   {hostName(id)}
                 </span>
@@ -174,44 +159,56 @@ function JobRow({ job }: { job: Job }) {
   )
 }
 
-function EmptyState() {
-  return (
-    <div className="mx-auto flex max-w-xl flex-col items-center gap-5 py-16 text-center sm:py-24 animate-in fade-in-0 duration-300">
-      <div className="grid size-14 place-items-center rounded-2xl bg-brand/12 text-brand ring-1 ring-brand/25 ring-inset">
-        <Clapperboard className="size-7" aria-hidden />
-      </div>
-      <div className="space-y-2">
-        <h1 className="text-2xl font-semibold tracking-tight">No jobs yet</h1>
-        <p className="text-sm text-balance text-muted-foreground">
-          Launch Blender renders, interactive GPU sessions, multi-node clusters, scripts, Docker AI containers, UE5 MRQ, or Unity builds across your online GPU hosts.
-        </p>
-      </div>
-      <Link to="/jobs/new" className={buttonVariants({ size: "lg" })}>
-        <Plus data-icon="inline-start" />
-        Submit a job
-      </Link>
-    </div>
-  )
-}
-
 function JobsList({ jobs }: { jobs: Job[] }) {
+  const [filter, setFilter] = useState<Filter>("all")
+  const counts = useMemo(
+    () => Object.fromEntries(FILTERS.map((f) => [f.id, jobs.filter((job) => f.match(job.status)).length])) as Record<Filter, number>,
+    [jobs],
+  )
+  const match = FILTERS.find((f) => f.id === filter)?.match ?? (() => true)
+  const visible = jobs.filter((job) => match(job.status))
+
   return (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Jobs</h1>
-          <Summary jobs={jobs} />
+          <p className="text-sm text-muted-foreground tabular">
+            {jobs.length} {jobs.length === 1 ? "job" : "jobs"} · {counts.active} active
+          </p>
         </div>
-        <Link to="/jobs/new" className={buttonVariants()}>
+        <Link to="/jobs/new" className={buttonVariants({ variant: "outline" })}>
           <Plus data-icon="inline-start" />
           New job
         </Link>
       </div>
       <ActiveSessionsSection />
       <div className="flex flex-col gap-3">
-        {jobs.map((job) => (
-          <JobRow key={job.id} job={job} />
-        ))}
+        <div role="tablist" aria-label="Filter jobs" className="flex w-fit gap-0.5 rounded-lg bg-muted/60 p-0.5 ring-1 ring-border ring-inset">
+          {FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              role="tab"
+              aria-selected={filter === f.id}
+              onClick={() => setFilter(f.id)}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",
+                filter === f.id ? "bg-card text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {f.label}
+              <span className="text-[11px] text-muted-foreground tabular">{counts[f.id]}</span>
+            </button>
+          ))}
+        </div>
+        {visible.length === 0 ? (
+          <div className={surface}>
+            <EmptyState icon={<ListFilter />} title={`No ${filter} jobs`} description="Try another filter." />
+          </div>
+        ) : (
+          visible.map((job) => <JobRow key={job.id} job={job} />)
+        )}
       </div>
     </div>
   )
@@ -227,7 +224,25 @@ export function JobsPage() {
 
   return (
     <Skeleton data={list} sample={sampleJobs} label="Loading jobs">
-      {(items) => (items.length === 0 ? <EmptyState /> : <JobsList jobs={items} />)}
+      {(items) =>
+        items.length === 0 ? (
+          <EmptyState
+            size="page"
+            tone="brand"
+            icon={<Clapperboard />}
+            title="No jobs yet"
+            description="Launch Blender renders, interactive GPU sessions, multi-node clusters, scripts, Docker AI containers, UE5 MRQ, or Unity builds across your online GPU hosts."
+            action={
+              <Link to="/jobs/new" className={buttonVariants({ variant: "brand", size: "lg" })}>
+                <Plus data-icon="inline-start" />
+                Submit a job
+              </Link>
+            }
+          />
+        ) : (
+          <JobsList jobs={items} />
+        )
+      }
     </Skeleton>
   )
 }

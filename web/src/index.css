@@ -7,6 +7,10 @@
 @theme inline {
     --font-heading: var(--font-sans);
     --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+    --font-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, monospace;
+    --color-terminal: var(--terminal);
+    --color-terminal-foreground: var(--terminal-foreground);
+    --color-brand-soft: var(--brand-soft);
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
     --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -57,25 +61,29 @@
     --radius-4xl: calc(var(--radius) * 2.6);
 }
 
+/*
+ * Surfaces step up in lightness: background < card < popover. Neutrals carry a faint
+ * violet hue (286) so they sit with the magenta brand and the logo's slate frame.
+ */
 :root {
-    --background: oklch(1 0 0);
-    --foreground: oklch(0.145 0 0);
+    --background: oklch(0.985 0.002 286);
+    --foreground: oklch(0.17 0.012 286);
     --card: oklch(1 0 0);
-    --card-foreground: oklch(0.145 0 0);
+    --card-foreground: oklch(0.17 0.012 286);
     --popover: oklch(1 0 0);
-    --popover-foreground: oklch(0.145 0 0);
-    --primary: oklch(0.205 0 0);
+    --popover-foreground: oklch(0.17 0.012 286);
+    --primary: oklch(0.21 0.014 286);
     --primary-foreground: oklch(0.985 0 0);
-    --secondary: oklch(0.97 0 0);
-    --secondary-foreground: oklch(0.205 0 0);
-    --muted: oklch(0.97 0 0);
-    --muted-foreground: oklch(0.556 0 0);
-    --accent: oklch(0.97 0 0);
-    --accent-foreground: oklch(0.205 0 0);
+    --secondary: oklch(0.955 0.004 286);
+    --secondary-foreground: oklch(0.21 0.014 286);
+    --muted: oklch(0.962 0.004 286);
+    --muted-foreground: oklch(0.52 0.014 286);
+    --accent: oklch(0.955 0.006 300);
+    --accent-foreground: oklch(0.21 0.014 286);
     --destructive: oklch(0.577 0.245 27.325);
-    --border: oklch(0.922 0 0);
-    --input: oklch(0.922 0 0);
-    --ring: oklch(0.708 0 0);
+    --border: oklch(0.91 0.006 286);
+    --input: oklch(0.88 0.008 286);
+    --ring: oklch(0.6 0.2 315);
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
@@ -93,6 +101,8 @@
     --brand: oklch(0.56 0.25 323);
     --brand-foreground: oklch(0.985 0 0);
     --brand-soft: oklch(0.56 0.25 323 / 14%);
+    --terminal: oklch(0.16 0.012 286);
+    --terminal-foreground: oklch(0.9 0.008 286);
     --status-idle: oklch(0.65 0.17 158);
     --status-idle-fg: oklch(0.47 0.11 163);
     --status-busy: oklch(0.62 0.16 240);
@@ -105,24 +115,24 @@
 }
 
 .dark {
-    --background: oklch(0.145 0 0);
-    --foreground: oklch(0.985 0 0);
-    --card: oklch(0.205 0 0);
-    --card-foreground: oklch(0.985 0 0);
-    --popover: oklch(0.205 0 0);
-    --popover-foreground: oklch(0.985 0 0);
-    --primary: oklch(0.922 0 0);
-    --primary-foreground: oklch(0.205 0 0);
-    --secondary: oklch(0.269 0 0);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
-    --muted-foreground: oklch(0.708 0 0);
-    --accent: oklch(0.269 0 0);
-    --accent-foreground: oklch(0.985 0 0);
+    --background: oklch(0.135 0.008 286);
+    --foreground: oklch(0.965 0.004 286);
+    --card: oklch(0.17 0.01 286);
+    --card-foreground: oklch(0.965 0.004 286);
+    --popover: oklch(0.195 0.012 286);
+    --popover-foreground: oklch(0.965 0.004 286);
+    --primary: oklch(0.93 0.006 286);
+    --primary-foreground: oklch(0.19 0.012 286);
+    --secondary: oklch(0.235 0.012 286);
+    --secondary-foreground: oklch(0.965 0.004 286);
+    --muted: oklch(0.215 0.011 286);
+    --muted-foreground: oklch(0.69 0.014 286);
+    --accent: oklch(0.24 0.016 300);
+    --accent-foreground: oklch(0.965 0.004 286);
     --destructive: oklch(0.704 0.191 22.216);
-    --border: oklch(1 0 0 / 10%);
-    --input: oklch(1 0 0 / 15%);
-    --ring: oklch(0.556 0 0);
+    --border: oklch(1 0 0 / 8.5%);
+    --input: oklch(1 0 0 / 13%);
+    --ring: oklch(0.7 0.18 318);
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
@@ -139,6 +149,8 @@
     --brand: oklch(0.72 0.2 323);
     --brand-foreground: oklch(0.18 0.03 323);
     --brand-soft: oklch(0.72 0.2 323 / 16%);
+    --terminal: oklch(0.115 0.008 286);
+    --terminal-foreground: oklch(0.9 0.008 286);
     --status-idle: oklch(0.76 0.15 160);
     --status-idle-fg: oklch(0.84 0.12 162);
     --status-busy: oklch(0.72 0.14 237);
@@ -168,6 +180,12 @@
   }
   .tabular {
     font-variant-numeric: tabular-nums;
+  }
+  ::selection {
+    background-color: var(--brand-soft);
+  }
+  :focus-visible {
+    outline-offset: 2px;
   }
 }
 

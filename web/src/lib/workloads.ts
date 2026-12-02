@@ -422,66 +422,83 @@ export type HostMatchQuery =
   | { engine: "unreal"; engineVersion: string | null }
   | { engine: "unity"; engineVersion: string | null }
 
+export type HostMismatchCode =
+  | "engine_missing"
+  | "engine_version"
+  | "no_docker"
+  | "no_docker_gpu"
+  | "no_gpu"
+  | "insufficient_vram"
+  | "cuda_too_old"
+  | "no_single_gpu"
+
+export type HostMismatch = { code: HostMismatchCode; label: string }
+
+const ENGINE_INSTALL_LABEL = { blender: "Blender", unreal: "Unreal Engine", unity: "Unity" } as const
+
 /**
- * Mirrors the Phase 3/4 coordinator scheduling eligibility rules:
+ * Why `host` cannot run `query`, mirroring the Phase 3/4 coordinator scheduling rules:
  * engine installs + version prefix, Docker / Docker GPU capabilities, VRAM, semantic CUDA,
- * whole-host GPU checks, and CPU-only fallback.
+ * whole-host GPU checks, and CPU-only fallback. An empty list means the host is eligible.
  */
-export function hostMatchesWorkload(host: Host, query: HostMatchQuery): boolean {
+export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMismatch[] {
   const { engines, gpus, capabilities } = host.spec
 
   switch (query.engine) {
     case "blender":
-      return engines.some((install) => install.engine === "blender")
-
-    case "unreal": {
-      const prefix = query.engineVersion?.trim() || null
-      return engines.some(
-        (install) => install.engine === "unreal" && (!prefix || install.version.startsWith(prefix)),
-      )
-    }
-
+    case "unreal":
     case "unity": {
-      const prefix = query.engineVersion?.trim() || null
-      return engines.some(
-        (install) => install.engine === "unity" && (!prefix || install.version.startsWith(prefix)),
-      )
+      const name = ENGINE_INSTALL_LABEL[query.engine]
+      const installs = engines.filter((install) => install.engine === query.engine)
+      if (installs.length === 0) return [{ code: "engine_missing", label: `${name} not installed` }]
+      const prefix = query.engine === "blender" ? null : query.engineVersion?.trim() || null
+      if (prefix && !installs.some((install) => install.version.startsWith(prefix))) {
+        return [{ code: "engine_version", label: `No ${name} ${prefix} install` }]
+      }
+      return []
     }
 
     case "command":
     case "container":
     case "session":
     case "distributed": {
-      const isDockerEngine =
-        query.engine === "container" || query.engine === "session" || query.engine === "distributed"
+      const isDockerEngine = query.engine !== "command"
+      const useGpu = query.engine !== "command" && query.useGpu
       if (isDockerEngine) {
-        if (!capabilities?.docker) return false
-        if (query.useGpu && !capabilities?.docker_gpu) return false
+        if (!capabilities?.docker) return [{ code: "no_docker", label: "Docker not installed" }]
+        if (useGpu && !capabilities?.docker_gpu) {
+          return [{ code: "no_docker_gpu", label: "No Docker GPU runtime (docker_gpu)" }]
+        }
       }
 
       const minCuda = query.minCuda?.trim() || null
-      const needsGpu =
-        query.minVramBytes > 0 ||
-        minCuda !== null ||
-        query.wholeHost ||
-        (isDockerEngine && query.useGpu)
+      const needsGpu = query.minVramBytes > 0 || minCuda !== null || query.wholeHost || useGpu
+      // CPU-only fallback: matches hosts with or without GPUs.
+      if (!needsGpu) return []
+      if (gpus.length === 0) return [{ code: "no_gpu", label: "No GPU" }]
 
-      if (!needsGpu) {
-        // CPU-only fallback: matches hosts with or without GPUs.
-        return true
-      }
+      const vramOk = (gpu: Host["spec"]["gpus"][number]) => gpu.vram_bytes >= query.minVramBytes
+      const cudaOk = (gpu: Host["spec"]["gpus"][number]) => !minCuda || compareCudaVersion(gpu.cuda_version, minCuda)
+      const vramLabel = `VRAM below ${formatBytes(query.minVramBytes, 0)}${query.wholeHost ? " on some GPU" : ""}`
+      const cudaLabel = `CUDA below ${minCuda}${query.wholeHost ? " on some GPU" : ""}`
 
-      if (gpus.length === 0) return false
-
-      const gpuMatches = (gpu: Host["spec"]["gpus"][number]) =>
-        gpu.vram_bytes >= query.minVramBytes && (!minCuda || compareCudaVersion(gpu.cuda_version, minCuda))
-
+      const reasons: HostMismatch[] = []
       if (query.wholeHost) {
-        return gpus.every(gpuMatches)
+        if (!gpus.every(vramOk)) reasons.push({ code: "insufficient_vram", label: vramLabel })
+        if (!gpus.every(cudaOk)) reasons.push({ code: "cuda_too_old", label: cudaLabel })
+        return reasons
       }
-      return gpus.some(gpuMatches)
+      if (gpus.some((gpu) => vramOk(gpu) && cudaOk(gpu))) return []
+      if (!gpus.some(vramOk)) reasons.push({ code: "insufficient_vram", label: vramLabel })
+      if (!gpus.some(cudaOk)) reasons.push({ code: "cuda_too_old", label: cudaLabel })
+      if (reasons.length === 0) reasons.push({ code: "no_single_gpu", label: "No single GPU meets both VRAM and CUDA" })
+      return reasons
     }
   }
+}
+
+export function hostMatchesWorkload(host: Host, query: HostMatchQuery): boolean {
+  return hostMismatchReasons(host, query).length === 0
 }
 
 export function hostCapabilityPills(host: Host): Array<{ id: string; label: string }> {
