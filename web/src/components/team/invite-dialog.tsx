@@ -34,9 +34,10 @@ export function InviteDialog() {
               title: "Give them access in Tailscale",
               body: (
                 <>
-                  On the <ExternalLink href={TAILSCALE_LINKS.machines}>Machines</ExternalLink> page, share the coordinator's
-                  machine with them. Sharing keeps them on their own tailnet and exposes only this machine. Or invite
-                  them to your tailnet from <ExternalLink href={TAILSCALE_LINKS.users}>Users</ExternalLink>.
+                  If they'll only use GPUs, share the coordinator's machine with them from{" "}
+                  <ExternalLink href={TAILSCALE_LINKS.machines}>Machines</ExternalLink>. If they'll also host a GPU, invite
+                  them to your tailnet from <ExternalLink href={TAILSCALE_LINKS.users}>Users</ExternalLink> instead: a
+                  shared machine can't be reached back, so their host's interactive sessions wouldn't open.
                 </>
               ),
             },

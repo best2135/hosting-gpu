@@ -74,6 +74,10 @@ function ShareGpu({ hostName, hostId, gpus }: { hostName?: string; hostId?: stri
       <CopyCommand text={`git clone ${REPO_URL}`} />
       <CopyCommand text="cd hosting-gpu && cargo install --path crates/agent" />
       <CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />
+      <p className="text-xs text-muted-foreground">
+        Got in through a shared machine? Ask to be invited to the tailnet first. The coordinator can't reach back into a
+        shared machine, so sessions on your host wouldn't open.
+      </p>
       <div aria-live="polite">
         {hostName && hostId ? (
           <Callout tone="success" icon={<CircleCheck />} title={`${hostName} is connected`}>

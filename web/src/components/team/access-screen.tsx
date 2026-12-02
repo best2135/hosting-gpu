@@ -31,7 +31,7 @@ function AccessScreen({ checking, onCheck }: { checking: boolean; onCheck: () =>
             steps={[
               {
                 title: "Get access",
-                body: "Ask whoever runs this dashboard to share its machine with your Tailscale account, or to invite you to their tailnet.",
+                body: "Ask whoever runs this dashboard to share its machine with your Tailscale account. If you'll also host a GPU, ask them to invite you to their tailnet instead.",
               },
               {
                 title: "Install Tailscale and sign in",

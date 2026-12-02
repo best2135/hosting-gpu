@@ -120,10 +120,16 @@ disks only.
 There are no passwords or accounts to create. Tailscale is the sign-in: the coordinator asks Tailscale who each
 connection belongs to, and that login is the person's identity on the dashboard.
 
-To invite someone, open the Team page and press Invite a friend. It shows the dashboard link and the steps. In the
-Tailscale admin console, either share the coordinator's machine with your friend, which keeps them on their own tailnet
-and exposes only that one machine, or invite them to your tailnet. They install Tailscale, sign in with their own
-account, and open the link. The coordinator records them the first time it sees them, so they appear on the Team page
+To invite someone, open the Team page and press Invite a friend. It shows the dashboard link and the steps. How you give
+them access in the Tailscale admin console depends on what they will do:
+
+- **Only use GPUs:** share the coordinator's machine with them from Machines. They stay on their own tailnet and see
+  only that one machine.
+- **Also host a GPU:** invite them to your tailnet from Users. Tailscale quarantines a shared machine's users, so the
+  coordinator cannot open connections back to their machine. Their host would take batch jobs, but its interactive
+  sessions (JupyterLab, ComfyUI, vLLM) would fail with 502.
+
+They install Tailscale, sign in with their own account, and open the link. The coordinator records them the first time it sees them, so they appear on the Team page
 with any hosts they add and jobs they run.
 
 A device Tailscale cannot tie to a person sees a "Join the tailnet" screen with the same steps instead of the
