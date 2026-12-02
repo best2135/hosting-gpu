@@ -456,6 +456,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_job_without_inputs_can_download_an_empty_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let files = Files::new(root.clone());
+        let hub = Hub::start(Store::open("sqlite::memory:").await.unwrap(), files.clone())
+            .await
+            .unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "command",
+            "inputs": [],
+            "target_hosts": [],
+            "spec": {"engine": "command", "script": "echo hello"},
+        }))
+        .unwrap();
+        let (status, Json(job)) = create_job(
+            State(hub.clone()),
+            State(files.clone()),
+            Extension(Me {
+                login: UserLogin("alice".into()),
+                display_name: "Alice".into(),
+            }),
+            Json(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!((job.tasks_total, job.frames_total), (1, 0));
+        assert!(!root.exists());
+
+        let response = job_outputs(State(hub.clone()), State(files), Path(job.id))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(root.is_dir());
+        assert!(
+            zip::ZipArchive::new(std::io::Cursor::new(bytes))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(hub.shutdown().await);
+    }
+
+    #[tokio::test]
     async fn browser_socket_accepts_only_its_own_or_allowed_origins() {
         let addr = serve(&["http://localhost:5173"]).await;
 

@@ -9,14 +9,14 @@ use std::{
 };
 
 use protocol::{
-    BrowserEvent, HostId, HostWithRecent, Job, JobId, TaskId, TaskOutcome, Telemetry, UnixMs,
-    UserLogin,
+    BrowserEvent, HostId, HostWithRecent, Job, JobId, JobSpec, JobStatus, TaskId, TaskOutcome,
+    Telemetry, UnixMs, UserLogin,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::Instant,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     files::Files,
@@ -300,12 +300,50 @@ async fn publish(
         let _ = events.send(event);
     }
     for change in effects.jobs.into_values() {
-        let _ = events.send(BrowserEvent::JobUpserted { job: change.job });
+        let job = change.job;
+        let _ = events.send(BrowserEvent::JobUpserted { job: job.clone() });
+        if job.status == JobStatus::Succeeded
+            && matches!(
+                job.spec,
+                JobSpec::Blender {
+                    encode_video: true,
+                    ..
+                }
+            )
+        {
+            // Encoding can take longer than a host's heartbeat timeout.
+            tokio::spawn(encode_video(
+                store.clone(),
+                files.clone(),
+                events.clone(),
+                job,
+            ));
+        }
         for task in change.tasks.into_values() {
             let _ = events.send(BrowserEvent::TaskUpserted { task });
         }
     }
     Ok(())
+}
+
+async fn encode_video(
+    store: Store,
+    files: Files,
+    events: broadcast::Sender<BrowserEvent>,
+    job: Job,
+) {
+    let result = async {
+        let outputs = store.outputs(job.id).await?.expect("persisted job");
+        let video = files.encode_video(outputs).await?;
+        store.attach_artifact(&video).await
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            let _ = events.send(BrowserEvent::JobUpserted { job });
+        }
+        Err(error) => warn!(job_id = %job.id.0, "could not encode job video: {error:#}"),
+    }
 }
 
 /// Applies every write, logging failures. True if all of them landed.
@@ -545,7 +583,7 @@ mod tests {
             (JobStatus::Queued, 0)
         );
         for task in detail.tasks {
-            assert_eq!((task.status, task.attempt), (TaskStatus::Queued, 5));
+            assert_eq!((task.status, task.attempt), (TaskStatus::Queued, 4));
             assert_eq!(task.failed_on, [host_id(1)]);
             assert_eq!(
                 (task.host, task.gpu_index, task.started_at),
@@ -558,6 +596,287 @@ mod tests {
                     .is_empty()
             );
         }
+        assert!(hub.shutdown().await);
+    }
+
+    async fn start_video_job(
+        hub: &Hub,
+        frames: &str,
+    ) -> (ConnId, Receiver<CoordinatorMessage>, Job) {
+        use protocol::{Engine, EngineInstall, GpuSpec, GpuVendor};
+
+        let mut spec = spec("render host");
+        spec.engines.push(EngineInstall {
+            engine: Engine::Blender,
+            version: "5.0".into(),
+            path: "blender".into(),
+        });
+        spec.gpus = (0..2)
+            .map(|index| GpuSpec {
+                index,
+                uuid: format!("gpu-{index}"),
+                name: "GPU".into(),
+                vendor: GpuVendor::Nvidia,
+                vram_bytes: 16,
+                driver_version: "1".into(),
+                cuda_version: None,
+                power_limit_w: None,
+            })
+            .collect();
+        let conn = hub.new_conn();
+        let (tx, mut rx) = channel(AGENT_QUEUE);
+        hub.hello(
+            conn,
+            Hello {
+                owner: alice(),
+                host_id: host_id(1),
+                spec,
+                paused: false,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoordinatorMessage::Welcome { .. })
+        ));
+        let mut entry = crate::registry::job_tests::entry(frames, vec![], now_ms());
+        let JobSpec::Blender { encode_video, .. } = &mut entry.job.spec else {
+            panic!("expected Blender spec");
+        };
+        *encode_video = true;
+        let job = hub.create_job(entry).await.unwrap();
+        (conn, rx, job)
+    }
+
+    async fn recv_assignment(agent: &mut Receiver<CoordinatorMessage>) -> protocol::TaskAssignment {
+        let message = tokio::time::timeout(Duration::from_secs(5), agent.recv())
+            .await
+            .unwrap();
+        let Some(CoordinatorMessage::AssignTask { assignment }) = message else {
+            panic!("expected an assignment, got {message:?}");
+        };
+        assignment
+    }
+
+    #[tokio::test]
+    async fn snapshot_shows_assigned_and_running_tasks_and_no_frames_is_nonfatal() {
+        use protocol::TaskStatus;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let hub = Hub::start(store.clone(), Files::new(temp.path().join("data")))
+            .await
+            .unwrap();
+        let (conn, mut agent, job) = start_video_job(&hub, "1-3").await;
+        let first = recv_assignment(&mut agent).await;
+        let second = recv_assignment(&mut agent).await;
+        hub.task(conn, first.task_id, first.attempt, TaskUpdate::Started)
+            .await;
+
+        let (
+            BrowserEvent::Snapshot {
+                hosts,
+                jobs,
+                active_tasks,
+            },
+            _,
+        ) = hub.subscribe().await
+        else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(hosts[0].host.status, HostStatus::Busy);
+        assert_eq!(jobs[0].id, job.id);
+        assert_eq!(active_tasks.len(), 2);
+        assert!(
+            active_tasks
+                .iter()
+                .any(|task| task.id == first.task_id && task.status == TaskStatus::Running)
+        );
+        assert!(
+            active_tasks
+                .iter()
+                .any(|task| task.id == second.task_id && task.status == TaskStatus::Assigned)
+        );
+
+        for assignment in [first, second] {
+            hub.task(
+                conn,
+                assignment.task_id,
+                assignment.attempt,
+                TaskUpdate::Finished(TaskOutcome::Succeeded { outputs: vec![] }),
+            )
+            .await;
+        }
+        let third = recv_assignment(&mut agent).await;
+        hub.task(
+            conn,
+            third.task_id,
+            third.attempt,
+            TaskUpdate::Finished(TaskOutcome::Succeeded { outputs: vec![] }),
+        )
+        .await;
+
+        let (
+            BrowserEvent::Snapshot {
+                hosts,
+                jobs,
+                active_tasks,
+            },
+            _,
+        ) = hub.subscribe().await
+        else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(hosts[0].host.status, HostStatus::Idle);
+        assert!(active_tasks.is_empty());
+        assert_eq!(
+            (jobs[0].status, jobs[0].tasks_succeeded),
+            (JobStatus::Succeeded, 3)
+        );
+        assert!(store.outputs(job.id).await.unwrap().unwrap().is_empty());
+        assert!(hub.shutdown().await);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libx264 and ffprobe"]
+    async fn completed_blender_job_persists_a_sorted_video_artifact() {
+        use axum::{
+            body::Body,
+            extract::{Path, State},
+        };
+        use protocol::{BlobHash, OutputFile, TaskPayload};
+        use sha2::{Digest, Sha256};
+        use tokio::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Files::new(temp.path().join("data-'files"));
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let hub = Hub::start(store.clone(), files.clone()).await.unwrap();
+        let (_, mut events) = hub.subscribe().await;
+        let (conn, mut agent, job) = start_video_job(&hub, "1-2").await;
+        let first = recv_assignment(&mut agent).await;
+        let second = recv_assignment(&mut agent).await;
+
+        for assignment in [second, first] {
+            let TaskPayload::Blender { frames, .. } = assignment.payload else {
+                panic!("expected a Blender task");
+            };
+            let frame = frames[0];
+            let (color, name) = if frame == 1 {
+                ("red", "z.png")
+            } else {
+                ("blue", "a.JPEG")
+            };
+            let path = temp.path().join(name);
+            let result = Command::new("ffmpeg")
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s=16x16"),
+                    "-frames:v",
+                    "1",
+                    "-threads",
+                    "1",
+                ])
+                .arg(&path)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let bytes = tokio::fs::read(path).await.unwrap();
+            let hash = BlobHash(hex::encode(Sha256::digest(&bytes)));
+            let size_bytes = bytes.len() as u64;
+            crate::files::put_blob(State(files.clone()), Path(hash.clone()), Body::from(bytes))
+                .await
+                .unwrap();
+            let outputs = vec![OutputFile {
+                rel_path: name.into(),
+                frame: Some(frame),
+                hash,
+                size_bytes,
+            }];
+            hub.task(
+                conn,
+                assignment.task_id,
+                assignment.attempt,
+                TaskUpdate::Finished(TaskOutcome::Succeeded { outputs }),
+            )
+            .await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut succeeded_events = 0;
+            while succeeded_events < 2 {
+                if let BrowserEvent::JobUpserted { job: updated } = events.recv().await.unwrap()
+                    && updated.id == job.id
+                    && updated.status == JobStatus::Succeeded
+                {
+                    succeeded_events += 1;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let artifacts = store.outputs(job.id).await.unwrap().unwrap();
+        assert_eq!(artifacts.len(), 3);
+        let video = artifacts
+            .iter()
+            .find(|artifact| artifact.rel_path == "output.mp4")
+            .unwrap();
+        assert_eq!(video.frame, None);
+        let path = files.blob_path(&video.hash).unwrap();
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(video.size_bytes, bytes.len() as u64);
+        assert_eq!(video.hash.0, hex::encode(Sha256::digest(&bytes)));
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,pix_fmt,r_frame_rate,nb_frames",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success());
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(
+            metadata["streams"][0],
+            serde_json::json!({
+                "codec_name": "h264", "pix_fmt": "yuv420p", "r_frame_rate": "24/1", "nb_frames": "2"
+            })
+        );
+        let decoded = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_bytes = 16 * 16 * 3;
+        assert_eq!(decoded.stdout.len(), 2 * frame_bytes);
+        assert!(decoded.stdout[0] > 200);
+        assert!(decoded.stdout[frame_bytes + 2] > 200);
         assert!(hub.shutdown().await);
     }
 

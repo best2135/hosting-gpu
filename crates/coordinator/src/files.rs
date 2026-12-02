@@ -1,14 +1,21 @@
 //! Files kept outside SQLite under the coordinator's data directory.
 
-use std::{collections::BTreeSet, io, io::Seek, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    io,
+    io::Seek,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
+use anyhow::{Context, bail};
 use axum::{
     Json,
     body::Body,
     extract::{Path, Query, State},
     http::{
         HeaderValue, StatusCode,
-        header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
+        header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE},
     },
     response::{IntoResponse, Response},
 };
@@ -20,6 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
 };
 use tokio_util::io::ReaderStream;
 use tracing::error;
@@ -29,6 +37,8 @@ use crate::{jobs::safe_relative, registry::LogWrite};
 
 #[derive(Clone)]
 pub struct Files(Arc<PathBuf>);
+
+const VIDEO_NAME: &str = "output.mp4";
 
 impl Files {
     pub fn new(root: PathBuf) -> Self {
@@ -109,6 +119,7 @@ impl Files {
     pub async fn archive(&self, artifacts: Vec<Artifact>) -> Result<File, FileError> {
         let files = self.clone();
         let file = tokio::task::spawn_blocking(move || -> Result<_, FileError> {
+            std::fs::create_dir_all(files.0.as_path())?;
             let mut zip = ZipWriter::new(tempfile::tempfile_in(files.0.as_path())?);
             for artifact in artifacts {
                 let mut blob = std::fs::File::open(files.blob_path(&artifact.hash)?)?;
@@ -126,6 +137,108 @@ impl Files {
         .await
         .map_err(io::Error::other)??;
         Ok(File::from_std(file))
+    }
+
+    pub async fn encode_video(&self, artifacts: Vec<Artifact>) -> anyhow::Result<Artifact> {
+        if artifacts
+            .iter()
+            .any(|artifact| artifact.rel_path == VIDEO_NAME)
+        {
+            bail!("{VIDEO_NAME} is already a job output");
+        }
+        let mut frames: Vec<_> = artifacts
+            .into_iter()
+            .filter_map(|artifact| {
+                Some((
+                    artifact.frame?,
+                    image_extension(&artifact.rel_path)?,
+                    artifact,
+                ))
+            })
+            .collect();
+        frames.sort_by(|a, b| (a.0, &a.2.rel_path).cmp(&(b.0, &b.2.rel_path)));
+        let Some((_, extension, first)) = frames.first() else {
+            bail!("no PNG or JPEG frames");
+        };
+        let task_id = first.task_id;
+        let extension = if frames.iter().all(|(_, ext, _)| ext == extension) {
+            *extension
+        } else {
+            "png"
+        };
+
+        // Numbered names keep artifact paths out of ffmpeg's arguments and
+        // let the image demuxer read exactly one frame per file at 24 fps.
+        let work = tempfile::tempdir_in(self.0.as_path())?;
+        for (index, (_, source_extension, artifact)) in frames.iter().enumerate() {
+            let source = self
+                .blob_path(&artifact.hash)
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let frame = format!("frame-{index:06}.{extension}");
+            if *source_extension == extension {
+                fs::hard_link(source, work.path().join(&frame)).await?;
+            } else {
+                let input = work.path().join("input.jpg");
+                fs::hard_link(source, &input).await?;
+                ffmpeg(work.path(), &["-i", "input.jpg", "-frames:v", "1", &frame]).await?;
+                fs::remove_file(input).await?;
+            }
+        }
+        let pattern = format!("frame-%06d.{extension}");
+        ffmpeg(
+            work.path(),
+            &[
+                "-framerate",
+                "24",
+                "-start_number",
+                "0",
+                "-i",
+                &pattern,
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                VIDEO_NAME,
+            ],
+        )
+        .await?;
+
+        let video = work.path().join(VIDEO_NAME);
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&video)
+            .await?;
+        let size_bytes = file.metadata().await?.len();
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let len = file.read(&mut buffer).await?;
+            if len == 0 {
+                break;
+            }
+            digest.update(&buffer[..len]);
+        }
+        file.sync_all().await?;
+        let hash = BlobHash(hex::encode(digest.finalize()));
+        let destination = self.blob_path(&hash).expect("computed SHA-256 hash");
+        fs::create_dir_all(destination.parent().expect("blob has a parent")).await?;
+        match fs::hard_link(video, destination).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Artifact {
+            task_id,
+            rel_path: VIDEO_NAME.into(),
+            frame: None,
+            hash,
+            size_bytes,
+        })
     }
 
     async fn upload(&self, hash: BlobHash, body: Body) -> Result<StatusCode, FileError> {
@@ -154,6 +267,36 @@ impl Files {
             Err(e) => Err(e.error.into()),
         }
     }
+}
+
+fn image_extension(path: &str) -> Option<&'static str> {
+    let ext = FsPath::new(path).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some("png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("jpg")
+    } else {
+        None
+    }
+}
+
+async fn ffmpeg(work: &FsPath, args: &[&str]) -> anyhow::Result<()> {
+    let result = Command::new("ffmpeg")
+        .current_dir(work)
+        .args(["-y", "-nostdin", "-loglevel", "error", "-xerror"])
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running ffmpeg")?;
+    if !result.status.success() {
+        bail!(
+            "ffmpeg exited with {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -207,6 +350,7 @@ pub async fn put_blob(
 #[derive(Deserialize)]
 pub struct BlobQuery {
     name: Option<String>,
+    inline: Option<String>,
 }
 
 pub async fn get_blob(
@@ -220,7 +364,16 @@ pub async fn get_blob(
         .as_deref()
         .map(|name| mime_guess::from_path(name).first_or_octet_stream())
         .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM);
-    file_response(file, mime.as_ref(), query.name.as_deref()).await
+    let inline = matches!(query.inline.as_deref(), Some("1" | "true"));
+    let name = if inline { None } else { query.name.as_deref() };
+    let mut response = file_response(file, mime.as_ref(), name).await?;
+    if inline {
+        // A caller can name an uploaded blob as HTML or SVG.
+        response
+            .headers_mut()
+            .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
+    }
+    Ok(response)
 }
 
 pub async fn file_response(
@@ -247,6 +400,42 @@ pub async fn file_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inline_blob_query_keeps_content_type_and_omits_attachment() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = Files::new(temp.path().into());
+        let hash = BlobHash(hex::encode(Sha256::digest(b"blob")));
+        files
+            .upload(hash.clone(), Body::from("blob"))
+            .await
+            .unwrap();
+
+        for (suffix, attachment) in [
+            ("", true),
+            ("&inline=1", false),
+            ("&inline=true", false),
+            ("&inline=false", true),
+        ] {
+            let uri = format!("/blob?name=output.mp4{suffix}").parse().unwrap();
+            let response = get_blob(
+                State(files.clone()),
+                Path(hash.clone()),
+                Query::try_from_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.headers()[CONTENT_TYPE], "video/mp4");
+            assert_eq!(
+                response.headers().contains_key(CONTENT_DISPOSITION),
+                attachment
+            );
+            assert_eq!(
+                response.headers().contains_key(CONTENT_SECURITY_POLICY),
+                !attachment
+            );
+        }
+    }
 
     #[tokio::test]
     async fn uploads_verify_the_hash_and_deduplicate() {

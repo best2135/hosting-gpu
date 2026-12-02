@@ -9,7 +9,7 @@ use protocol::{
     TelemetryRollup, UnixMs, UserLogin,
 };
 use sqlx::{
-    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
+    QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
 
@@ -64,20 +64,33 @@ impl Store {
                 .await?;
             Self::write_tasks(&mut tx, change.tasks.values()).await?;
             for artifact in &change.artifacts {
-                sqlx::query(
-                    "INSERT INTO artifacts (task_id, rel_path, frame, hash, size_bytes)
-                             VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(artifact.task_id.0.to_string())
-                .bind(&artifact.rel_path)
-                .bind(artifact.frame)
-                .bind(&artifact.hash.0)
-                .bind(i64::try_from(artifact.size_bytes)?)
-                .execute(&mut *tx)
-                .await?;
+                Self::insert_artifact(&mut tx, artifact).await?;
             }
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn attach_artifact(&self, artifact: &Artifact) -> anyhow::Result<()> {
+        let mut connection = self.pool.acquire().await?;
+        Self::insert_artifact(&mut connection, artifact).await
+    }
+
+    async fn insert_artifact(
+        connection: &mut SqliteConnection,
+        artifact: &Artifact,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO artifacts (task_id, rel_path, frame, hash, size_bytes)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(artifact.task_id.0.to_string())
+        .bind(&artifact.rel_path)
+        .bind(artifact.frame)
+        .bind(&artifact.hash.0)
+        .bind(i64::try_from(artifact.size_bytes)?)
+        .execute(connection)
+        .await?;
         Ok(())
     }
 
@@ -430,6 +443,7 @@ mod tests {
                 disks: vec![],
                 gpus: vec![],
                 engines: vec![],
+                capabilities: Default::default(),
             },
             status: HostStatus::Idle,
             last_seen,

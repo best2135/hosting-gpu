@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use protocol::{
-    Artifact, CreateJob, HostId, InputFile, Job, JobId, JobSpec, JobStatus, OutputFile, Task,
-    TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, UnixMs, UserLogin,
+    Artifact, CreateJob, EnvVar, HostId, InputFile, Job, JobId, JobSpec, JobStatus, OutputFile,
+    Task, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, UnixMs, UserLogin,
 };
 use uuid::Uuid;
 
@@ -61,9 +61,241 @@ fn parse_frames(ranges: &str) -> Result<Vec<i32>, &'static str> {
     Ok(frames)
 }
 
+pub fn cuda_version(version: &str) -> Option<(u32, u32)> {
+    fn digits(part: &str) -> Option<u32> {
+        if part.bytes().all(|byte| byte.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    }
+
+    let (major, minor) = version.split_once('.')?;
+    Some((digits(major)?, digits(minor)?))
+}
+
+fn validate_batch(tasks: u32, env: &[EnvVar], min_cuda: Option<&str>) -> Result<(), &'static str> {
+    if !(1..=1000).contains(&tasks) {
+        return Err("tasks must be between 1 and 1000");
+    }
+    if env
+        .iter()
+        .any(|var| var.key.is_empty() || var.key.contains(['=', '\0']))
+    {
+        return Err("env keys must be non-empty and cannot contain '=' or NUL");
+    }
+    if min_cuda.is_some_and(|version| cuda_version(version).is_none()) {
+        return Err("min_cuda must be a major.minor CUDA version");
+    }
+    Ok(())
+}
+
+enum Split {
+    Frames { frames: Vec<i32>, chunk_size: usize },
+    Batch(u32),
+    Single,
+}
+
+impl Split {
+    fn frames(frames: &str, chunk_size: u32) -> Result<Self, &'static str> {
+        if chunk_size == 0 {
+            return Err("chunk_size must be positive");
+        }
+        Ok(Self::Frames {
+            frames: parse_frames(frames)?,
+            chunk_size: chunk_size as usize,
+        })
+    }
+}
+
+fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Split), &'static str> {
+    let plan = match spec {
+        JobSpec::Blender {
+            blend_file,
+            scene,
+            frames,
+            chunk_size,
+            format,
+            device,
+            render_engine,
+            samples,
+            resolution,
+            python_script,
+            ..
+        } => {
+            if !paths.contains(blend_file.as_str()) {
+                return Err("blend_file must be among the inputs");
+            }
+            if *samples == Some(0) {
+                return Err("samples must be positive");
+            }
+            if resolution.is_some_and(|[width, height]| width == 0 || height == 0) {
+                return Err("resolution dimensions must be positive");
+            }
+            if render_engine
+                .as_ref()
+                .is_some_and(|engine| engine.trim().is_empty())
+            {
+                return Err("render_engine must be non-empty");
+            }
+            if python_script
+                .as_deref()
+                .is_some_and(|path| !paths.contains(path))
+            {
+                return Err("python_script must be a safe relative path among the inputs");
+            }
+            (
+                TaskPayload::Blender {
+                    blend_file: blend_file.clone(),
+                    scene: scene.clone(),
+                    frames: Vec::new(),
+                    format: format.clone(),
+                    device: *device,
+                    render_engine: render_engine.clone(),
+                    samples: *samples,
+                    resolution: *resolution,
+                    python_script: python_script.clone(),
+                },
+                Split::frames(frames, *chunk_size)?,
+            )
+        }
+        JobSpec::Command {
+            script,
+            env,
+            tasks,
+            min_cuda,
+            whole_host,
+            ..
+        } => {
+            if script.trim().is_empty() {
+                return Err("script must be non-empty");
+            }
+            validate_batch(*tasks, env, min_cuda.as_deref())?;
+            (
+                TaskPayload::Command {
+                    script: script.clone(),
+                    env: env.clone(),
+                    task_index: tasks - 1,
+                    task_count: *tasks,
+                    whole_host: *whole_host,
+                },
+                Split::Batch(*tasks),
+            )
+        }
+        JobSpec::Container {
+            image,
+            command,
+            env,
+            tasks,
+            use_gpu,
+            min_cuda,
+            whole_host,
+            ..
+        } => {
+            if image.is_empty() || image.chars().any(|ch| ch.is_whitespace() || ch == '\0') {
+                return Err("image must be non-empty and cannot contain whitespace or NUL");
+            }
+            validate_batch(*tasks, env, min_cuda.as_deref())?;
+            (
+                TaskPayload::Container {
+                    image: image.clone(),
+                    command: command.clone(),
+                    env: env.clone(),
+                    task_index: tasks - 1,
+                    task_count: *tasks,
+                    use_gpu: *use_gpu,
+                    whole_host: *whole_host,
+                },
+                Split::Batch(*tasks),
+            )
+        }
+        JobSpec::Unreal {
+            project_file,
+            map,
+            sequence,
+            config,
+            engine_version,
+            frames,
+            chunk_size,
+        } => {
+            if [project_file, map, sequence, config]
+                .iter()
+                .any(|value| value.trim().is_empty())
+            {
+                return Err("project_file, map, sequence, and config must be non-empty");
+            }
+            // Recognize Windows host-local paths independently of the coordinator's OS.
+            let bytes = project_file.as_bytes();
+            let absolute = project_file.starts_with('/')
+                || project_file.starts_with("\\\\")
+                || matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+            if project_file.contains('\0')
+                || ((!absolute || !paths.is_empty()) && !safe_relative(project_file))
+            {
+                return Err("project_file must be safe relative or host-local with no inputs");
+            }
+            (
+                TaskPayload::Unreal {
+                    project_file: project_file.clone(),
+                    map: map.clone(),
+                    sequence: sequence.clone(),
+                    config: config.clone(),
+                    engine_version: engine_version.clone(),
+                    frames: Vec::new(),
+                },
+                Split::frames(frames, *chunk_size)?,
+            )
+        }
+        JobSpec::Unity {
+            project_dir,
+            execute_method,
+            build_target,
+            engine_version,
+            extra_args,
+        } => {
+            if project_dir != "." && !safe_relative(project_dir) {
+                return Err("unsafe project_dir");
+            }
+            if execute_method.trim().is_empty() {
+                return Err("execute_method must be non-empty");
+            }
+            (
+                TaskPayload::Unity {
+                    project_dir: project_dir.clone(),
+                    execute_method: execute_method.clone(),
+                    build_target: build_target.clone(),
+                    engine_version: engine_version.clone(),
+                    extra_args: extra_args.clone(),
+                },
+                Split::Single,
+            )
+        }
+    };
+    Ok(plan)
+}
+
 fn frame_count(task: &Task) -> u32 {
-    let TaskPayload::Blender { frames, .. } = &task.payload;
-    frames.len() as u32
+    match &task.payload {
+        TaskPayload::Blender { frames, .. } | TaskPayload::Unreal { frames, .. } => {
+            frames.len() as u32
+        }
+        TaskPayload::Command { .. } | TaskPayload::Container { .. } | TaskPayload::Unity { .. } => {
+            0
+        }
+    }
+}
+
+pub fn whole_host(spec: &JobSpec) -> bool {
+    matches!(
+        spec,
+        JobSpec::Command {
+            whole_host: true,
+            ..
+        } | JobSpec::Container {
+            whole_host: true,
+            ..
+        }
+    )
 }
 
 pub fn live(task: &Task) -> bool {
@@ -72,7 +304,6 @@ pub fn live(task: &Task) -> bool {
 
 pub fn requeue(task: &mut Task) {
     task.status = TaskStatus::Queued;
-    task.attempt += 1;
     task.host = None;
     task.gpu_index = None;
     task.started_at = None;
@@ -96,18 +327,6 @@ impl RenderJob {
         submitter: UserLogin,
         now: UnixMs,
     ) -> Result<Self, &'static str> {
-        let JobSpec::Blender {
-            blend_file,
-            scene,
-            frames,
-            chunk_size,
-            format,
-            device,
-        } = &request.spec;
-        let frames = parse_frames(frames)?;
-        if *chunk_size == 0 {
-            return Err("chunk_size must be positive");
-        }
         let paths: BTreeSet<_> = request
             .inputs
             .iter()
@@ -115,9 +334,6 @@ impl RenderJob {
             .collect();
         if paths.iter().any(|path| !safe_relative(path)) {
             return Err("unsafe input rel_path");
-        }
-        if !paths.contains(blend_file.as_str()) {
-            return Err("blend_file must be among the inputs");
         }
         if paths.len() != request.inputs.len() {
             return Err("duplicate input rel_path");
@@ -130,46 +346,85 @@ impl RenderJob {
         }
 
         let id = JobId(Uuid::new_v4());
-        let payload = |frames| TaskPayload::Blender {
-            blend_file: blend_file.clone(),
-            scene: scene.clone(),
-            frames,
-            format: format.clone(),
-            device: *device,
-        };
-        // Leave space for the largest possible attempt and GPU index. The agent
-        // cannot receive a message beyond the WebSocket protocol cap.
+        let (template, split) = task_plan(&request.spec, &paths)?;
+        // The template has an empty frame list or the largest batch index.
+        // Serialize shared inputs once, reserving space for any attempt and GPU index.
         let sample = TaskAssignment {
             task_id: TaskId(Uuid::nil()),
             job_id: id,
             attempt: u32::MAX,
             gpu_index: u32::MAX,
             inputs: request.inputs.clone(),
-            payload: payload(Vec::new()),
+            payload: template,
         };
-        let base_size =
-            serde_json::to_vec(&protocol::CoordinatorMessage::AssignTask { assignment: sample })
-                .expect("serializable assignment")
-                .len();
-        for chunk in frames.chunks(*chunk_size as usize) {
-            let frame_bytes = chunk
-                .iter()
-                .map(|frame| frame.to_string().len())
-                .sum::<usize>()
-                + chunk.len()
-                - 1;
-            if base_size + frame_bytes > protocol::MAX_MESSAGE_BYTES {
-                return Err("task assignment exceeds the message limit");
-            }
+        let message = protocol::CoordinatorMessage::AssignTask { assignment: sample };
+        let base_size = serde_json::to_vec(&message)
+            .expect("serializable assignment")
+            .len();
+        let protocol::CoordinatorMessage::AssignTask { assignment: sample } = message else {
+            unreachable!();
+        };
+        let limit = protocol::MAX_MESSAGE_BYTES;
+        if base_size > limit {
+            return Err("task assignment exceeds the message limit");
         }
-        let tasks: Vec<_> = frames
-            .chunks(*chunk_size as usize)
+
+        let template = sample.payload;
+        let (payloads, frames_total) = match split {
+            Split::Frames { frames, chunk_size } => {
+                for chunk in frames.chunks(chunk_size) {
+                    let frame_bytes = chunk
+                        .iter()
+                        .map(|frame| frame.to_string().len())
+                        .sum::<usize>()
+                        + chunk.len()
+                        - 1;
+                    if base_size + frame_bytes > limit {
+                        return Err("task assignment exceeds the message limit");
+                    }
+                }
+                let payloads = frames
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let mut payload = template.clone();
+                        match &mut payload {
+                            TaskPayload::Blender { frames, .. }
+                            | TaskPayload::Unreal { frames, .. } => {
+                                *frames = chunk.to_vec();
+                            }
+                            _ => unreachable!("frame payload"),
+                        }
+                        payload
+                    })
+                    .collect();
+                (payloads, frames.len() as u32)
+            }
+            Split::Batch(count) => {
+                let payloads = (0..count)
+                    .map(|index| {
+                        let mut payload = template.clone();
+                        match &mut payload {
+                            TaskPayload::Command { task_index, .. }
+                            | TaskPayload::Container { task_index, .. } => {
+                                *task_index = index;
+                            }
+                            _ => unreachable!("batch payload"),
+                        }
+                        payload
+                    })
+                    .collect();
+                (payloads, 0)
+            }
+            Split::Single => (vec![template], 0),
+        };
+        let tasks: Vec<_> = payloads
+            .into_iter()
             .enumerate()
-            .map(|(index, frames)| Task {
+            .map(|(index, payload)| Task {
                 id: TaskId(Uuid::new_v4()),
                 job_id: id,
                 index: index as u32,
-                payload: payload(frames.to_vec()),
+                payload,
                 status: TaskStatus::Queued,
                 attempt: 0,
                 max_attempts: MAX_ATTEMPTS,
@@ -192,7 +447,7 @@ impl RenderJob {
             status: JobStatus::Queued,
             tasks_total: tasks.len() as u32,
             tasks_succeeded: 0,
-            frames_total: frames.len() as u32,
+            frames_total,
             frames_done: 0,
             error: None,
             created_at: now,
@@ -295,6 +550,19 @@ impl Jobs {
         self.slots
             .range((host, 0)..=(host, u32::MAX))
             .map(|(_, &task)| task)
+    }
+
+    pub fn host_reserved(&self, host: HostId) -> bool {
+        self.host_tasks(host).next().is_some_and(|id| {
+            let key = self.key_for_task(id);
+            whole_host(&self.entries[&key].job.spec)
+        })
+    }
+
+    pub fn active_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.slots
+            .values()
+            .map(|&id| self.task(id).expect("assigned task"))
     }
 
     pub fn mutate(
@@ -469,6 +737,222 @@ pub enum TaskUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use serde_json::{Value, json};
+
+    fn request(spec: Value) -> CreateJob {
+        serde_json::from_value(json!({
+            "name": "workload",
+            "spec": spec,
+            "inputs": [],
+            "target_hosts": []
+        }))
+        .unwrap()
+    }
+
+    fn blender() -> CreateJob {
+        let mut request = request(json!({
+            "engine": "blender",
+            "blend_file": "scene.blend",
+            "frames": "1,3-5",
+            "chunk_size": 3,
+            "format": "PNG",
+            "device": "cpu",
+            "render_engine": "CYCLES",
+            "samples": 32,
+            "resolution": [640, 480],
+            "python_script": "scripts/setup.py"
+        }));
+        request.inputs = ["scene.blend", "scripts/setup.py"]
+            .map(|path| InputFile {
+                rel_path: path.into(),
+                hash: protocol::BlobHash("0".repeat(64)),
+                size_bytes: 0,
+            })
+            .into();
+        request
+    }
+
+    fn build(request: CreateJob) -> Result<RenderJob, &'static str> {
+        RenderJob::new(request, UserLogin("alice".into()), 0)
+    }
+
+    #[test]
+    fn blender_chunks_frames_and_carries_render_overrides() {
+        let entry = build(blender()).unwrap();
+        assert_eq!((entry.job.frames_total, entry.job.tasks_total), (4, 2));
+        assert_eq!(
+            serde_json::to_value(&entry.tasks[0].payload).unwrap(),
+            json!({
+                "engine": "blender", "blend_file": "scene.blend", "scene": null,
+                "frames": [1, 3, 4], "format": "PNG", "device": "cpu",
+                "render_engine": "CYCLES", "samples": 32, "resolution": [640, 480],
+                "python_script": "scripts/setup.py",
+            })
+        );
+        assert!(
+            matches!(&entry.tasks[1].payload, TaskPayload::Blender { frames, .. } if frames == &[5])
+        );
+    }
+
+    #[test]
+    fn workload_splits_produce_engine_specific_payloads() {
+        for (spec, mut expected) in [
+            (
+                json!({"engine": "command", "script": "echo hello", "tasks": 3, "whole_host": true}),
+                json!({"engine": "command", "script": "echo hello", "env": [], "task_count": 3, "whole_host": true}),
+            ),
+            (
+                json!({"engine": "container", "image": "example:v1", "command": ["run"], "tasks": 3,
+                    "env": [{"key": "KEY", "value": "value"}], "use_gpu": false}),
+                json!({"engine": "container", "image": "example:v1", "command": ["run"], "task_count": 3,
+                    "env": [{"key": "KEY", "value": "value"}], "use_gpu": false, "whole_host": false}),
+            ),
+        ] {
+            let entry = build(request(spec)).unwrap();
+            assert_eq!((entry.job.frames_total, entry.job.tasks_total), (0, 3));
+            for (index, task) in entry.tasks.iter().enumerate() {
+                expected["task_index"] = json!(index);
+                assert_eq!(serde_json::to_value(&task.payload).unwrap(), expected);
+            }
+        }
+
+        let entry = build(request(json!({
+            "engine": "unreal", "project_file": "p/main.uproject", "map": "/Game/Main",
+            "sequence": "shot", "config": "preset", "engine_version": "5.6",
+            "frames": "5,1-2", "chunk_size": 2,
+        })))
+        .unwrap();
+        assert_eq!((entry.job.frames_total, entry.job.tasks_total), (3, 2));
+        for (task, frames) in entry.tasks.iter().zip([json!([1, 2]), json!([5])]) {
+            assert_eq!(
+                serde_json::to_value(&task.payload).unwrap(),
+                json!({
+                    "engine": "unreal", "project_file": "p/main.uproject", "map": "/Game/Main",
+                    "sequence": "shot", "config": "preset", "engine_version": "5.6", "frames": frames,
+                })
+            );
+        }
+
+        let unity = json!({
+            "engine": "unity", "project_dir": ".", "execute_method": "Build.Run",
+            "build_target": "Linux64", "engine_version": "6000.3", "extra_args": ["-quit"],
+        });
+        let entry = build(request(unity.clone())).unwrap();
+        assert_eq!((entry.job.frames_total, entry.job.tasks_total), (0, 1));
+        assert_eq!(
+            serde_json::to_value(&entry.tasks[0].payload).unwrap(),
+            unity
+        );
+    }
+
+    #[test]
+    fn invalid_workload_fields_are_rejected_at_submission() {
+        let blender = blender();
+        for (field, value) in [
+            ("samples", json!(0)),
+            ("resolution", json!([0, 10])),
+            ("resolution", json!([10, 0])),
+            ("render_engine", json!(" ")),
+            ("python_script", json!("../setup.py")),
+            ("python_script", json!("missing.py")),
+        ] {
+            let mut spec = serde_json::to_value(&blender.spec).unwrap();
+            spec[field] = value.clone();
+            let mut invalid = request(spec);
+            invalid.inputs = blender.inputs.clone();
+            assert!(build(invalid).is_err(), "{field} = {value}");
+        }
+        for spec in [
+            json!({"engine": "command", "script": " "}),
+            json!({"engine": "container", "image": ""}),
+            json!({"engine": "container", "image": "image tag"}),
+            json!({"engine": "container", "image": "image\0tag"}),
+            json!({"engine": "unity", "project_dir": "../project", "execute_method": "Build.Run"}),
+            json!({"engine": "unity", "project_dir": ".", "execute_method": ""}),
+        ] {
+            assert!(build(request(spec.clone())).is_err(), "{spec}");
+        }
+
+        for valid in [
+            json!({"engine": "command", "script": "run"}),
+            json!({"engine": "container", "image": "example:v1"}),
+        ] {
+            for (field, value) in [
+                ("tasks", json!(0)),
+                ("tasks", json!(1001)),
+                ("min_cuda", json!("12")),
+                ("min_cuda", json!("12.1.0")),
+                ("min_cuda", json!("+12.1")),
+                ("env", json!([{"key": "", "value": ""}])),
+                ("env", json!([{"key": "KEY=VALUE", "value": ""}])),
+                ("env", json!([{"key": "KEY\0", "value": ""}])),
+            ] {
+                let mut invalid = valid.clone();
+                invalid[field] = value;
+                assert!(build(request(invalid.clone())).is_err(), "{invalid}");
+            }
+        }
+
+        let unreal = json!({
+            "engine": "unreal", "project_file": "p/main.uproject", "map": "map",
+            "sequence": "shot", "config": "preset", "frames": "1-2", "chunk_size": 2,
+        });
+        for (field, value) in [
+            ("project_file", json!("")),
+            ("project_file", json!("../main.uproject")),
+            ("map", json!("")),
+            ("sequence", json!("")),
+            ("config", json!("")),
+            ("frames", json!("2-1")),
+            ("chunk_size", json!(0)),
+        ] {
+            let mut invalid = unreal.clone();
+            invalid[field] = value;
+            assert!(build(request(invalid.clone())).is_err(), "{invalid}");
+        }
+        for path in ["/projects/main.uproject", r"C:\projects\main.uproject"] {
+            let mut host_local = unreal.clone();
+            host_local["project_file"] = json!(path);
+            let mut request = request(host_local);
+            assert!(build(request.clone()).is_ok());
+            request.inputs.push(blender.inputs[0].clone());
+            assert!(build(request).is_err());
+        }
+    }
+
+    #[test]
+    fn every_variant_checks_the_serialized_assignment_size() {
+        let huge = "\"".repeat(protocol::MAX_MESSAGE_BYTES / 2);
+        let mut blender = blender();
+        let JobSpec::Blender { scene, .. } = &mut blender.spec else {
+            panic!("expected Blender spec");
+        };
+        *scene = Some(huge.clone());
+
+        for oversized in [
+            blender,
+            request(json!({"engine": "command", "script": huge})),
+            request(json!({"engine": "container", "image": "example:v1", "command": [huge]})),
+            request(
+                json!({"engine": "unreal", "project_file": "main.uproject", "map": huge,
+                "sequence": "shot", "config": "preset", "frames": "1", "chunk_size": 1}),
+            ),
+            request(
+                json!({"engine": "unity", "project_dir": ".", "execute_method": "Build.Run",
+                "extra_args": [huge]}),
+            ),
+            request(
+                json!({"engine": "unreal", "project_file": "main.uproject", "map": "map",
+                "sequence": "shot", "config": "preset", "frames": "1-100000", "chunk_size": 100000}),
+            ),
+        ] {
+            assert_eq!(
+                build(oversized).unwrap_err(),
+                "task assignment exceeds the message limit"
+            );
+        }
+    }
 
     #[test]
     fn frame_lists_are_sorted_deduplicated_and_bounded() {

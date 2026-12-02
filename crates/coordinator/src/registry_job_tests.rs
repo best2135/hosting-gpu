@@ -32,6 +32,11 @@ pub(crate) fn entry(frames: &str, target_hosts: Vec<HostId>, now: UnixMs) -> Ren
                 chunk_size: 1,
                 format: "PNG".into(),
                 device: CyclesDevice::Cpu,
+                render_engine: None,
+                samples: None,
+                resolution: None,
+                python_script: None,
+                encode_video: false,
             },
             inputs: vec![InputFile {
                 rel_path: "scene.blend".into(),
@@ -76,6 +81,17 @@ fn connect(
             power_limit_w: None,
         })
         .collect();
+    connect_spec(registry, conn, host, spec, paused)
+}
+
+#[track_caller]
+fn connect_spec(
+    registry: &mut Registry,
+    conn: ConnId,
+    host: HostId,
+    spec: HostSpec,
+    paused: bool,
+) -> Receiver<CoordinatorMessage> {
     let (admission, _) = registry
         .admit(
             Hello {
@@ -149,11 +165,17 @@ fn schedules_oldest_job_first_and_one_task_per_eligible_gpu() {
     let TaskPayload::Blender {
         frames: first_frames,
         ..
-    } = &first.payload;
+    } = &first.payload
+    else {
+        panic!("expected Blender payload");
+    };
     let TaskPayload::Blender {
         frames: second_frames,
         ..
-    } = &second.payload;
+    } = &second.payload
+    else {
+        panic!("expected Blender payload");
+    };
     assert_eq!(
         (first_frames.as_slice(), second_frames.as_slice()),
         (&[1][..], &[3][..])
@@ -217,7 +239,7 @@ fn three_engine_failures_skip_failed_hosts_and_end_the_job() {
     schedule(&mut registry);
     let second = assignment(&mut second_host);
     assert_eq!(second.task_id, first.task_id);
-    assert!(second.attempt > first.attempt);
+    assert_eq!(second.attempt, first.attempt + 1);
     assert_eq!(
         registry.report(
             ConnId(2),
@@ -279,6 +301,7 @@ fn pause_and_disconnect_requeue_without_charging_a_retry() {
     schedule(&mut registry);
     let first = assignment(&mut agent);
     let task_id = first.task_id;
+    assert_eq!(first.attempt, 1);
     registry.report(conn, task_id, first.attempt, TaskUpdate::Started, NOW);
     let progress = registry.report(
         conn,
@@ -307,7 +330,7 @@ fn pause_and_disconnect_requeue_without_charging_a_retry() {
     let change = &effects.jobs[&job.id];
     assert_eq!(change.job.frames_done, 0);
     assert_eq!(change.tasks[&0].status, TaskStatus::Queued);
-    assert_eq!(change.tasks[&0].attempt, first.attempt + 1);
+    assert_eq!(change.tasks[&0].attempt, first.attempt);
     assert!(change.tasks[&0].failed_on.is_empty());
     assert_eq!(effects.logs, [LogWrite::Reset(task_id)]);
     assert_eq!(status(&registry, host), HostStatus::Paused);
@@ -335,12 +358,17 @@ fn pause_and_disconnect_requeue_without_charging_a_retry() {
     registry.paused_changed(conn, false);
     schedule(&mut registry);
     let second = assignment(&mut agent);
-    assert_eq!(second.task_id, task_id);
+    assert_eq!((second.task_id, second.attempt), (task_id, 2));
+    assert_eq!(
+        registry.report(conn, task_id, first.attempt, TaskUpdate::Started, NOW),
+        Effects::default(),
+    );
+    assert!(registry.accepts(conn, task_id, second.attempt));
     let effects = registry.disconnected(conn);
     let task = &effects.jobs[&job.id].tasks[&0];
     assert_eq!(
         (task.status, task.attempt),
-        (TaskStatus::Queued, second.attempt + 1)
+        (TaskStatus::Queued, second.attempt)
     );
     assert!(task.failed_on.is_empty());
     assert_eq!(task.max_attempts, 3);
@@ -349,6 +377,7 @@ fn pause_and_disconnect_requeue_without_charging_a_retry() {
     let mut agent = connect(&mut registry, ConnId(2), host, &[0], true, false);
     schedule(&mut registry);
     let third = assignment(&mut agent);
+    assert_eq!(third.attempt, 3);
     let effects = registry.report(
         ConnId(2),
         third.task_id,
@@ -454,4 +483,279 @@ fn log_events_batch_lines_until_the_next_tick() {
         }]
     );
     assert!(registry.tick(NOW).events.is_empty());
+}
+
+fn workload(registry: &mut Registry, spec: serde_json::Value, now: UnixMs) -> Job {
+    let entry = RenderJob::new(
+        CreateJob {
+            name: "compute".into(),
+            spec: serde_json::from_value(spec).unwrap(),
+            inputs: vec![],
+            target_hosts: vec![],
+        },
+        alice(),
+        now,
+    )
+    .unwrap();
+    let job = entry.job.clone();
+    registry.insert_job(entry);
+    job
+}
+
+fn task_host(gpus: &[(u64, Option<&str>)]) -> HostSpec {
+    let mut spec = spec("compute host");
+    spec.gpus = gpus
+        .iter()
+        .enumerate()
+        .map(|(index, &(vram_bytes, cuda_version))| GpuSpec {
+            index: index as u32,
+            uuid: format!("gpu-{index}"),
+            name: "GPU".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_bytes,
+            driver_version: "1".into(),
+            cuda_version: cuda_version.map(str::to_owned),
+            power_limit_w: None,
+        })
+        .collect();
+    spec
+}
+
+fn succeed(registry: &mut Registry, conn: ConnId, assignment: &TaskAssignment) -> Effects {
+    registry.report(
+        conn,
+        assignment.task_id,
+        assignment.attempt,
+        TaskUpdate::Finished(TaskOutcome::Succeeded { outputs: vec![] }),
+        NOW,
+    )
+}
+
+#[test]
+fn cpu_only_workloads_share_one_virtual_slot_on_a_host_with_no_gpus() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let conn = ConnId(1);
+    let host = host_id(1);
+    let mut spec = task_host(&[]);
+    spec.capabilities.docker = true;
+    let mut docker = connect_spec(&mut registry, conn, host, spec, false);
+    let mut no_docker = connect_spec(&mut registry, ConnId(2), host_id(2), task_host(&[]), false);
+    let mut paused = connect_spec(&mut registry, ConnId(3), host_id(3), task_host(&[]), true);
+
+    for spec in [
+        json!({"engine": "container", "image": "image", "use_gpu": true}),
+        json!({"engine": "command", "script": "run", "min_vram_bytes": 1}),
+        json!({"engine": "command", "script": "run", "min_cuda": "12.0"}),
+        json!({"engine": "command", "script": "run", "whole_host": true}),
+    ] {
+        workload(&mut registry, spec, NOW.wall - 3);
+    }
+    let container = workload(
+        &mut registry,
+        json!({"engine": "container", "image": "image", "use_gpu": false, "tasks": 2}),
+        NOW.wall - 2,
+    );
+    schedule(&mut registry);
+    let first = assignment(&mut docker);
+    assert_eq!((first.job_id, first.gpu_index), (container.id, 0));
+    assert_eq!(status(&registry, host), HostStatus::Busy);
+    for agent in [&mut docker, &mut no_docker, &mut paused] {
+        assert!(agent.try_recv().is_err());
+    }
+
+    let progress = registry.report(
+        conn,
+        first.task_id,
+        first.attempt,
+        TaskUpdate::Progress {
+            frames_done: 100,
+            frame_progress: Some(0.5),
+        },
+        NOW,
+    );
+    let change = &progress.jobs[&container.id];
+    assert_eq!(
+        (change.job.frames_done, change.tasks[&0].frame_progress),
+        (0, Some(0.5))
+    );
+    let finished = succeed(&mut registry, conn, &first);
+    assert_eq!(finished.jobs[&container.id].job.tasks_succeeded, 1);
+    schedule(&mut registry);
+    let second = assignment(&mut docker);
+    assert_eq!((second.job_id, second.gpu_index), (container.id, 0));
+    let finished = succeed(&mut registry, conn, &second);
+    let job = &finished.jobs[&container.id].job;
+    assert_eq!(
+        (job.status, job.frames_done, job.tasks_succeeded),
+        (JobStatus::Succeeded, 0, 2)
+    );
+
+    let command = workload(
+        &mut registry,
+        json!({"engine": "command", "script": "run", "tasks": 3}),
+        NOW.wall,
+    );
+    schedule(&mut registry);
+    assert_eq!(assignment(&mut docker).job_id, command.id);
+    assert_eq!(assignment(&mut no_docker).job_id, command.id);
+    assert!(paused.try_recv().is_err());
+    assert!(docker.try_recv().is_err());
+    assert!(no_docker.try_recv().is_err());
+}
+
+#[test]
+fn gpu_workloads_match_docker_vram_and_semantic_cuda_version() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let cards = &[
+        (32, Some("12.9")),
+        (8, Some("12.10")),
+        (16, Some("12.10")),
+        (32, None),
+    ];
+    let mut spec = task_host(cards);
+    spec.capabilities.docker = true;
+    spec.capabilities.docker_gpu = true;
+    let mut matching = connect_spec(&mut registry, ConnId(3), host_id(3), spec.clone(), false);
+    spec.capabilities.docker_gpu = false;
+    let mut no_runtime = connect_spec(&mut registry, ConnId(2), host_id(2), spec.clone(), false);
+    spec.capabilities.docker_gpu = true;
+    spec.capabilities.docker = false;
+    let mut no_daemon = connect_spec(&mut registry, ConnId(1), host_id(1), spec, false);
+    let job = workload(
+        &mut registry,
+        json!({"engine": "container", "image": "image", "tasks": 2,
+            "min_vram_bytes": 16, "min_cuda": "12.10"}),
+        NOW.wall,
+    );
+    schedule(&mut registry);
+    let task = assignment(&mut matching);
+    assert_eq!((task.job_id, task.gpu_index), (job.id, 2));
+    assert!(matching.try_recv().is_err());
+    assert!(no_runtime.try_recv().is_err());
+    assert!(no_daemon.try_recv().is_err());
+}
+
+#[test]
+fn whole_host_requires_every_gpu_and_holds_the_host_until_cancellation() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let conn = ConnId(2);
+    let host = host_id(2);
+    let mut mixed = connect_spec(
+        &mut registry,
+        ConnId(1),
+        host_id(1),
+        task_host(&[(16, Some("12.10")), (8, Some("12.9"))]),
+        false,
+    );
+    let mut matching = connect_spec(
+        &mut registry,
+        conn,
+        host,
+        task_host(&[(16, Some("12.10")), (16, Some("13.0"))]),
+        false,
+    );
+    let single = json!({"engine": "command", "script": "run", "min_cuda": "13.0"});
+    let regular = workload(&mut registry, single.clone(), NOW.wall);
+    let whole = workload(
+        &mut registry,
+        json!({"engine": "command", "script": "run", "tasks": 2, "whole_host": true,
+            "min_vram_bytes": 16, "min_cuda": "12.10"}),
+        NOW.wall + 1,
+    );
+
+    schedule(&mut registry);
+    let regular_task = assignment(&mut matching);
+    assert_eq!(regular_task.job_id, regular.id);
+    assert!(schedule(&mut registry).jobs.is_empty());
+    assert!(mixed.try_recv().is_err());
+    assert!(matching.try_recv().is_err());
+    succeed(&mut registry, conn, &regular_task);
+    schedule(&mut registry);
+    let whole_task = assignment(&mut matching);
+    assert_eq!(whole_task.job_id, whole.id);
+    assert_eq!(status(&registry, host), HostStatus::Busy);
+
+    let waiting = workload(&mut registry, single, NOW.wall + 2);
+    assert!(schedule(&mut registry).jobs.is_empty());
+    registry.report(
+        conn,
+        whole_task.task_id,
+        whole_task.attempt,
+        TaskUpdate::Started,
+        NOW,
+    );
+    assert!(schedule(&mut registry).jobs.is_empty());
+    let effects = registry.cancel_job(&whole, NOW.wall);
+    assert_eq!(effects.jobs[&whole.id].job.status, JobStatus::Cancelled);
+    assert_eq!(status(&registry, host), HostStatus::Idle);
+    schedule(&mut registry);
+    assert_eq!(
+        matching.try_recv().unwrap(),
+        CoordinatorMessage::CancelTask {
+            task_id: whole_task.task_id,
+            attempt: whole_task.attempt
+        },
+    );
+    assert_eq!(assignment(&mut matching).job_id, waiting.id);
+}
+
+#[test]
+fn unreal_and_unity_match_engine_versions_and_report_workload_progress() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let mut good = task_host(&[(16, None)]);
+    good.engines = vec![
+        EngineInstall {
+            engine: Engine::Unreal,
+            version: "5.6.1".into(),
+            path: "Unreal".into(),
+        },
+        EngineInstall {
+            engine: Engine::Unity,
+            version: "6000.3".into(),
+            path: "Unity".into(),
+        },
+    ];
+    let mut bad = good.clone();
+    bad.engines[0].version = "5.5".into();
+    bad.engines[1].version = "6000.2".into();
+    let mut mismatched = connect_spec(&mut registry, ConnId(1), host_id(1), bad, false);
+    let conn = ConnId(2);
+    let mut matching = connect_spec(&mut registry, conn, host_id(2), good, false);
+
+    let unreal = workload(
+        &mut registry,
+        json!({"engine": "unreal", "project_file": "file.uproject", "map": "map", "sequence": "seq",
+            "config": "cfg", "engine_version": "5.6", "frames": "1-3", "chunk_size": 2}),
+        NOW.wall,
+    );
+    let unity = workload(
+        &mut registry,
+        json!({"engine": "unity", "project_dir": ".", "execute_method": "Build.Run", "engine_version": "6000.3"}),
+        NOW.wall + 1,
+    );
+    for frames_done in [2, 3] {
+        schedule(&mut registry);
+        let task = assignment(&mut matching);
+        assert_eq!(task.job_id, unreal.id);
+        let finished = succeed(&mut registry, conn, &task);
+        assert_eq!(finished.jobs[&unreal.id].job.frames_done, frames_done);
+    }
+    schedule(&mut registry);
+    let task = assignment(&mut matching);
+    assert_eq!(task.job_id, unity.id);
+    let finished = succeed(&mut registry, conn, &task);
+    let job = &finished.jobs[&unity.id].job;
+    assert_eq!(
+        (job.status, job.frames_done, job.tasks_succeeded),
+        (JobStatus::Succeeded, 0, 1)
+    );
+    assert!(mismatched.try_recv().is_err());
 }
