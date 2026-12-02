@@ -1,0 +1,675 @@
+//! What the coordinator knows about every host. Pure state: each transition
+//! returns the browser events and database writes it causes, and `hub` runs them.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use protocol::{
+    BrowserEvent, CoordinatorMessage, Host, HostId, HostSpec, HostStatus, HostWithRecent,
+    Telemetry, TelemetryRollup, UnixMs, UserLogin,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::rollup::MinuteFold;
+
+pub const RECENT_SAMPLES: usize = 120;
+pub const OFFLINE_AFTER_MS: UnixMs = 10_000;
+
+/// One agent WebSocket connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnId(pub u64);
+
+pub type AgentTx = UnboundedSender<CoordinatorMessage>;
+
+#[derive(Debug)]
+enum Presence {
+    Offline,
+    Online(Online),
+}
+
+#[derive(Debug)]
+struct Online {
+    conn: ConnId,
+    /// Dropping this closes the agent's socket.
+    agent: AgentTx,
+    paused: bool,
+    last_report: UnixMs,
+}
+
+#[derive(Debug)]
+struct Entry {
+    owner: UserLogin,
+    spec: HostSpec,
+    last_seen: UnixMs,
+    presence: Presence,
+    recent: VecDeque<Telemetry>,
+    minute: Option<MinuteFold>,
+}
+
+impl Entry {
+    fn status(&self) -> HostStatus {
+        match &self.presence {
+            Presence::Offline => HostStatus::Offline,
+            Presence::Online(Online { paused: true, .. }) => HostStatus::Paused,
+            Presence::Online(Online { paused: false, .. }) => HostStatus::Idle,
+        }
+    }
+
+    fn host(&self, id: HostId) -> Host {
+        Host {
+            id,
+            owner: self.owner.clone(),
+            spec: self.spec.clone(),
+            status: self.status(),
+            last_seen: self.last_seen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Write {
+    Host(Host),
+    Rollup(HostId, TelemetryRollup),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Effects {
+    pub events: Vec<BrowserEvent>,
+    pub writes: Vec<Write>,
+}
+
+/// What an agent's `Hello` claims, plus the login of the connection that sent it.
+#[derive(Debug)]
+pub struct Hello {
+    pub owner: UserLogin,
+    pub host_id: HostId,
+    pub spec: HostSpec,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloError {
+    OwnedBy(UserLogin),
+    AlreadyConnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseError {
+    UnknownHost,
+    NotOwner,
+    Offline,
+}
+
+#[derive(Debug, Default)]
+pub struct Registry {
+    hosts: BTreeMap<HostId, Entry>,
+    conns: HashMap<ConnId, HostId>,
+}
+
+impl Registry {
+    /// Hosts loaded from the database start offline until their agent says hello.
+    pub fn load(hosts: Vec<Host>) -> Self {
+        let hosts = hosts
+            .into_iter()
+            .map(|h| {
+                let entry = Entry {
+                    owner: h.owner,
+                    spec: h.spec,
+                    last_seen: h.last_seen,
+                    presence: Presence::Offline,
+                    recent: VecDeque::new(),
+                    minute: None,
+                };
+                (h.id, entry)
+            })
+            .collect();
+        Registry {
+            hosts,
+            conns: HashMap::new(),
+        }
+    }
+
+    pub fn hosts(&self) -> Vec<HostWithRecent> {
+        self.hosts
+            .iter()
+            .map(|(id, e)| HostWithRecent {
+                host: e.host(*id),
+                recent: e.recent.iter().cloned().collect(),
+            })
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> BrowserEvent {
+        BrowserEvent::Snapshot {
+            hosts: self.hosts(),
+        }
+    }
+
+    pub fn hello(
+        &mut self,
+        conn: ConnId,
+        hello: Hello,
+        agent: AgentTx,
+        now: UnixMs,
+    ) -> Result<Effects, HelloError> {
+        let Hello {
+            owner,
+            host_id: id,
+            spec,
+            paused,
+        } = hello;
+        if let Some(existing) = self.hosts.get(&id) {
+            if existing.owner != owner {
+                return Err(HelloError::OwnedBy(existing.owner.clone()));
+            }
+            if matches!(existing.presence, Presence::Online(_)) {
+                return Err(HelloError::AlreadyConnected);
+            }
+        }
+        // The agent hears Welcome before anything the registry sends later.
+        let _ = agent.send(CoordinatorMessage::Welcome {
+            owner: owner.clone(),
+        });
+        let online = Online {
+            conn,
+            agent,
+            paused,
+            last_report: now,
+        };
+        let entry = self.hosts.entry(id).or_insert_with(|| Entry {
+            owner,
+            spec: spec.clone(),
+            last_seen: now,
+            presence: Presence::Offline,
+            recent: VecDeque::new(),
+            minute: None,
+        });
+        entry.spec = spec;
+        entry.last_seen = now;
+        entry.presence = Presence::Online(online);
+        self.conns.insert(conn, id);
+        Ok(upserted(id, entry))
+    }
+
+    pub fn telemetry(&mut self, conn: ConnId, sample: Telemetry, now: UnixMs) -> Effects {
+        let Some((id, entry)) = self.connected(conn) else {
+            return Effects::default();
+        };
+        let Presence::Online(online) = &mut entry.presence else {
+            return Effects::default();
+        };
+        online.last_report = now;
+        entry.last_seen = now;
+        let mut effects = Effects::default();
+        match &mut entry.minute {
+            None => entry.minute = Some(MinuteFold::new(&sample)),
+            Some(fold) => {
+                if let Some(closed) = fold.push(&sample) {
+                    effects.writes.push(Write::Rollup(id, closed));
+                }
+            }
+        }
+        if entry.recent.len() == RECENT_SAMPLES {
+            entry.recent.pop_front();
+        }
+        entry.recent.push_back(sample.clone());
+        effects.events.push(BrowserEvent::HostTelemetry {
+            host_id: id,
+            sample,
+        });
+        effects
+    }
+
+    pub fn paused_changed(&mut self, conn: ConnId, paused: bool) -> Effects {
+        let Some((id, entry)) = self.connected(conn) else {
+            return Effects::default();
+        };
+        let Presence::Online(online) = &mut entry.presence else {
+            return Effects::default();
+        };
+        if online.paused == paused {
+            return Effects::default();
+        }
+        online.paused = paused;
+        upserted(id, entry)
+    }
+
+    pub fn disconnected(&mut self, conn: ConnId) -> Effects {
+        match self.conns.get(&conn) {
+            Some(&id) => self.go_offline(id),
+            None => Effects::default(),
+        }
+    }
+
+    /// Takes offline every host whose agent has not reported for `OFFLINE_AFTER_MS`.
+    pub fn tick(&mut self, now: UnixMs) -> Effects {
+        let stale: Vec<HostId> = self
+            .hosts
+            .iter()
+            .filter(|(_, e)| matches!(&e.presence, Presence::Online(o) if now - o.last_report >= OFFLINE_AFTER_MS))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut effects = Effects::default();
+        for id in stale {
+            let more = self.go_offline(id);
+            effects.events.extend(more.events);
+            effects.writes.extend(more.writes);
+        }
+        effects
+    }
+
+    /// Asks the host's agent to pause or resume. Status changes only when the
+    /// agent confirms with `PausedChanged`.
+    pub fn request_pause(
+        &self,
+        id: HostId,
+        caller: &UserLogin,
+        paused: bool,
+    ) -> Result<(), PauseError> {
+        let entry = self.hosts.get(&id).ok_or(PauseError::UnknownHost)?;
+        if &entry.owner != caller {
+            return Err(PauseError::NotOwner);
+        }
+        match &entry.presence {
+            Presence::Offline => Err(PauseError::Offline),
+            Presence::Online(online) => {
+                let _ = online.agent.send(CoordinatorMessage::SetPaused { paused });
+                Ok(())
+            }
+        }
+    }
+
+    /// The host that `conn` currently speaks for.
+    fn connected(&mut self, conn: ConnId) -> Option<(HostId, &mut Entry)> {
+        let id = *self.conns.get(&conn)?;
+        Some((id, self.hosts.get_mut(&id)?))
+    }
+
+    fn go_offline(&mut self, id: HostId) -> Effects {
+        let Some(entry) = self.hosts.get_mut(&id) else {
+            return Effects::default();
+        };
+        let Presence::Online(online) = std::mem::replace(&mut entry.presence, Presence::Offline)
+        else {
+            return Effects::default();
+        };
+        self.conns.remove(&online.conn);
+        let mut effects = upserted(id, entry);
+        if let Some(fold) = entry.minute.take() {
+            effects.writes.push(Write::Rollup(id, fold.close()));
+        }
+        effects
+    }
+}
+
+fn upserted(id: HostId, entry: &Entry) -> Effects {
+    let host = entry.host(id);
+    Effects {
+        events: vec![BrowserEvent::HostUpserted { host: host.clone() }],
+        writes: vec![Write::Host(host)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::CpuSpec;
+    use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::rollup::tests::sample;
+
+    const T0: UnixMs = 1_700_000_040_000;
+
+    fn spec(hostname: &str) -> HostSpec {
+        HostSpec {
+            hostname: hostname.into(),
+            os: "Linux".into(),
+            kernel: "6".into(),
+            agent_version: "0.1.0".into(),
+            cpu: CpuSpec {
+                model: "cpu".into(),
+                physical_cores: 8,
+                threads: 16,
+                max_mhz: 5000,
+            },
+            ram_bytes: 64,
+            disks: vec![],
+            gpus: vec![],
+            engines: vec![],
+        }
+    }
+
+    fn alice() -> UserLogin {
+        UserLogin("alice@github".into())
+    }
+
+    fn bob() -> UserLogin {
+        UserLogin("bob@github".into())
+    }
+
+    fn host_id(n: u128) -> HostId {
+        HostId(Uuid::from_u128(n))
+    }
+
+    struct Agent {
+        conn: ConnId,
+        rx: UnboundedReceiver<CoordinatorMessage>,
+    }
+
+    impl Agent {
+        fn received(&mut self) -> Vec<CoordinatorMessage> {
+            std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+        }
+
+        fn socket_closed(&mut self) -> bool {
+            self.received();
+            self.rx.try_recv() == Err(TryRecvError::Disconnected)
+        }
+    }
+
+    fn connect(
+        reg: &mut Registry,
+        conn: u64,
+        owner: UserLogin,
+        id: HostId,
+        paused: bool,
+        now: UnixMs,
+    ) -> (Agent, Result<Effects, HelloError>) {
+        let (tx, rx) = unbounded_channel();
+        let result = reg.hello(
+            ConnId(conn),
+            Hello {
+                owner,
+                host_id: id,
+                spec: spec("box"),
+                paused,
+            },
+            tx,
+            now,
+        );
+        (
+            Agent {
+                conn: ConnId(conn),
+                rx,
+            },
+            result,
+        )
+    }
+
+    fn status(reg: &Registry, id: HostId) -> HostStatus {
+        reg.hosts()
+            .into_iter()
+            .find(|h| h.host.id == id)
+            .unwrap()
+            .host
+            .status
+    }
+
+    #[test]
+    fn hello_registers_an_idle_host_owned_by_the_caller() {
+        let mut reg = Registry::default();
+        let (mut agent, result) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+
+        let effects = result.unwrap();
+        let host = reg.hosts()[0].host.clone();
+        assert_eq!(
+            (host.id, host.owner.clone(), host.status, host.last_seen),
+            (host_id(1), alice(), HostStatus::Idle, T0)
+        );
+        assert_eq!(
+            effects.events,
+            vec![BrowserEvent::HostUpserted { host: host.clone() }]
+        );
+        assert_eq!(effects.writes, vec![Write::Host(host)]);
+        assert_eq!(
+            agent.received(),
+            vec![CoordinatorMessage::Welcome { owner: alice() }]
+        );
+    }
+
+    #[test]
+    fn hello_from_another_owner_is_rejected_and_the_host_keeps_its_owner() {
+        let mut reg = Registry::default();
+        connect(&mut reg, 1, alice(), host_id(1), false, T0)
+            .1
+            .unwrap();
+
+        let (mut intruder, result) = connect(&mut reg, 2, bob(), host_id(1), true, T0);
+
+        assert_eq!(result, Err(HelloError::OwnedBy(alice())));
+        assert!(intruder.socket_closed());
+        assert_eq!(reg.hosts()[0].host.owner, alice());
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+    }
+
+    #[test]
+    fn repeated_hello_after_disconnect_updates_the_same_host() {
+        let mut reg = Registry::default();
+        let (first, res) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        res.unwrap();
+        reg.disconnected(first.conn);
+        let (tx, _rx) = unbounded_channel();
+
+        let hello = Hello {
+            owner: alice(),
+            host_id: host_id(1),
+            spec: spec("renamed"),
+            paused: false,
+        };
+        reg.hello(ConnId(2), hello, tx, T0 + 5).unwrap();
+
+        let hosts = reg.hosts();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host.spec.hostname, "renamed");
+        assert_eq!(hosts[0].host.last_seen, T0 + 5);
+        assert_eq!(hosts[0].host.status, HostStatus::Idle);
+    }
+
+    #[test]
+    fn agent_reports_drive_paused_and_idle() {
+        let mut reg = Registry::default();
+        let (agent, result) = connect(&mut reg, 1, alice(), host_id(1), true, T0);
+        result.unwrap();
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Paused);
+
+        let effects = reg.paused_changed(agent.conn, false);
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+        assert!(
+            matches!(&effects.events[..], [BrowserEvent::HostUpserted { host }] if host.status == HostStatus::Idle)
+        );
+
+        reg.paused_changed(agent.conn, true);
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Paused);
+        assert_eq!(reg.paused_changed(agent.conn, true), Effects::default());
+    }
+
+    #[test]
+    fn socket_close_takes_the_host_offline_and_keeps_it_listed() {
+        let mut reg = Registry::default();
+        let (agent, result) = connect(&mut reg, 1, alice(), host_id(1), true, T0);
+        result.unwrap();
+
+        let effects = reg.disconnected(agent.conn);
+
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
+        assert!(
+            matches!(&effects.events[..], [BrowserEvent::HostUpserted { host }] if host.status == HostStatus::Offline)
+        );
+        assert_eq!(reg.paused_changed(agent.conn, false), Effects::default());
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
+    }
+
+    #[test]
+    fn duplicate_live_connection_is_refused_without_disturbing_active_agent() {
+        let mut reg = Registry::default();
+        let (mut active, res) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        res.unwrap();
+        active.received();
+
+        let (mut duplicate, res) = connect(&mut reg, 2, alice(), host_id(1), true, T0 + 1);
+        assert_eq!(res, Err(HelloError::AlreadyConnected));
+        assert!(duplicate.socket_closed());
+        assert!(!active.socket_closed());
+
+        assert_eq!(
+            reg.telemetry(duplicate.conn, sample(T0 + 2, 99.0, 99, vec![]), T0 + 2),
+            Effects::default()
+        );
+        assert_eq!(reg.disconnected(duplicate.conn), Effects::default());
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+        assert!(reg.hosts()[0].recent.is_empty());
+
+        let effects = reg.telemetry(active.conn, sample(T0 + 3, 25.0, 42, vec![]), T0 + 3);
+        assert_eq!(effects.events.len(), 1);
+        assert_eq!(reg.hosts()[0].recent.len(), 1);
+    }
+
+    #[test]
+    fn agent_can_reconnect_after_silence_timeout() {
+        let mut reg = Registry::default();
+        let (mut first, res) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        res.unwrap();
+        reg.tick(T0 + OFFLINE_AFTER_MS);
+        assert!(first.socket_closed());
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
+
+        let (mut second, res) = connect(&mut reg, 2, alice(), host_id(1), false, T0 + OFFLINE_AFTER_MS + 1);
+        res.unwrap();
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+        assert_eq!(
+            second.received(),
+            vec![CoordinatorMessage::Welcome { owner: alice() }]
+        );
+    }
+
+    #[test]
+    fn silence_for_ten_seconds_takes_the_host_offline_and_closes_its_socket() {
+        let mut reg = Registry::default();
+        let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        reg.telemetry(agent.conn, sample(T0 + 1_000, 1.0, 1, vec![]), T0 + 1_000);
+
+        assert_eq!(reg.tick(T0 + 10_999), Effects::default());
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+
+        let effects = reg.tick(T0 + 11_000);
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
+        assert!(
+            matches!(&effects.events[..], [BrowserEvent::HostUpserted { host }] if host.status == HostStatus::Offline)
+        );
+        assert!(agent.socket_closed());
+    }
+
+    #[test]
+    fn going_offline_writes_the_open_minute() {
+        let mut reg = Registry::default();
+        let (agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        reg.telemetry(agent.conn, sample(T0 + 1_000, 40.0, 7, vec![]), T0 + 1_000);
+
+        let effects = reg.disconnected(agent.conn);
+
+        let rollups: Vec<_> = effects
+            .writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Rollup(id, r) => Some((*id, r.minute, r.cpu_util_avg)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rollups, vec![(host_id(1), T0, 40.0)]);
+    }
+
+    #[test]
+    fn telemetry_is_broadcast_kept_for_120_samples_and_rolled_up_per_minute() {
+        let mut reg = Registry::default();
+        let (agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        let mut rollups = vec![];
+        let mut events = 0;
+        for s in 0..150 {
+            let at = T0 + s * 1_000;
+            let effects = reg.telemetry(agent.conn, sample(at, 10.0, s as u64, vec![]), at);
+            events += effects.events.iter().filter(|e| matches!(e, BrowserEvent::HostTelemetry { host_id: h, .. } if *h == host_id(1))).count();
+            rollups.extend(effects.writes.into_iter().filter_map(|w| match w {
+                Write::Rollup(_, r) => Some(r),
+                _ => None,
+            }));
+        }
+
+        assert_eq!(events, 150);
+        let recent = &reg.hosts()[0].recent;
+        assert_eq!(recent.len(), 120);
+        assert_eq!(
+            (recent[0].ram_used_bytes, recent[119].ram_used_bytes),
+            (30, 149)
+        );
+        assert_eq!(
+            rollups
+                .iter()
+                .map(|r| (r.minute, r.ram_used_max))
+                .collect::<Vec<_>>(),
+            vec![(T0, 59), (T0 + 60_000, 119)]
+        );
+    }
+
+    #[test]
+    fn only_the_owner_can_pause_and_the_agent_decides_the_status() {
+        let mut reg = Registry::default();
+        let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        agent.received();
+
+        assert_eq!(
+            reg.request_pause(host_id(1), &bob(), true),
+            Err(PauseError::NotOwner)
+        );
+        assert_eq!(agent.received(), vec![]);
+
+        assert_eq!(reg.request_pause(host_id(1), &alice(), true), Ok(()));
+        assert_eq!(
+            agent.received(),
+            vec![CoordinatorMessage::SetPaused { paused: true }]
+        );
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+
+        reg.paused_changed(agent.conn, true);
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Paused);
+    }
+
+    #[test]
+    fn pausing_an_unknown_or_offline_host_fails() {
+        let mut reg = Registry::default();
+        let (agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        reg.disconnected(agent.conn);
+
+        assert_eq!(
+            reg.request_pause(host_id(1), &alice(), true),
+            Err(PauseError::Offline)
+        );
+        assert_eq!(
+            reg.request_pause(host_id(2), &alice(), true),
+            Err(PauseError::UnknownHost)
+        );
+    }
+
+    #[test]
+    fn loaded_hosts_start_offline_until_their_agent_returns() {
+        let stored = Host {
+            id: host_id(1),
+            owner: alice(),
+            spec: spec("box"),
+            status: HostStatus::Idle,
+            last_seen: T0,
+        };
+        let mut reg = Registry::load(vec![stored]);
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
+        assert_eq!(reg.hosts()[0].host.last_seen, T0);
+
+        assert_eq!(
+            connect(&mut reg, 1, bob(), host_id(1), false, T0 + 1).1,
+            Err(HelloError::OwnedBy(alice()))
+        );
+        connect(&mut reg, 2, alice(), host_id(1), false, T0 + 1)
+            .1
+            .unwrap();
+        assert_eq!(status(&reg, host_id(1)), HostStatus::Idle);
+    }
+}
