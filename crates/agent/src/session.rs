@@ -11,8 +11,8 @@ use std::{
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentMessage, CoordinatorMessage, Engine, EngineInstall, HostId, MAX_MESSAGE_BYTES,
-    TaskAssignment, TaskId, TaskOutcome, UserLogin,
+    AgentMessage, CoordinatorMessage, EngineInstall, HostId, MAX_MESSAGE_BYTES, TaskAssignment,
+    TaskId, TaskOutcome, TaskPayload, UserLogin,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use crate::{
     blobs::BlobStore,
     hardware::Hardware,
-    runner::{self, CancelReason, TaskEvent},
+    runner::{self, CancelReason, RunnerEnv, TaskEvent},
     state::StateDir,
 };
 
@@ -44,8 +44,71 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 struct ActiveTask {
     task_id: TaskId,
     attempt: u32,
+    whole_host: bool,
     cancel: watch::Sender<Option<CancelReason>>,
     handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ActiveTasks {
+    by_gpu: HashMap<u32, ActiveTask>,
+}
+
+impl ActiveTasks {
+    fn is_empty(&self) -> bool {
+        self.by_gpu.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.by_gpu.len()
+    }
+
+    fn has_whole_host(&self) -> bool {
+        self.by_gpu.values().any(|t| t.whole_host)
+    }
+
+    fn conflict_reason(&self, gpu_index: u32, whole_host: bool) -> Option<&'static str> {
+        if self.has_whole_host() {
+            return Some("host busy: whole-host task running");
+        }
+        if whole_host && !self.by_gpu.is_empty() {
+            return Some("host busy: gpu tasks running");
+        }
+        if self.by_gpu.contains_key(&gpu_index) {
+            return Some("gpu busy");
+        }
+        None
+    }
+
+    fn insert(&mut self, gpu_index: u32, task: ActiveTask) {
+        self.by_gpu.insert(gpu_index, task);
+    }
+
+    fn remove_if_match(&mut self, gpu_index: u32, task_id: TaskId, attempt: u32) {
+        if self
+            .by_gpu
+            .get(&gpu_index)
+            .is_some_and(|t| t.task_id == task_id && t.attempt == attempt)
+        {
+            self.by_gpu.remove(&gpu_index);
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &ActiveTask> {
+        self.by_gpu.values()
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = (u32, ActiveTask)> + '_ {
+        self.by_gpu.drain()
+    }
+}
+
+fn is_whole_host(payload: &TaskPayload) -> bool {
+    matches!(
+        payload,
+        TaskPayload::Command { whole_host: true, .. }
+            | TaskPayload::Container { whole_host: true, .. }
+    )
 }
 
 pub async fn run(
@@ -154,7 +217,10 @@ async fn connect(
     .await
     .context("timed out connecting")??;
     let spec = hardware.spec(engines);
-    let blender_path = select_blender_path(&spec.engines, engines);
+    let runner_env = RunnerEnv {
+        engines: ordered_engines(&spec.engines, engines),
+        gpu_count: spec.gpus.len(),
+    };
     let mut reported_paused = state.is_paused();
     send(
         &mut socket,
@@ -171,12 +237,12 @@ async fn connect(
     info!(owner = owner.0, "registered with coordinator");
     *backoff = MIN_BACKOFF;
 
-    let mut active: HashMap<u32, ActiveTask> = HashMap::new();
+    let mut active = ActiveTasks::default();
     let result = session_loop(
         &mut socket,
         state,
         blobs,
-        blender_path,
+        runner_env,
         hardware,
         &mut reported_paused,
         &mut active,
@@ -192,10 +258,10 @@ async fn session_loop(
     socket: &mut Socket,
     state: &StateDir,
     blobs: &BlobStore,
-    blender_path: Option<PathBuf>,
+    runner_env: RunnerEnv,
     hardware: &mut Hardware,
     reported_paused: &mut bool,
-    active: &mut HashMap<u32, ActiveTask>,
+    active: &mut ActiveTasks,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
     let (task_events_tx, mut task_events_rx) = mpsc::unbounded_channel::<TaskEvent>();
@@ -249,7 +315,7 @@ async fn session_loop(
                             socket,
                             state,
                             blobs,
-                            &blender_path,
+                            &runner_env,
                             reported_paused,
                             active,
                             &task_events_tx,
@@ -269,12 +335,7 @@ async fn session_loop(
                         send_with_timeout(socket, &msg).await?;
                     }
                     TaskEvent::Done { gpu_index, task_id, attempt, outcome } => {
-                        if active
-                            .get(&gpu_index)
-                            .is_some_and(|t| t.task_id == task_id && t.attempt == attempt)
-                        {
-                            active.remove(&gpu_index);
-                        }
+                        active.remove_if_match(gpu_index, task_id, attempt);
                         if let Some(outcome) = outcome {
                             send_with_timeout(
                                 socket,
@@ -299,9 +360,9 @@ async fn handle_assign(
     socket: &mut Socket,
     state: &StateDir,
     blobs: &BlobStore,
-    blender_path: &Option<PathBuf>,
+    runner_env: &RunnerEnv,
     reported_paused: &mut bool,
-    active: &mut HashMap<u32, ActiveTask>,
+    active: &mut ActiveTasks,
     task_events_tx: &mpsc::UnboundedSender<TaskEvent>,
 ) -> anyhow::Result<()> {
     if state.is_paused() {
@@ -320,12 +381,15 @@ async fn handle_assign(
         return Ok(());
     }
 
-    if active.contains_key(&assignment.gpu_index) {
+    let whole_host = is_whole_host(&assignment.payload);
+    if let Some(reason) = active.conflict_reason(assignment.gpu_index, whole_host) {
         warn!(
             task = %assignment.task_id.0,
             attempt = assignment.attempt,
             gpu = assignment.gpu_index,
-            "refusing task assignment: gpu busy"
+            whole_host,
+            reason,
+            "refusing task assignment"
         );
         send_with_timeout(
             socket,
@@ -333,7 +397,7 @@ async fn handle_assign(
                 task_id: assignment.task_id,
                 attempt: assignment.attempt,
                 outcome: TaskOutcome::Failed {
-                    error: "gpu busy".into(),
+                    error: reason.into(),
                 },
             },
         )
@@ -347,7 +411,7 @@ async fn handle_assign(
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let handle = tokio::spawn(runner::run_task(
         assignment,
-        blender_path.clone(),
+        runner_env.clone(),
         blobs.clone(),
         state.clone(),
         task_events_tx.clone(),
@@ -358,6 +422,7 @@ async fn handle_assign(
         ActiveTask {
             task_id,
             attempt,
+            whole_host,
             cancel: cancel_tx,
             handle,
         },
@@ -365,7 +430,7 @@ async fn handle_assign(
     Ok(())
 }
 
-fn handle_cancel(task_id: TaskId, attempt: u32, active: &HashMap<u32, ActiveTask>) {
+fn handle_cancel(task_id: TaskId, attempt: u32, active: &ActiveTasks) {
     for task in active.values() {
         if task.task_id == task_id && task.attempt == attempt {
             info!(task = %task_id.0, attempt, "cancelling running task");
@@ -376,7 +441,7 @@ fn handle_cancel(task_id: TaskId, attempt: u32, active: &HashMap<u32, ActiveTask
     debug!(task = %task_id.0, attempt, "ignoring cancel for inactive task");
 }
 
-fn cancel_all(active: &HashMap<u32, ActiveTask>, reason: CancelReason) {
+fn cancel_all(active: &ActiveTasks, reason: CancelReason) {
     for task in active.values() {
         request_cancel(&task.cancel, reason);
     }
@@ -393,7 +458,7 @@ fn request_cancel(tx: &watch::Sender<Option<CancelReason>>, reason: CancelReason
     });
 }
 
-async fn shutdown_tasks(active: &mut HashMap<u32, ActiveTask>) {
+async fn shutdown_tasks(active: &mut ActiveTasks) {
     if active.is_empty() {
         return;
     }
@@ -404,15 +469,17 @@ async fn shutdown_tasks(active: &mut HashMap<u32, ActiveTask>) {
     }
 }
 
-fn select_blender_path(
-    all_engines: &[EngineInstall],
+fn ordered_engines(
+    spec_engines: &[EngineInstall],
     cli_engines: &[EngineInstall],
-) -> Option<PathBuf> {
-    cli_engines
-        .iter()
-        .chain(all_engines.iter())
-        .find(|e| e.engine == Engine::Blender)
-        .map(|e| PathBuf::from(&e.path))
+) -> Vec<EngineInstall> {
+    let mut out = cli_engines.to_vec();
+    for engine in spec_engines {
+        if !out.contains(engine) {
+            out.push(engine.clone());
+        }
+    }
+    out
 }
 
 type Socket =
@@ -573,5 +640,56 @@ mod tests {
             ended.is_some(),
             "still connected after an oversized message"
         );
+    }
+
+    #[tokio::test]
+    async fn whole_host_task_blocks_all_gpus_and_requires_idle_host() {
+        let mut active = ActiveTasks::default();
+        let t1 = TaskId(Uuid::new_v4());
+        let (tx1, _rx1) = watch::channel(None);
+        let h1 = tokio::spawn(async {});
+
+        // Single GPU task on GPU 0 blocks GPU 0 and blocks whole_host, but allows GPU 1.
+        assert_eq!(active.conflict_reason(0, false), None);
+        active.insert(
+            0,
+            ActiveTask {
+                task_id: t1,
+                attempt: 1,
+                whole_host: false,
+                cancel: tx1,
+                handle: h1,
+            },
+        );
+        assert_eq!(active.conflict_reason(0, false), Some("gpu busy"));
+        assert_eq!(active.conflict_reason(1, false), None);
+        assert!(active.conflict_reason(0, true).is_some());
+        assert!(active.conflict_reason(1, true).is_some());
+
+        active.remove_if_match(0, t1, 1);
+        assert!(active.is_empty());
+
+        // Whole-host task blocks every GPU slot and any other whole-host task.
+        let t2 = TaskId(Uuid::new_v4());
+        let (tx2, _rx2) = watch::channel(None);
+        let h2 = tokio::spawn(async {});
+        assert_eq!(active.conflict_reason(0, true), None);
+        active.insert(
+            0,
+            ActiveTask {
+                task_id: t2,
+                attempt: 1,
+                whole_host: true,
+                cancel: tx2,
+                handle: h2,
+            },
+        );
+        assert!(active.conflict_reason(0, false).is_some());
+        assert!(active.conflict_reason(1, false).is_some());
+        assert!(active.conflict_reason(0, true).is_some());
+
+        active.remove_if_match(0, t2, 1);
+        assert_eq!(active.conflict_reason(0, false), None);
+        assert_eq!(active.conflict_reason(1, false), None);
     }
 }

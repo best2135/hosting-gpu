@@ -43,6 +43,10 @@ impl BlobStore {
         Ok(PathBuf::from(home).join(".cache/hosting-gpu-agent"))
     }
 
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
     pub fn blob_path(&self, hash: &BlobHash) -> anyhow::Result<PathBuf> {
         validate_hash(&hash.0)?;
         Ok(self

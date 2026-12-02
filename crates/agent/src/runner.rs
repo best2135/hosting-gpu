@@ -1,5 +1,7 @@
-//! Runs one task attempt: stages blobs, spawns Blender, streams logs and
-//! progress, uploads outputs, and cleans up the work directory.
+//! Runs one task attempt across all Phase 3 workload types (Blender, Command,
+//! Container, Unreal, Unity): stages blobs, spawns the workload, streams logs
+//! and progress, uploads outputs, and cleans up the work directory and any
+//! running container on exit or cancellation.
 
 use std::{
     collections::VecDeque,
@@ -11,8 +13,8 @@ use std::{
 
 use anyhow::Context;
 use protocol::{
-    AgentMessage, BlobHash, CyclesDevice, InputFile, OutputFile, TaskAssignment, TaskId,
-    TaskOutcome, TaskPayload,
+    AgentMessage, BlobHash, CyclesDevice, Engine, EngineInstall, EnvVar, InputFile, JobId,
+    OutputFile, TaskAssignment, TaskId, TaskOutcome, TaskPayload,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -30,9 +32,16 @@ use crate::{
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const KILL_GRACE_PERIOD: Duration = Duration::from_secs(5);
+const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(5);
 const FAILURE_TAIL_LINES: usize = 50;
 /// Keep `TaskLog` frames comfortably below `protocol::MAX_MESSAGE_BYTES` (256 KiB).
 const LOG_BATCH_MAX_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct RunnerEnv {
+    pub engines: Vec<EngineInstall>,
+    pub gpu_count: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelReason {
@@ -44,7 +53,7 @@ pub enum CancelReason {
 
 #[derive(Debug)]
 pub enum TaskEvent {
-    Message(AgentMessage),
+    Message(Box<AgentMessage>),
     Done {
         gpu_index: u32,
         task_id: TaskId,
@@ -60,10 +69,29 @@ pub enum BlenderEvent {
     FrameTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressMode {
+    Blender,
+    Generic,
+}
+
+#[derive(Debug)]
+struct PreparedRun {
+    label: &'static str,
+    program: PathBuf,
+    args: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
+    current_dir: Option<PathBuf>,
+    ensure_dirs: Vec<PathBuf>,
+    progress_mode: ProgressMode,
+    parse_frame_numbers: bool,
+    container_name: Option<String>,
+}
+
 /// Runs `assignment` to completion, emitting `TaskEvent`s to the session.
 pub async fn run_task(
     assignment: TaskAssignment,
-    blender_path: Option<PathBuf>,
+    env: RunnerEnv,
     blobs: BlobStore,
     state: StateDir,
     events: mpsc::UnboundedSender<TaskEvent>,
@@ -73,15 +101,7 @@ pub async fn run_task(
     let attempt = assignment.attempt;
     let gpu_index = assignment.gpu_index;
 
-    let outcome = run_attempt(
-        &assignment,
-        blender_path.as_deref(),
-        &blobs,
-        &state,
-        &events,
-        &mut cancel_rx,
-    )
-    .await;
+    let outcome = run_attempt(&assignment, &env, &blobs, &state, &events, &mut cancel_rx).await;
 
     let _ = events.send(TaskEvent::Done {
         gpu_index,
@@ -93,7 +113,7 @@ pub async fn run_task(
 
 async fn run_attempt(
     assignment: &TaskAssignment,
-    blender_path: Option<&Path>,
+    env: &RunnerEnv,
     blobs: &BlobStore,
     state: &StateDir,
     events: &mpsc::UnboundedSender<TaskEvent>,
@@ -103,38 +123,13 @@ async fn run_attempt(
         return outcome_for_cancel(reason);
     }
 
-    let TaskPayload::Blender {
-        blend_file,
-        scene,
-        frames,
-        format,
-        device,
-    } = &assignment.payload;
-
-    let Some(blender_path) = blender_path else {
-        return Some(TaskOutcome::Failed {
-            error: "blender engine is not installed on this host".into(),
-        });
-    };
-
-    if frames.is_empty() {
-        return Some(TaskOutcome::Failed {
-            error: "task payload has no frames to render".into(),
-        });
-    }
-
-    let blend_rel = match validate_rel_path(blend_file) {
+    let work_path = state.work_dir(assignment.task_id, assignment.attempt);
+    let prepared = match prepare_run(assignment, env, &work_path, blobs.cache_dir()) {
         Ok(p) => p,
-        Err(e) => {
-            return Some(TaskOutcome::Failed {
-                error: format!("invalid blend_file path: {e:#}"),
-            });
-        }
+        Err(error) => return Some(TaskOutcome::Failed { error }),
     };
 
-    let work = match WorkDirGuard::create(state.work_dir(assignment.task_id, assignment.attempt))
-        .await
-    {
+    let work = match WorkDirGuard::create(work_path).await {
         Ok(w) => w,
         Err(e) => {
             return Some(TaskOutcome::Failed {
@@ -148,22 +143,25 @@ async fn run_attempt(
         return outcome;
     }
 
-    let args = blender_args(
-        work.path(),
-        &blend_rel,
-        scene.as_deref(),
-        format,
-        *device,
-        frames,
-    );
+    for dir in &prepared.ensure_dirs {
+        if let Err(e) = tokio::fs::create_dir_all(dir).await {
+            work.remove().await;
+            return Some(TaskOutcome::Failed {
+                error: format!("creating cache directory {}: {e:#}", dir.display()),
+            });
+        }
+    }
 
-    let mut cmd = Command::new(blender_path);
-    cmd.args(&args)
-        .env("CUDA_VISIBLE_DEVICES", assignment.gpu_index.to_string())
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
+        .envs(prepared.envs.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(dir) = &prepared.current_dir {
+        cmd.current_dir(dir);
+    }
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -172,7 +170,11 @@ async fn run_attempt(
         Err(e) => {
             work.remove().await;
             return Some(TaskOutcome::Failed {
-                error: format!("spawning blender ({}): {e}", blender_path.display()),
+                error: format!(
+                    "spawning {} ({}): {e}",
+                    prepared.label,
+                    prepared.program.display()
+                ),
             });
         }
     };
@@ -181,17 +183,19 @@ async fn run_attempt(
         task = %assignment.task_id.0,
         attempt = assignment.attempt,
         gpu = assignment.gpu_index,
+        workload = prepared.label,
         pid = child.id(),
-        "blender started"
+        "workload started"
     );
 
-    let _ = events.send(TaskEvent::Message(AgentMessage::TaskStarted {
+    let _ = events.send(TaskEvent::Message(Box::new(AgentMessage::TaskStarted {
         task_id: assignment.task_id,
         attempt: assignment.attempt,
-    }));
+    })));
 
-    let run_result = monitor_blender(
+    let run_result = monitor_process(
         &mut child,
+        &prepared,
         assignment.task_id,
         assignment.attempt,
         events,
@@ -203,7 +207,14 @@ async fn run_attempt(
         MonitorResult::Cancelled(reason) => outcome_for_cancel(reason),
         MonitorResult::Exited { status, tail } => {
             if status.success() {
-                match collect_and_upload_outputs(&work.out_dir(), blobs, cancel_rx).await {
+                match collect_and_upload_outputs(
+                    &work.out_dir(),
+                    prepared.parse_frame_numbers,
+                    blobs,
+                    cancel_rx,
+                )
+                .await
+                {
                     UploadResult::Uploaded(outputs) => Some(TaskOutcome::Succeeded { outputs }),
                     UploadResult::Cancelled(reason) => outcome_for_cancel(reason),
                     UploadResult::Failed(e) => Some(TaskOutcome::Failed {
@@ -212,17 +223,402 @@ async fn run_attempt(
                 }
             } else {
                 Some(TaskOutcome::Failed {
-                    error: format_failure(status, &tail),
+                    error: format_failure(prepared.label, status, &tail),
                 })
             }
         }
         MonitorResult::Error(e) => Some(TaskOutcome::Failed {
-            error: format!("monitoring blender: {e:#}"),
+            error: format!("monitoring {}: {e:#}", prepared.label),
         }),
     };
 
     work.remove().await;
     outcome
+}
+
+fn prepare_run(
+    assignment: &TaskAssignment,
+    env: &RunnerEnv,
+    work_dir: &Path,
+    cache_dir: &Path,
+) -> Result<PreparedRun, String> {
+    match &assignment.payload {
+        TaskPayload::Blender {
+            blend_file,
+            scene,
+            frames,
+            format,
+            device,
+            render_engine,
+            samples,
+            resolution,
+            python_script,
+        } => {
+            let Some(install) = find_engine(&env.engines, Engine::Blender, None) else {
+                return Err("blender engine is not installed on this host".into());
+            };
+            if frames.is_empty() {
+                return Err("task payload has no frames to render".into());
+            }
+            if let Some(re) = render_engine.as_deref()
+                && (re.is_empty() || re.contains('\0') || re.contains('\n') || re.contains('\r'))
+            {
+                return Err(format!("invalid render_engine {re:?}"));
+            }
+            if matches!(samples, Some(0)) {
+                return Err("samples must be greater than 0".into());
+            }
+            if matches!(resolution, Some([0, _]) | Some([_, 0])) {
+                return Err("resolution dimensions must be greater than 0".into());
+            }
+
+            let blend_rel = validate_rel_path(blend_file)
+                .map_err(|e| format!("invalid blend_file path: {e:#}"))?;
+            let script_rel = match python_script.as_deref() {
+                Some(p) => Some(
+                    validate_rel_path(p)
+                        .map_err(|e| format!("invalid python_script path: {e:#}"))?,
+                ),
+                None => None,
+            };
+
+            let args = blender_args(
+                work_dir,
+                &blend_rel,
+                scene.as_deref(),
+                format,
+                *device,
+                frames,
+                render_engine.as_deref(),
+                *samples,
+                *resolution,
+                script_rel.as_deref(),
+            );
+            let mut envs = Vec::new();
+            if env.gpu_count > 0 {
+                envs.push((
+                    OsString::from("CUDA_VISIBLE_DEVICES"),
+                    OsString::from(assignment.gpu_index.to_string()),
+                ));
+            }
+            Ok(PreparedRun {
+                label: "blender",
+                program: PathBuf::from(&install.path),
+                args,
+                envs,
+                current_dir: None,
+                ensure_dirs: Vec::new(),
+                progress_mode: ProgressMode::Blender,
+                parse_frame_numbers: true,
+                container_name: None,
+            })
+        }
+
+        TaskPayload::Command {
+            script,
+            env: custom_env,
+            task_index,
+            task_count,
+            whole_host,
+        } => {
+            if script.trim().is_empty() {
+                return Err("command script is empty".into());
+            }
+            validate_env_vars(custom_env).map_err(|e| format!("invalid env var: {e:#}"))?;
+
+            let envs = command_env(
+                work_dir,
+                assignment.job_id,
+                *task_index,
+                *task_count,
+                custom_env,
+                assignment.gpu_index,
+                env.gpu_count,
+                *whole_host,
+            );
+
+            Ok(PreparedRun {
+                label: "command",
+                program: PathBuf::from("sh"),
+                args: vec![OsString::from("-c"), OsString::from(script)],
+                envs,
+                current_dir: Some(work_dir.to_path_buf()),
+                ensure_dirs: Vec::new(),
+                progress_mode: ProgressMode::Generic,
+                parse_frame_numbers: false,
+                container_name: None,
+            })
+        }
+
+        TaskPayload::Container {
+            image,
+            command,
+            env: custom_env,
+            task_index,
+            task_count,
+            use_gpu,
+            whole_host,
+        } => {
+            if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c == '\0') {
+                return Err(format!("invalid container image {image:?}"));
+            }
+            validate_env_vars(custom_env).map_err(|e| format!("invalid env var: {e:#}"))?;
+
+            let cname = container_name(assignment.task_id, assignment.attempt);
+            let hf_cache = cache_dir.join("huggingface");
+            let datasets_cache = cache_dir.join("datasets");
+            let args = docker_args(
+                &cname,
+                work_dir,
+                &hf_cache,
+                &datasets_cache,
+                assignment.job_id,
+                assignment.gpu_index,
+                image,
+                command,
+                custom_env,
+                *task_index,
+                *task_count,
+                *use_gpu,
+                *whole_host,
+            );
+
+            Ok(PreparedRun {
+                label: "container",
+                program: PathBuf::from("docker"),
+                args,
+                envs: Vec::new(),
+                current_dir: None,
+                ensure_dirs: vec![hf_cache, datasets_cache],
+                progress_mode: ProgressMode::Generic,
+                parse_frame_numbers: false,
+                container_name: Some(cname),
+            })
+        }
+
+        TaskPayload::Unreal {
+            project_file,
+            map,
+            sequence,
+            config,
+            engine_version,
+            frames,
+        } => {
+            let Some(install) = find_engine(&env.engines, Engine::Unreal, engine_version.as_deref())
+            else {
+                return Err(match engine_version.as_deref() {
+                    Some(v) => format!("unreal engine {v} is not installed on this host"),
+                    None => "unreal engine is not installed on this host".into(),
+                });
+            };
+            if project_file.is_empty() {
+                return Err("unreal project_file is empty".into());
+            }
+            if map.is_empty() || sequence.is_empty() || config.is_empty() {
+                return Err("unreal map, sequence, and config must be non-empty".into());
+            }
+
+            let project_path = resolve_unreal_project_path(
+                work_dir,
+                project_file,
+                !assignment.inputs.is_empty(),
+            )
+            .map_err(|e| format!("invalid project_file path: {e:#}"))?;
+            let program = resolve_unreal_executable(Path::new(&install.path));
+            let args = unreal_args(&project_path, work_dir, map, sequence, config, frames);
+
+            let mut envs = vec![
+                (
+                    OsString::from("OUT_DIR"),
+                    work_dir.join("out").into_os_string(),
+                ),
+                (OsString::from("WORK_DIR"), work_dir.as_os_str().to_owned()),
+                (
+                    OsString::from("JOB_ID"),
+                    OsString::from(assignment.job_id.0.to_string()),
+                ),
+            ];
+            if env.gpu_count > 0 {
+                envs.push((
+                    OsString::from("CUDA_VISIBLE_DEVICES"),
+                    OsString::from(assignment.gpu_index.to_string()),
+                ));
+            }
+
+            Ok(PreparedRun {
+                label: "unreal",
+                program,
+                args,
+                envs,
+                current_dir: None,
+                ensure_dirs: Vec::new(),
+                progress_mode: ProgressMode::Generic,
+                parse_frame_numbers: true,
+                container_name: None,
+            })
+        }
+
+        TaskPayload::Unity {
+            project_dir,
+            execute_method,
+            build_target,
+            engine_version,
+            extra_args,
+        } => {
+            let Some(install) = find_engine(&env.engines, Engine::Unity, engine_version.as_deref())
+            else {
+                return Err(match engine_version.as_deref() {
+                    Some(v) => format!("unity engine {v} is not installed on this host"),
+                    None => "unity engine is not installed on this host".into(),
+                });
+            };
+            if execute_method.trim().is_empty() {
+                return Err("unity execute_method is empty".into());
+            }
+
+            let project_path = resolve_unity_project_path(work_dir, project_dir)
+                .map_err(|e| format!("invalid project_dir path: {e:#}"))?;
+            let program = resolve_unity_executable(Path::new(&install.path));
+            let args = unity_args(
+                &project_path,
+                execute_method,
+                build_target.as_deref(),
+                extra_args,
+            );
+
+            let mut envs = vec![
+                (
+                    OsString::from("OUT_DIR"),
+                    work_dir.join("out").into_os_string(),
+                ),
+                (OsString::from("WORK_DIR"), work_dir.as_os_str().to_owned()),
+                (
+                    OsString::from("JOB_ID"),
+                    OsString::from(assignment.job_id.0.to_string()),
+                ),
+            ];
+            if env.gpu_count > 0 {
+                envs.push((
+                    OsString::from("CUDA_VISIBLE_DEVICES"),
+                    OsString::from(assignment.gpu_index.to_string()),
+                ));
+            }
+
+            Ok(PreparedRun {
+                label: "unity",
+                program,
+                args,
+                envs,
+                current_dir: None,
+                ensure_dirs: Vec::new(),
+                progress_mode: ProgressMode::Generic,
+                parse_frame_numbers: false,
+                container_name: None,
+            })
+        }
+    }
+}
+
+pub fn find_engine<'a>(
+    engines: &'a [EngineInstall],
+    kind: Engine,
+    version_prefix: Option<&str>,
+) -> Option<&'a EngineInstall> {
+    let prefix = version_prefix.filter(|p| !p.is_empty());
+    let Some(prefix) = prefix else {
+        return engines.iter().find(|e| e.engine == kind);
+    };
+
+    // Prefer exact match, then boundary-aligned prefix (e.g. "5.4" -> "5.4.2"),
+    // then any starts_with match.
+    engines
+        .iter()
+        .find(|e| e.engine == kind && e.version == prefix)
+        .or_else(|| {
+            engines.iter().find(|e| {
+                e.engine == kind
+                    && e.version
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+            })
+        })
+        .or_else(|| {
+            engines
+                .iter()
+                .find(|e| e.engine == kind && e.version.starts_with(prefix))
+        })
+}
+
+pub fn container_name(task_id: TaskId, attempt: u32) -> String {
+    format!("hosting-gpu-{}-{attempt}", task_id.0)
+}
+
+fn validate_env_vars(vars: &[EnvVar]) -> anyhow::Result<()> {
+    for var in vars {
+        if var.key.is_empty() || var.key.contains('=') || var.key.contains('\0') {
+            anyhow::bail!("invalid environment variable key {:?}", var.key);
+        }
+        if var.value.contains('\0') {
+            anyhow::bail!("environment variable {:?} contains NUL byte", var.key);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_unreal_project_path(
+    work_dir: &Path,
+    project_file: &str,
+    has_inputs: bool,
+) -> anyhow::Result<PathBuf> {
+    if !has_inputs && Path::new(project_file).is_absolute() {
+        if project_file.contains('\0') || project_file.contains('\\') {
+            anyhow::bail!("unsafe project_file path {project_file:?}");
+        }
+        for comp in Path::new(project_file).components() {
+            if matches!(comp, Component::ParentDir) {
+                anyhow::bail!("unsafe project_file path {project_file:?}");
+            }
+        }
+        return Ok(PathBuf::from(project_file));
+    }
+    Ok(work_dir.join(validate_rel_path(project_file)?))
+}
+
+fn resolve_unreal_executable(install_path: &Path) -> PathBuf {
+    if install_path.is_dir() {
+        let nested = install_path.join("Engine/Binaries/Linux/UnrealEditor-Cmd");
+        if nested.is_file() {
+            return nested;
+        }
+        let direct = install_path.join("UnrealEditor-Cmd");
+        if direct.is_file() {
+            return direct;
+        }
+        return nested;
+    }
+    install_path.to_path_buf()
+}
+
+fn resolve_unity_project_path(work_dir: &Path, project_dir: &str) -> anyhow::Result<PathBuf> {
+    if project_dir == "." {
+        return Ok(work_dir.to_path_buf());
+    }
+    Ok(work_dir.join(validate_rel_path(project_dir)?))
+}
+
+fn resolve_unity_executable(install_path: &Path) -> PathBuf {
+    if install_path.is_dir() {
+        let nested = install_path.join("Editor/Unity");
+        if nested.is_file() {
+            return nested;
+        }
+        let direct = install_path.join("Unity");
+        if direct.is_file() {
+            return direct;
+        }
+        return nested;
+    }
+    install_path.to_path_buf()
 }
 
 fn outcome_for_cancel(reason: CancelReason) -> Option<TaskOutcome> {
@@ -289,8 +685,9 @@ enum MonitorResult {
     Error(anyhow::Error),
 }
 
-async fn monitor_blender(
+async fn monitor_process(
     child: &mut Child,
+    prepared: &PreparedRun,
     task_id: TaskId,
     attempt: u32,
     events: &mpsc::UnboundedSender<TaskEvent>,
@@ -319,7 +716,7 @@ async fn monitor_blender(
     while stdout.is_some() || stderr.is_some() {
         tokio::select! {
             reason = wait_cancel(cancel_rx) => {
-                terminate_child(child).await;
+                cleanup_process(child, prepared.label, prepared.container_name.as_deref()).await;
                 if reason == CancelReason::ReportCancelled {
                     flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
                 }
@@ -339,6 +736,7 @@ async fn monitor_blender(
                 match line {
                     Ok(Some(text)) => handle_line(
                         text,
+                        prepared.progress_mode,
                         task_id,
                         attempt,
                         events,
@@ -352,7 +750,7 @@ async fn monitor_blender(
                     ),
                     Ok(None) => stdout = None,
                     Err(e) => {
-                        warn!("reading blender stdout: {e}");
+                        warn!(workload = prepared.label, "reading stdout: {e}");
                         stdout = None;
                     }
                 }
@@ -361,6 +759,7 @@ async fn monitor_blender(
                 match line {
                     Ok(Some(text)) => handle_line(
                         text,
+                        prepared.progress_mode,
                         task_id,
                         attempt,
                         events,
@@ -374,7 +773,7 @@ async fn monitor_blender(
                     ),
                     Ok(None) => stderr = None,
                     Err(e) => {
-                        warn!("reading blender stderr: {e}");
+                        warn!(workload = prepared.label, "reading stderr: {e}");
                         stderr = None;
                     }
                 }
@@ -384,7 +783,7 @@ async fn monitor_blender(
 
     let status = tokio::select! {
         reason = wait_cancel(cancel_rx) => {
-            terminate_child(child).await;
+            cleanup_process(child, prepared.label, prepared.container_name.as_deref()).await;
             if reason == CancelReason::ReportCancelled {
                 flush_logs(events, task_id, attempt, &mut pending_logs, &mut pending_log_bytes);
             }
@@ -396,6 +795,9 @@ async fn monitor_blender(
         },
     };
 
+    if progress_dirty {
+        send_progress(events, task_id, attempt, frames_done, frame_progress);
+    }
     flush_logs(
         events,
         task_id,
@@ -413,6 +815,7 @@ async fn monitor_blender(
 #[allow(clippy::too_many_arguments)]
 fn handle_line(
     line: String,
+    progress_mode: ProgressMode,
     task_id: TaskId,
     attempt: u32,
     events: &mpsc::UnboundedSender<TaskEvent>,
@@ -433,32 +836,84 @@ fn handle_line(
         flush_logs(events, task_id, attempt, pending_logs, pending_log_bytes);
     }
 
-    match parse_blender_line(&line) {
-        Some(BlenderEvent::Saved) => {
-            *frames_done += 1;
-            *frame_progress = None;
-            *progress_dirty = false;
-            *last_progress_sent = Some(Instant::now());
-            send_progress(events, task_id, attempt, *frames_done, None);
-        }
-        Some(BlenderEvent::Sample { done, total }) => {
-            *frame_progress = Some((done as f32 / total as f32).clamp(0.0, 1.0));
-            if last_progress_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
-                send_progress(events, task_id, attempt, *frames_done, *frame_progress);
+    match progress_mode {
+        ProgressMode::Blender => match parse_blender_line(&line) {
+            Some(BlenderEvent::Saved) => {
+                *frames_done += 1;
+                *frame_progress = None;
                 *progress_dirty = false;
                 *last_progress_sent = Some(Instant::now());
-            } else {
-                *progress_dirty = true;
+                send_progress(events, task_id, attempt, *frames_done, None);
+            }
+            Some(BlenderEvent::Sample { done, total }) => {
+                record_fraction_progress(
+                    (done as f32 / total as f32).clamp(0.0, 1.0),
+                    task_id,
+                    attempt,
+                    events,
+                    *frames_done,
+                    frame_progress,
+                    progress_dirty,
+                    last_progress_sent,
+                );
+            }
+            Some(BlenderEvent::FrameTime) => {
+                *frame_progress = None;
+            }
+            None => {
+                if let Some(p) = parse_progress_line(&line) {
+                    record_fraction_progress(
+                        p,
+                        task_id,
+                        attempt,
+                        events,
+                        *frames_done,
+                        frame_progress,
+                        progress_dirty,
+                        last_progress_sent,
+                    );
+                }
+            }
+        },
+        ProgressMode::Generic => {
+            if let Some(p) = parse_progress_line(&line) {
+                record_fraction_progress(
+                    p,
+                    task_id,
+                    attempt,
+                    events,
+                    0,
+                    frame_progress,
+                    progress_dirty,
+                    last_progress_sent,
+                );
             }
         }
-        Some(BlenderEvent::FrameTime) => {
-            *frame_progress = None;
-        }
-        None => {}
     }
 
     *pending_log_bytes += line.len() + 4;
     pending_logs.push(line);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_fraction_progress(
+    progress: f32,
+    task_id: TaskId,
+    attempt: u32,
+    events: &mpsc::UnboundedSender<TaskEvent>,
+    frames_done: u32,
+    frame_progress: &mut Option<f32>,
+    progress_dirty: &mut bool,
+    last_progress_sent: &mut Option<Instant>,
+) {
+    *frame_progress = Some(progress);
+    if last_progress_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+        send_progress(events, task_id, attempt, frames_done, *frame_progress);
+        *progress_dirty = false;
+        *last_progress_sent = Some(Instant::now());
+    } else {
+        *progress_dirty = true;
+    }
 }
 
 fn flush_logs(
@@ -473,11 +928,11 @@ fn flush_logs(
     }
     let lines = std::mem::take(pending_logs);
     *pending_log_bytes = 0;
-    let _ = events.send(TaskEvent::Message(AgentMessage::TaskLog {
+    let _ = events.send(TaskEvent::Message(Box::new(AgentMessage::TaskLog {
         task_id,
         attempt,
         lines,
-    }));
+    })));
 }
 
 fn send_progress(
@@ -487,12 +942,12 @@ fn send_progress(
     frames_done: u32,
     frame_progress: Option<f32>,
 ) {
-    let _ = events.send(TaskEvent::Message(AgentMessage::TaskProgress {
+    let _ = events.send(TaskEvent::Message(Box::new(AgentMessage::TaskProgress {
         task_id,
         attempt,
         frames_done,
         frame_progress,
-    }));
+    })));
 }
 
 async fn read_optional_line<R: tokio::io::AsyncRead + Unpin>(
@@ -527,8 +982,20 @@ async fn wait_cancel(cancel_rx: &mut watch::Receiver<Option<CancelReason>>) -> C
     }
 }
 
-/// Sends SIGTERM to Blender's process group, waits up to 5 s, then SIGKILLs.
-async fn terminate_child(child: &mut Child) {
+/// Terminates the workload process group and, for container workloads, forcefully
+/// removes the Docker container so no orphan container lingers after cancel or disconnect.
+async fn cleanup_process(child: &mut Child, label: &str, container_name: Option<&str>) {
+    signal_terminate(child);
+    if let Some(name) = container_name {
+        docker_rm_force(name, DOCKER_RM_TIMEOUT).await;
+    }
+    let forced_kill = finish_terminate(child, label).await;
+    if forced_kill && let Some(name) = container_name {
+        docker_rm_force(name, Duration::from_secs(2)).await;
+    }
+}
+
+fn signal_terminate(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: signaling the process group created by `process_group(0)`.
@@ -540,15 +1007,23 @@ async fn terminate_child(child: &mut Child) {
     {
         let _ = child.start_kill();
     }
+}
 
+/// Waits up to `KILL_GRACE_PERIOD` after SIGTERM, then SIGKILLs the process group.
+/// Returns `true` if SIGKILL was required.
+async fn finish_terminate(child: &mut Child, label: &str) -> bool {
     if tokio::time::timeout(KILL_GRACE_PERIOD, child.wait())
         .await
         .is_ok()
     {
-        return;
+        return false;
     }
 
-    warn!(pid = child.id(), "blender did not exit after SIGTERM; sending SIGKILL");
+    warn!(
+        workload = label,
+        pid = child.id(),
+        "workload did not exit after SIGTERM; sending SIGKILL"
+    );
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: force-killing the process group created by `process_group(0)`.
@@ -558,6 +1033,28 @@ async fn terminate_child(child: &mut Child) {
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+    true
+}
+
+async fn docker_rm_force(container_name: &str, limit: Duration) {
+    let mut cmd = Command::new("docker");
+    cmd.args(["rm", "-f", container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if tokio::time::timeout(limit, child.wait()).await.is_err() {
+                warn!(container = container_name, "docker rm -f timed out");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        Err(e) => {
+            warn!(container = container_name, "spawning docker rm -f: {e}");
+        }
+    }
 }
 
 enum UploadResult {
@@ -568,10 +1065,11 @@ enum UploadResult {
 
 async fn collect_and_upload_outputs(
     out_dir: &Path,
+    parse_frame_numbers: bool,
     blobs: &BlobStore,
     cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
 ) -> UploadResult {
-    let collected = match collect_outputs(out_dir).await {
+    let collected = match collect_outputs(out_dir, parse_frame_numbers).await {
         Ok(items) => items,
         Err(e) => return UploadResult::Failed(e),
     };
@@ -591,7 +1089,10 @@ async fn collect_and_upload_outputs(
     }
 }
 
-async fn collect_outputs(out_dir: &Path) -> anyhow::Result<Vec<(OutputFile, PathBuf)>> {
+async fn collect_outputs(
+    out_dir: &Path,
+    parse_frame_numbers: bool,
+) -> anyhow::Result<Vec<(OutputFile, PathBuf)>> {
     let mut results = Vec::new();
     if !tokio::fs::try_exists(out_dir).await? {
         return Ok(results);
@@ -616,10 +1117,13 @@ async fn collect_outputs(out_dir: &Path) -> anyhow::Result<Vec<(OutputFile, Path
                     .map(|c| c.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
-                let frame = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(parse_frame_number);
+                let frame = if parse_frame_numbers {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(parse_frame_number)
+                } else {
+                    None
+                };
                 let (hash, size_bytes) = hash_file(&path).await?;
                 results.push((
                     OutputFile {
@@ -638,10 +1142,10 @@ async fn collect_outputs(out_dir: &Path) -> anyhow::Result<Vec<(OutputFile, Path
     Ok(results)
 }
 
-fn format_failure(status: std::process::ExitStatus, tail: &[String]) -> String {
+fn format_failure(label: &str, status: std::process::ExitStatus, tail: &[String]) -> String {
     let header = match status.code() {
-        Some(code) => format!("blender exited with status {code}"),
-        None => format!("blender terminated ({status})"),
+        Some(code) => format!("{label} exited with status {code}"),
+        None => format!("{label} terminated ({status})"),
     };
     if tail.is_empty() {
         header
@@ -669,6 +1173,7 @@ pub fn validate_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// Builds the exact Blender CLI argument vector for a task attempt.
+#[allow(clippy::too_many_arguments)]
 pub fn blender_args(
     work_dir: &Path,
     blend_rel: &Path,
@@ -676,6 +1181,10 @@ pub fn blender_args(
     format: &str,
     device: CyclesDevice,
     frames: &[i32],
+    render_engine: Option<&str>,
+    samples: Option<u32>,
+    resolution: Option<[u32; 2]>,
+    python_script_rel: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("-b"),
@@ -691,7 +1200,16 @@ pub fn blender_args(
     args.push(OsString::from("-F"));
     args.push(OsString::from(format));
     args.push(OsString::from("--python-expr"));
-    args.push(OsString::from(cycles_device_script(device)));
+    args.push(OsString::from(blender_setup_script(
+        device,
+        render_engine,
+        samples,
+        resolution,
+    )));
+    if let Some(script_rel) = python_script_rel {
+        args.push(OsString::from("--python"));
+        args.push(work_dir.join(script_rel).into_os_string());
+    }
     args.push(OsString::from("-f"));
     args.push(OsString::from(
         frames
@@ -703,8 +1221,14 @@ pub fn blender_args(
     args
 }
 
-/// Python expression passed to `--python-expr` to configure Cycles device selection.
-pub fn cycles_device_script(device: CyclesDevice) -> String {
+/// Python expression passed to `--python-expr` to configure Cycles device selection
+/// and optional Phase 3 render overrides.
+pub fn blender_setup_script(
+    device: CyclesDevice,
+    render_engine: Option<&str>,
+    samples: Option<u32>,
+    resolution: Option<[u32; 2]>,
+) -> String {
     let order = match device {
         CyclesDevice::Auto => "['OPTIX', 'CUDA', 'HIP', 'METAL', 'CPU']",
         CyclesDevice::Optix => "['OPTIX']",
@@ -713,33 +1237,246 @@ pub fn cycles_device_script(device: CyclesDevice) -> String {
         CyclesDevice::Metal => "['METAL']",
         CyclesDevice::Cpu => "['CPU']",
     };
-    format!(
-        "import bpy, sys\n\
-         prefs = bpy.context.preferences.addons['cycles'].preferences\n\
-         order = {order}\n\
-         chosen = None\n\
-         for dev_type in order:\n\
-         \x20   if dev_type == 'CPU':\n\
-         \x20       prefs.compute_device_type = 'NONE'\n\
-         \x20       chosen = 'CPU'\n\
-         \x20       break\n\
-         \x20   try:\n\
-         \x20       prefs.compute_device_type = dev_type\n\
-         \x20       prefs.get_devices()\n\
-         \x20   except Exception:\n\
-         \x20       continue\n\
-         \x20   matching = [d for d in prefs.devices if d.type == dev_type]\n\
-         \x20   if matching:\n\
-         \x20       for d in prefs.devices:\n\
-         \x20           d.use = (d.type == dev_type)\n\
-         \x20       chosen = dev_type\n\
-         \x20       break\n\
-         if chosen is None:\n\
-         \x20   sys.stderr.write(f'no cycles device available for {{order}}\\n')\n\
-         \x20   sys.exit(1)\n\
-         bpy.context.scene.cycles.device = 'CPU' if chosen == 'CPU' else 'GPU'\n\
-         bpy.context.scene.render.use_overwrite = True\n"
-    )
+
+    let mut script = String::from("import bpy, sys\nscene = bpy.context.scene\n");
+    if let Some(engine) = render_engine {
+        let quoted = serde_json::to_string(engine).expect("valid string");
+        script.push_str(&format!("scene.render.engine = {quoted}\n"));
+    }
+
+    script.push_str(&format!(
+        "if scene.render.engine == 'CYCLES':\n\
+         \x20   prefs = bpy.context.preferences.addons['cycles'].preferences\n\
+         \x20   order = {order}\n\
+         \x20   chosen = None\n\
+         \x20   for dev_type in order:\n\
+         \x20       if dev_type == 'CPU':\n\
+         \x20           prefs.compute_device_type = 'NONE'\n\
+         \x20           chosen = 'CPU'\n\
+         \x20           break\n\
+         \x20       try:\n\
+         \x20           prefs.compute_device_type = dev_type\n\
+         \x20           prefs.get_devices()\n\
+         \x20       except Exception:\n\
+         \x20           continue\n\
+         \x20       matching = [d for d in prefs.devices if d.type == dev_type]\n\
+         \x20       if matching:\n\
+         \x20           for d in prefs.devices:\n\
+         \x20               d.use = (d.type == dev_type)\n\
+         \x20           chosen = dev_type\n\
+         \x20           break\n\
+         \x20   if chosen is None:\n\
+         \x20       sys.stderr.write(f'no cycles device available for {{order}}\\n')\n\
+         \x20       sys.exit(1)\n\
+         \x20   scene.cycles.device = 'CPU' if chosen == 'CPU' else 'GPU'\n"
+    ));
+
+    if let Some(s) = samples {
+        script.push_str(&format!("scene.cycles.samples = {s}\n"));
+    }
+    if let Some([w, h]) = resolution {
+        script.push_str(&format!(
+            "scene.render.resolution_x = {w}\n\
+             scene.render.resolution_y = {h}\n\
+             scene.render.resolution_percentage = 100\n"
+        ));
+    }
+    script.push_str("scene.render.use_overwrite = True\n");
+    script
+}
+
+/// Builds the environment variable pairs for a `TaskPayload::Command` invocation.
+#[allow(clippy::too_many_arguments)]
+pub fn command_env(
+    work_dir: &Path,
+    job_id: JobId,
+    task_index: u32,
+    task_count: u32,
+    custom_env: &[EnvVar],
+    gpu_index: u32,
+    gpu_count: usize,
+    whole_host: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut envs = vec![
+        (
+            OsString::from("OUT_DIR"),
+            work_dir.join("out").into_os_string(),
+        ),
+        (OsString::from("WORK_DIR"), work_dir.as_os_str().to_owned()),
+        (
+            OsString::from("TASK_INDEX"),
+            OsString::from(task_index.to_string()),
+        ),
+        (
+            OsString::from("TASK_COUNT"),
+            OsString::from(task_count.to_string()),
+        ),
+        (
+            OsString::from("JOB_ID"),
+            OsString::from(job_id.0.to_string()),
+        ),
+    ];
+    for var in custom_env {
+        envs.push((OsString::from(&var.key), OsString::from(&var.value)));
+    }
+    if !whole_host && gpu_count > 0 {
+        envs.push((
+            OsString::from("CUDA_VISIBLE_DEVICES"),
+            OsString::from(gpu_index.to_string()),
+        ));
+    }
+    envs
+}
+
+/// Builds the `docker run` CLI arguments for a `TaskPayload::Container` attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn docker_args(
+    container_name: &str,
+    work_dir: &Path,
+    hf_cache_dir: &Path,
+    datasets_cache_dir: &Path,
+    job_id: JobId,
+    gpu_index: u32,
+    image: &str,
+    command: &[String],
+    custom_env: &[EnvVar],
+    task_index: u32,
+    task_count: u32,
+    use_gpu: bool,
+    whole_host: bool,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("run"),
+        OsString::from("--rm"),
+        OsString::from("--name"),
+        OsString::from(container_name),
+        OsString::from("-v"),
+        mount_arg(work_dir, "/work"),
+        OsString::from("-v"),
+        mount_arg(&work_dir.join("out"), "/outputs"),
+        OsString::from("-v"),
+        mount_arg(hf_cache_dir, "/cache/huggingface"),
+        OsString::from("-v"),
+        mount_arg(datasets_cache_dir, "/datasets"),
+        OsString::from("-w"),
+        OsString::from("/work"),
+        OsString::from("-e"),
+        OsString::from("OUT_DIR=/outputs"),
+        OsString::from("-e"),
+        OsString::from("WORK_DIR=/work"),
+        OsString::from("-e"),
+        OsString::from(format!("TASK_INDEX={task_index}")),
+        OsString::from("-e"),
+        OsString::from(format!("TASK_COUNT={task_count}")),
+        OsString::from("-e"),
+        OsString::from(format!("JOB_ID={}", job_id.0)),
+        OsString::from("-e"),
+        OsString::from("HF_HOME=/cache/huggingface"),
+    ];
+    for var in custom_env {
+        args.push(OsString::from("-e"));
+        args.push(OsString::from(format!("{}={}", var.key, var.value)));
+    }
+    if use_gpu {
+        args.push(OsString::from("--gpus"));
+        if whole_host {
+            args.push(OsString::from("all"));
+        } else {
+            args.push(OsString::from(format!("device={gpu_index}")));
+        }
+    }
+    args.push(OsString::from(image));
+    for arg in command {
+        args.push(OsString::from(arg));
+    }
+    args
+}
+
+fn mount_arg(host_path: &Path, container_path: &str) -> OsString {
+    let mut v = host_path.as_os_str().to_owned();
+    v.push(":");
+    v.push(container_path);
+    v
+}
+
+/// Builds the `UnrealEditor-Cmd` CLI arguments for a `TaskPayload::Unreal` attempt.
+pub fn unreal_args(
+    project_path: &Path,
+    work_dir: &Path,
+    map: &str,
+    sequence: &str,
+    config: &str,
+    frames: &[i32],
+) -> Vec<OsString> {
+    let mut movie_folder = OsString::from("-MovieFolder=");
+    movie_folder.push(work_dir.join("out").as_os_str());
+
+    let mut args = vec![
+        project_path.as_os_str().to_owned(),
+        OsString::from(map),
+        OsString::from("-game"),
+        OsString::from(format!("-MoviePipelineConfig={config}")),
+        OsString::from(format!("-LevelSequence={sequence}")),
+        movie_folder,
+    ];
+    if let (Some(&first), Some(&last)) = (frames.iter().min(), frames.iter().max()) {
+        args.push(OsString::from(format!("-MovieStartFrame={first}")));
+        args.push(OsString::from(format!("-MovieEndFrame={last}")));
+    }
+    args.push(OsString::from("-RenderOffscreen"));
+    args.push(OsString::from("-Unattended"));
+    args.push(OsString::from("-stdout"));
+    args
+}
+
+/// Builds the `Unity` CLI arguments for a `TaskPayload::Unity` attempt.
+pub fn unity_args(
+    project_path: &Path,
+    execute_method: &str,
+    build_target: Option<&str>,
+    extra_args: &[String],
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-batchmode"),
+        OsString::from("-nographics"),
+        OsString::from("-quit"),
+        OsString::from("-projectPath"),
+        project_path.as_os_str().to_owned(),
+        OsString::from("-executeMethod"),
+        OsString::from(execute_method),
+    ];
+    if let Some(target) = build_target {
+        args.push(OsString::from("-buildTarget"));
+        args.push(OsString::from(target));
+    }
+    for arg in extra_args {
+        args.push(OsString::from(arg));
+    }
+    args.push(OsString::from("-logFile"));
+    args.push(OsString::from("-"));
+    args
+}
+
+/// Parses a `PROGRESS: <val>` line into a `[0.0, 1.0]` fraction.
+/// `0..=100` is treated as a percentage (`/ 100.0`), while values containing `.`
+/// and in `0.0..=1.0` (without a `%` suffix) are treated as a fraction directly.
+pub fn parse_progress_line(line: &str) -> Option<f32> {
+    let rest = line.trim_start().strip_prefix("PROGRESS:")?.trim_start();
+    let token = rest.split_whitespace().next()?;
+    let (num_str, explicit_pct) = match token.strip_suffix('%') {
+        Some(s) => (s, true),
+        None => (token, false),
+    };
+    let val: f32 = num_str.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    let frac = if !explicit_pct && num_str.contains('.') && (0.0..=1.0).contains(&val) {
+        val
+    } else {
+        val / 100.0
+    };
+    Some(frac.clamp(0.0, 1.0))
 }
 
 /// Parses a single Blender stdout/stderr line for frame/sample progress.
@@ -858,7 +1595,15 @@ impl Drop for WorkDirGuard {
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+
     use super::*;
+
+    fn to_strings(args: &[OsString]) -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
 
     #[test]
     fn validates_safe_and_unsafe_relative_paths() {
@@ -926,6 +1671,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_generic_progress_lines() {
+        assert_eq!(parse_progress_line("PROGRESS: 0"), Some(0.0));
+        assert_eq!(parse_progress_line("PROGRESS: 1"), Some(0.01));
+        assert_eq!(parse_progress_line("PROGRESS: 50"), Some(0.5));
+        assert_eq!(parse_progress_line("PROGRESS: 100"), Some(1.0));
+        assert_eq!(parse_progress_line("  PROGRESS: 75%"), Some(0.75));
+        assert_eq!(parse_progress_line("PROGRESS: 0.0"), Some(0.0));
+        assert_eq!(parse_progress_line("PROGRESS: 0.25"), Some(0.25));
+        assert_eq!(parse_progress_line("PROGRESS: 1.0"), Some(1.0));
+        assert_eq!(parse_progress_line("PROGRESS: 25.5 step 2"), Some(0.255));
+        assert_eq!(parse_progress_line("PROGRESS: 0.5%"), Some(0.005));
+        assert_eq!(parse_progress_line("PROGRESS: 150"), Some(1.0));
+        assert_eq!(parse_progress_line("PROGRESS: -5"), Some(0.0));
+        assert_eq!(parse_progress_line("PROGRESS: NaN"), None);
+        assert_eq!(parse_progress_line("PROGRESS: nope"), None);
+        assert_eq!(parse_progress_line("normal log line"), None);
+    }
+
+    #[test]
     fn parses_frame_numbers_from_output_names() {
         assert_eq!(parse_frame_number("frame_00001.png"), Some(1));
         assert_eq!(parse_frame_number("frame_00120.exr"), Some(120));
@@ -935,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_blender_cli_args_matching_api_contract() {
+    fn builds_upgraded_blender_cli_args_matching_api_contract() {
         let args = blender_args(
             Path::new("/work/t1-1"),
             Path::new("scenes/main.blend"),
@@ -943,11 +1707,12 @@ mod tests {
             "PNG",
             CyclesDevice::Auto,
             &[1, 2, 3, 4],
+            Some("CYCLES"),
+            Some(64),
+            Some([1280, 720]),
+            Some(Path::new("scripts/setup.py")),
         );
-        let strings: Vec<String> = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let strings = to_strings(&args);
         assert_eq!(strings[0], "-b");
         assert_eq!(strings[1], "/work/t1-1/scenes/main.blend");
         assert_eq!(strings[2], "--disable-autoexec");
@@ -958,8 +1723,244 @@ mod tests {
         assert_eq!(strings[7], "-F");
         assert_eq!(strings[8], "PNG");
         assert_eq!(strings[9], "--python-expr");
+        assert!(strings[10].contains("scene.render.engine = \"CYCLES\""));
         assert!(strings[10].contains("['OPTIX', 'CUDA', 'HIP', 'METAL', 'CPU']"));
-        assert_eq!(strings[11], "-f");
-        assert_eq!(strings[12], "1,2,3,4");
+        assert!(strings[10].contains("scene.cycles.samples = 64"));
+        assert!(strings[10].contains("scene.render.resolution_x = 1280"));
+        assert!(strings[10].contains("scene.render.resolution_y = 720"));
+        assert!(strings[10].contains("scene.render.resolution_percentage = 100"));
+        assert_eq!(strings[11], "--python");
+        assert_eq!(strings[12], "/work/t1-1/scripts/setup.py");
+        assert_eq!(strings[13], "-f");
+        assert_eq!(strings[14], "1,2,3,4");
+    }
+
+    #[test]
+    fn builds_command_env_for_single_gpu_whole_host_and_cpu() {
+        let job_id = JobId(Uuid::nil());
+        let custom = vec![EnvVar {
+            key: "SEED".into(),
+            value: "42".into(),
+        }];
+
+        let single = command_env(
+            Path::new("/work/t1"),
+            job_id,
+            1,
+            4,
+            &custom,
+            2,
+            4,
+            false,
+        );
+        let single_map: Vec<(String, String)> = single
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .collect();
+        assert!(single_map.contains(&("OUT_DIR".into(), "/work/t1/out".into())));
+        assert!(single_map.contains(&("WORK_DIR".into(), "/work/t1".into())));
+        assert!(single_map.contains(&("TASK_INDEX".into(), "1".into())));
+        assert!(single_map.contains(&("TASK_COUNT".into(), "4".into())));
+        assert!(single_map.contains(&("JOB_ID".into(), job_id.0.to_string())));
+        assert!(single_map.contains(&("SEED".into(), "42".into())));
+        assert!(single_map.contains(&("CUDA_VISIBLE_DEVICES".into(), "2".into())));
+
+        let whole = command_env(Path::new("/work/t1"), job_id, 0, 1, &[], 0, 4, true);
+        assert!(!whole.iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES"));
+
+        let cpu = command_env(Path::new("/work/t1"), job_id, 0, 1, &[], 0, 0, false);
+        assert!(!cpu.iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES"));
+    }
+
+    #[test]
+    fn builds_docker_args_for_single_gpu_whole_host_and_cpu() {
+        let job_id = JobId(Uuid::nil());
+        let task_id = TaskId(Uuid::nil());
+        let cname = container_name(task_id, 2);
+        assert_eq!(cname, format!("hosting-gpu-{}-2", task_id.0));
+
+        let single = to_strings(&docker_args(
+            &cname,
+            Path::new("/work/t1"),
+            Path::new("/cache/huggingface"),
+            Path::new("/cache/datasets"),
+            job_id,
+            1,
+            "pytorch/pytorch:latest",
+            &["python3".into(), "train.py".into()],
+            &[EnvVar {
+                key: "EPOCHS".into(),
+                value: "3".into(),
+            }],
+            0,
+            2,
+            true,
+            false,
+        ));
+        assert_eq!(single[0..4], ["run", "--rm", "--name", &cname]);
+        assert!(single.contains(&"/work/t1:/work".to_string()));
+        assert!(single.contains(&"/work/t1/out:/outputs".to_string()));
+        assert!(single.contains(&"/cache/huggingface:/cache/huggingface".to_string()));
+        assert!(single.contains(&"/cache/datasets:/datasets".to_string()));
+        assert!(single.contains(&"OUT_DIR=/outputs".to_string()));
+        assert!(single.contains(&"WORK_DIR=/work".to_string()));
+        assert!(single.contains(&"TASK_INDEX=0".to_string()));
+        assert!(single.contains(&"TASK_COUNT=2".to_string()));
+        assert!(single.contains(&format!("JOB_ID={}", job_id.0)));
+        assert!(single.contains(&"HF_HOME=/cache/huggingface".to_string()));
+        assert!(single.contains(&"EPOCHS=3".to_string()));
+        let gpu_pos = single.iter().position(|a| a == "--gpus").unwrap();
+        assert_eq!(single[gpu_pos + 1], "device=1");
+        assert_eq!(
+            single[single.len() - 3..],
+            ["pytorch/pytorch:latest", "python3", "train.py"]
+        );
+
+        let whole = to_strings(&docker_args(
+            &cname,
+            Path::new("/work/t1"),
+            Path::new("/cache/huggingface"),
+            Path::new("/cache/datasets"),
+            job_id,
+            0,
+            "img:1",
+            &[],
+            &[],
+            0,
+            1,
+            true,
+            true,
+        ));
+        let gpu_pos = whole.iter().position(|a| a == "--gpus").unwrap();
+        assert_eq!(whole[gpu_pos + 1], "all");
+
+        let cpu = to_strings(&docker_args(
+            &cname,
+            Path::new("/work/t1"),
+            Path::new("/cache/huggingface"),
+            Path::new("/cache/datasets"),
+            job_id,
+            0,
+            "alpine:3.20",
+            &["echo".into(), "hi".into()],
+            &[],
+            0,
+            1,
+            false,
+            false,
+        ));
+        assert!(!cpu.iter().any(|a| a == "--gpus"));
+    }
+
+    #[test]
+    fn builds_unreal_and_unity_args_and_matches_engine_versions() {
+        let engines = vec![
+            EngineInstall {
+                engine: Engine::Unreal,
+                version: "5.4.2".into(),
+                path: "/opt/ue54/Engine/Binaries/Linux/UnrealEditor-Cmd".into(),
+            },
+            EngineInstall {
+                engine: Engine::Unreal,
+                version: "5.5.0".into(),
+                path: "/opt/ue55/Engine/Binaries/Linux/UnrealEditor-Cmd".into(),
+            },
+            EngineInstall {
+                engine: Engine::Unity,
+                version: "6000.0.1f1".into(),
+                path: "/opt/unity6/Editor/Unity".into(),
+            },
+        ];
+
+        assert_eq!(
+            find_engine(&engines, Engine::Unreal, Some("5.4"))
+                .unwrap()
+                .version,
+            "5.4.2"
+        );
+        assert_eq!(
+            find_engine(&engines, Engine::Unreal, Some("5.5"))
+                .unwrap()
+                .version,
+            "5.5.0"
+        );
+        assert!(find_engine(&engines, Engine::Unreal, Some("5.6")).is_none());
+        assert_eq!(
+            find_engine(&engines, Engine::Unity, Some("6000.0"))
+                .unwrap()
+                .path,
+            "/opt/unity6/Editor/Unity"
+        );
+
+        let ue_args = to_strings(&unreal_args(
+            Path::new("/work/t1/Game.uproject"),
+            Path::new("/work/t1"),
+            "/Game/Maps/Main",
+            "/Game/Seq/Shot01",
+            "/Game/MRQ/Config",
+            &[10, 11, 12],
+        ));
+        assert_eq!(
+            ue_args,
+            vec![
+                "/work/t1/Game.uproject",
+                "/Game/Maps/Main",
+                "-game",
+                "-MoviePipelineConfig=/Game/MRQ/Config",
+                "-LevelSequence=/Game/Seq/Shot01",
+                "-MovieFolder=/work/t1/out",
+                "-MovieStartFrame=10",
+                "-MovieEndFrame=12",
+                "-RenderOffscreen",
+                "-Unattended",
+                "-stdout",
+            ]
+        );
+
+        let unity = to_strings(&unity_args(
+            Path::new("/work/t1/Proj"),
+            "BuildTool.Run",
+            Some("Linux64"),
+            &["-release".into(), "-custom".into()],
+        ));
+        assert_eq!(
+            unity,
+            vec![
+                "-batchmode",
+                "-nographics",
+                "-quit",
+                "-projectPath",
+                "/work/t1/Proj",
+                "-executeMethod",
+                "BuildTool.Run",
+                "-buildTarget",
+                "Linux64",
+                "-release",
+                "-custom",
+                "-logFile",
+                "-",
+            ]
+        );
+
+        assert_eq!(
+            resolve_unity_project_path(Path::new("/work/t1"), ".").unwrap(),
+            PathBuf::from("/work/t1")
+        );
+        assert_eq!(
+            resolve_unity_project_path(Path::new("/work/t1"), "Sub/Proj").unwrap(),
+            PathBuf::from("/work/t1/Sub/Proj")
+        );
+        assert!(resolve_unity_project_path(Path::new("/work/t1"), "../escape").is_err());
+
+        // Unreal allows host-local absolute path only when inputs is empty.
+        assert_eq!(
+            resolve_unreal_project_path(Path::new("/work/t1"), "/srv/ue/Game.uproject", false)
+                .unwrap(),
+            PathBuf::from("/srv/ue/Game.uproject")
+        );
+        assert!(
+            resolve_unreal_project_path(Path::new("/work/t1"), "/srv/ue/Game.uproject", true)
+                .is_err()
+        );
     }
 }
