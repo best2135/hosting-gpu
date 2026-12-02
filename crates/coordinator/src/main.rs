@@ -5,7 +5,11 @@ mod identity;
 mod jobs;
 mod registry;
 mod rollup;
+mod session_proxy;
 mod store;
+
+#[cfg(test)]
+mod phase4_tests;
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -68,11 +72,7 @@ async fn main() -> anyhow::Result<()> {
     let identity = Identity::new(args.dev_user.map(UserLogin));
 
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let api = api::routes(hub.clone(), origins, files).layer(middleware::from_fn_with_state(
-        identity,
-        identity::require_caller,
-    ));
-    let mut app = Router::new().nest("/api", api);
+    let mut app = authenticated_routes(hub.clone(), origins, files, identity)?;
     if args.web_dir.is_dir() {
         let index = args.web_dir.join("index.html");
         app = app.fallback_service(ServeDir::new(&args.web_dir).fallback(ServeFile::new(index)));
@@ -102,6 +102,21 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("coordinator state written");
     Ok(())
+}
+
+fn authenticated_routes(
+    hub: Hub,
+    origins: api::AllowedOrigins,
+    files: files::Files,
+    identity: Identity,
+) -> reqwest::Result<Router> {
+    Ok(Router::new()
+        .nest("/api", api::routes(hub.clone(), origins, files))
+        .merge(session_proxy::routes(hub)?)
+        .layer(middleware::from_fn_with_state(
+            identity,
+            identity::require_caller,
+        )))
 }
 
 async fn tailscale_ipv4() -> anyhow::Result<std::net::IpAddr> {

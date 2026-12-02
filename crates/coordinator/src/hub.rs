@@ -22,7 +22,8 @@ use crate::{
     files::Files,
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{
-        AgentTx, ConnId, Effects, Hello, HelloError, MonoMs, Now, PauseError, Registry, Write,
+        AgentTx, ConnId, Effects, Hello, HelloError, MonoMs, Now, PauseError, Registry,
+        SessionUpstream, Write,
     },
     rollup::MINUTE_MS,
     store::Store,
@@ -92,6 +93,10 @@ enum Command {
         id: TaskId,
         attempt: u32,
         update: TaskUpdate,
+    },
+    SessionUpstream {
+        id: TaskId,
+        reply: oneshot::Sender<Option<SessionUpstream>>,
     },
     Subscribe {
         reply: oneshot::Sender<(BrowserEvent, broadcast::Receiver<BrowserEvent>)>,
@@ -223,6 +228,11 @@ impl Hub {
     /// Writes open minutes and `last_seen`. False if any write failed.
     pub async fn shutdown(&self) -> bool {
         self.ask(|reply| Command::Shutdown { reply }).await
+    }
+
+    pub async fn session_upstream(&self, id: TaskId) -> Option<SessionUpstream> {
+        self.ask(|reply| Command::SessionUpstream { id, reply })
+            .await
     }
 
     /// A `Snapshot` and a receiver for every event after it.
@@ -494,6 +504,10 @@ async fn handle(
             }
             registry.report(conn, id, attempt, update, now)
         }
+        Command::SessionUpstream { id, reply } => {
+            let _ = reply.send(registry.session_upstream(id));
+            Effects::default()
+        }
         Command::Subscribe { reply } => {
             let jobs = store.jobs(now.wall - JOB_HISTORY_MS).await?;
             let _ = reply.send((registry.snapshot(jobs), events.subscribe()));
@@ -551,6 +565,7 @@ mod tests {
             host_id: id,
             spec: spec("box"),
             paused: false,
+            peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
         };
         let result = hub.hello(conn, hello, tx).await;
         (conn, rx, result)
@@ -645,6 +660,7 @@ mod tests {
                 host_id: host_id(1),
                 spec,
                 paused: false,
+                peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             },
             tx,
         )

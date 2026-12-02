@@ -1,6 +1,10 @@
 //! Render job construction and task transitions. The registry owns active jobs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::File,
+    io::Read,
+};
 
 use protocol::{
     Artifact, CreateJob, EnvVar, HostId, InputFile, Job, JobId, JobSpec, JobStatus, OutputFile,
@@ -11,6 +15,8 @@ use uuid::Uuid;
 pub const JOB_HISTORY_MS: UnixMs = 7 * 24 * 60 * 60 * 1000;
 const MAX_FRAMES: usize = 100_000;
 const MAX_ATTEMPTS: u32 = 3;
+// Reserve wire space for the rendezvous IP added after submission.
+const MAX_IP_BYTES: usize = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".len();
 
 pub fn safe_relative(path: &str) -> bool {
     !path.contains(['\\', ':', '\0'])
@@ -78,6 +84,10 @@ fn validate_batch(tasks: u32, env: &[EnvVar], min_cuda: Option<&str>) -> Result<
     if !(1..=1000).contains(&tasks) {
         return Err("tasks must be between 1 and 1000");
     }
+    validate_constraints(env, min_cuda)
+}
+
+fn validate_constraints(env: &[EnvVar], min_cuda: Option<&str>) -> Result<(), &'static str> {
     if env
         .iter()
         .any(|var| var.key.is_empty() || var.key.contains(['=', '\0']))
@@ -86,6 +96,13 @@ fn validate_batch(tasks: u32, env: &[EnvVar], min_cuda: Option<&str>) -> Result<
     }
     if min_cuda.is_some_and(|version| cuda_version(version).is_none()) {
         return Err("min_cuda must be a major.minor CUDA version");
+    }
+    Ok(())
+}
+
+fn validate_image(image: &str) -> Result<(), &'static str> {
+    if image.is_empty() || image.chars().any(|ch| ch.is_whitespace() || ch == '\0') {
+        return Err("image must be non-empty and cannot contain whitespace or NUL");
     }
     Ok(())
 }
@@ -118,7 +135,12 @@ impl Split {
     }
 }
 
-fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Split), &'static str> {
+fn task_plan(
+    spec: &JobSpec,
+    paths: &BTreeSet<&str>,
+    submitter: &UserLogin,
+    first_task: TaskId,
+) -> Result<(TaskPayload, Split), &'static str> {
     let plan = match spec {
         JobSpec::Blender {
             blend_file,
@@ -205,9 +227,7 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
             whole_host,
             ..
         } => {
-            if image.is_empty() || image.chars().any(|ch| ch.is_whitespace() || ch == '\0') {
-                return Err("image must be non-empty and cannot contain whitespace or NUL");
-            }
+            validate_image(image)?;
             validate_batch(*tasks, env, min_cuda.as_deref())?;
             (
                 TaskPayload::Container {
@@ -220,6 +240,78 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
                     whole_host: *whole_host,
                 },
                 Split::Batch(*tasks),
+            )
+        }
+        JobSpec::Session {
+            runtime,
+            image,
+            command,
+            env,
+            port,
+            persist_workspace,
+            use_gpu,
+            min_cuda,
+            whole_host,
+            ..
+        } => {
+            validate_image(image)?;
+            validate_constraints(env, min_cuda.as_deref())?;
+            if *port == 0 {
+                return Err("port must be positive");
+            }
+            let mut token = [0; 32];
+            File::open("/dev/urandom")
+                .and_then(|mut file| file.read_exact(&mut token))
+                .map_err(|_| "could not generate a session token")?;
+            (
+                TaskPayload::Session {
+                    runtime: *runtime,
+                    image: image.clone(),
+                    command: command.clone(),
+                    env: env.clone(),
+                    port: *port,
+                    persist_workspace: *persist_workspace,
+                    owner: submitter.clone(),
+                    base_path: format!("/sessions/{}", first_task.0),
+                    auth_token: hex::encode(token),
+                    use_gpu: *use_gpu,
+                    whole_host: *whole_host,
+                },
+                Split::Single,
+            )
+        }
+        JobSpec::Distributed {
+            image,
+            command,
+            env,
+            nodes,
+            master_port,
+            use_gpu,
+            min_cuda,
+            whole_host,
+            ..
+        } => {
+            validate_image(image)?;
+            validate_constraints(env, min_cuda.as_deref())?;
+            if !(1..=64).contains(nodes) {
+                return Err("nodes must be between 1 and 64");
+            }
+            if *master_port == 0 {
+                return Err("master_port must be positive");
+            }
+            (
+                TaskPayload::Distributed {
+                    image: image.clone(),
+                    command: command.clone(),
+                    env: env.clone(),
+                    node_rank: nodes - 1,
+                    world_size: *nodes,
+                    master_addr: String::new(),
+                    master_port: *master_port,
+                    use_gpu: *use_gpu,
+                    whole_host: *whole_host,
+                },
+                Split::Batch(*nodes),
             )
         }
         JobSpec::Unreal {
@@ -298,9 +390,7 @@ fn frame_count(task: &Task) -> u32 {
         TaskPayload::Blender { frames, .. } | TaskPayload::Unreal { frames, .. } => {
             frames.len() as u32
         }
-        TaskPayload::Command { .. } | TaskPayload::Container { .. } | TaskPayload::Unity { .. } => {
-            0
-        }
+        _ => 0,
     }
 }
 
@@ -313,12 +403,25 @@ pub fn whole_host(spec: &JobSpec) -> bool {
         } | JobSpec::Container {
             whole_host: true,
             ..
+        } | JobSpec::Session {
+            whole_host: true,
+            ..
+        } | JobSpec::Distributed {
+            whole_host: true,
+            ..
         }
     )
 }
 
 pub fn live(task: &Task) -> bool {
     matches!(task.status, TaskStatus::Assigned | TaskStatus::Running)
+}
+
+pub fn single_attempt(payload: &TaskPayload) -> bool {
+    matches!(
+        payload,
+        TaskPayload::Session { .. } | TaskPayload::Distributed { .. }
+    )
 }
 
 pub fn requeue(task: &mut Task) {
@@ -365,7 +468,13 @@ impl RenderJob {
         }
 
         let id = JobId(Uuid::new_v4());
-        let (template, split) = task_plan(&request.spec, &paths)?;
+        let first_task = TaskId(Uuid::new_v4());
+        let (template, split) = task_plan(&request.spec, &paths, &submitter, first_task)?;
+        let rendezvous_bytes = if matches!(template, TaskPayload::Distributed { .. }) {
+            MAX_IP_BYTES
+        } else {
+            0
+        };
         // The template has an empty frame list or the largest batch index.
         // Serialize shared inputs once, reserving space for any attempt and GPU index.
         let sample = TaskAssignment {
@@ -384,7 +493,7 @@ impl RenderJob {
             unreachable!();
         };
         let limit = protocol::MAX_MESSAGE_BYTES;
-        if base_size > limit {
+        if base_size + rendezvous_bytes > limit {
             return Err("task assignment exceeds the message limit");
         }
 
@@ -427,6 +536,7 @@ impl RenderJob {
                             | TaskPayload::Container { task_index, .. } => {
                                 *task_index = index;
                             }
+                            TaskPayload::Distributed { node_rank, .. } => *node_rank = index,
                             _ => unreachable!("batch payload"),
                         }
                         payload
@@ -440,13 +550,21 @@ impl RenderJob {
             .into_iter()
             .enumerate()
             .map(|(index, payload)| Task {
-                id: TaskId(Uuid::new_v4()),
+                id: if index == 0 {
+                    first_task
+                } else {
+                    TaskId(Uuid::new_v4())
+                },
                 job_id: id,
                 index: index as u32,
+                max_attempts: if single_attempt(&payload) {
+                    1
+                } else {
+                    MAX_ATTEMPTS
+                },
                 payload,
                 status: TaskStatus::Queued,
                 attempt: 0,
-                max_attempts: MAX_ATTEMPTS,
                 host: None,
                 gpu_index: None,
                 frames_done: 0,
@@ -455,6 +573,8 @@ impl RenderJob {
                 error: None,
                 started_at: None,
                 finished_at: None,
+                endpoint_url: None,
+                reclaim_deadline_at: None,
             })
             .collect();
         let job = Job {
@@ -596,6 +716,10 @@ impl Jobs {
         let task = &mut entry.tasks[index];
         let before = (task.status, task.frames_done, slot(task));
         update(task);
+        if !live(task) {
+            task.endpoint_url = None;
+            task.reclaim_deadline_at = None;
+        }
 
         if let Some(key) = before.2 {
             self.slots.remove(&key);
@@ -750,6 +874,8 @@ pub enum TaskUpdate {
         frame_progress: Option<f32>,
     },
     Log(Vec<String>),
+    Endpoint(String),
+    Reclaiming(UnixMs),
     Finished(TaskOutcome),
 }
 
@@ -794,6 +920,76 @@ mod tests {
 
     fn build(request: CreateJob) -> Result<RenderJob, &'static str> {
         RenderJob::new(request, UserLogin("alice".into()), 0)
+    }
+
+    #[test]
+    fn session_and_distributed_submissions_are_validated_and_single_attempt() {
+        let session =
+            json!({"engine": "session", "runtime": "jupyter", "image": "notebook", "port": 8888});
+        let distributed = json!({"engine": "distributed", "image": "trainer", "nodes": 3});
+        for (spec, overrides) in [
+            (&session, vec![("port", json!(0))]),
+            (
+                &distributed,
+                vec![
+                    ("nodes", json!(0)),
+                    ("nodes", json!(65)),
+                    ("master_port", json!(0)),
+                ],
+            ),
+        ] {
+            for (field, value) in overrides.into_iter().chain([
+                ("image", json!("")),
+                ("image", json!("bad image")),
+                ("image", json!("bad\0image")),
+                ("env", json!([{"key": "BAD=KEY", "value": ""}])),
+                ("min_cuda", json!("12")),
+            ]) {
+                let mut invalid = spec.clone();
+                invalid[field] = value;
+                assert!(build(request(invalid)).is_err(), "accepted invalid {field}");
+            }
+        }
+
+        let notebook = build(request(session.clone())).unwrap();
+        assert_eq!(
+            (notebook.job.frames_total, notebook.job.tasks_total),
+            (0, 1)
+        );
+        let task = &notebook.tasks[0];
+        assert_eq!(task.max_attempts, 1);
+        let TaskPayload::Session {
+            owner,
+            base_path,
+            auth_token,
+            ..
+        } = &task.payload
+        else {
+            panic!("expected a session task");
+        };
+        assert_eq!(owner, &notebook.job.submitter);
+        assert_eq!(base_path, &format!("/sessions/{}", task.id.0));
+        assert_eq!(auth_token.len(), 64);
+        assert!(
+            auth_token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        let second = build(request(session)).unwrap();
+        assert!(
+            matches!(&second.tasks[0].payload, TaskPayload::Session { auth_token: token, .. } if token != auth_token)
+        );
+
+        let cluster = build(request(distributed)).unwrap();
+        assert_eq!((cluster.job.frames_total, cluster.job.tasks_total), (0, 3));
+        for (rank, task) in cluster.tasks.iter().enumerate() {
+            assert_eq!((task.index, task.max_attempts), (rank as u32, 1));
+            assert!(matches!(
+                &task.payload,
+                TaskPayload::Distributed { node_rank, world_size: 3, master_addr, master_port: 29500, .. }
+                    if *node_rank == rank as u32 && master_addr.is_empty()
+            ));
+        }
     }
 
     #[test]
