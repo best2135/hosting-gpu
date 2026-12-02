@@ -178,7 +178,7 @@ impl Hardware {
     }
 }
 
-fn protocol_now() -> protocol::UnixMs {
+pub(crate) fn protocol_now() -> protocol::UnixMs {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock before 1970")
