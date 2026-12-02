@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod blobs;
 mod hardware;
 mod session;
 mod state;
