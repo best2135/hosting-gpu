@@ -41,11 +41,19 @@ Render Queue and Unity batchmode.
     <td align="center"><em>Hosts, light</em></td>
   </tr>
   <tr>
-    <td><img src="docs/images/host-detail.png" alt="Host detail with live charts, history and full spec" width="420"></td>
-    <td><img src="docs/images/hosts-phone.png" alt="Hosts screen at phone width" width="420"></td>
+    <td><img src="docs/images/jobs-dark.png" alt="Jobs list with a running Blender render and a JupyterLab session" width="420"></td>
+    <td><img src="docs/images/job-detail.png" alt="Blender job detail with per-task status and a live log" width="420"></td>
   </tr>
   <tr>
-    <td align="center"><em>Host detail, live and history</em></td>
+    <td align="center"><em>Jobs</em></td>
+    <td align="center"><em>Job detail</em></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/new-job.png" alt="New job form with workload picker and dispatch summary" width="420"></td>
+    <td align="center"><img src="docs/images/hosts-phone.png" alt="Hosts screen at phone width" width="200"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>New job</em></td>
     <td align="center"><em>Hosts at phone width</em></td>
   </tr>
 </table>
