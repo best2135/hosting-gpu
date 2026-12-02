@@ -42,7 +42,7 @@ Move scene files and outputs as content-addressed blobs (hash the file, skip the
 
 ## Trust model
 
-This is internal tooling for friends who trust each other. Keep security light and do not build hardening, quotas or session limits. Jobs run in Docker with GPU passthrough through the NVIDIA Container Toolkit, mainly so each job gets a clean engine and CUDA environment. Containers have normal internet access. Each host owner can pause their machine from the dashboard or with `hosting-gpu-agent pause` at any time.
+This is internal tooling for friends who trust each other. Keep security light and do not build hardening, quotas or session limits. Blender, Unreal and Unity run natively from each host's own install. Docker with GPU passthrough through the NVIDIA Container Toolkit is used only for AI container jobs, so each gets a clean CUDA environment. Containers have normal internet access. Each host owner can pause their machine from the dashboard or with `hosting-gpu-agent pause` at any time.
 
 ## UI
 
