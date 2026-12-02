@@ -159,18 +159,10 @@ pub struct Host {
 pub enum AgentMessage {
     /// `host_id` is generated once by the agent and kept in its state file,
     /// so a reconnect updates the same host instead of adding a new one.
-    Hello {
-        host_id: HostId,
-        spec: HostSpec,
-        paused: bool,
-    },
-    Telemetry {
-        sample: Telemetry,
-    },
+    Hello { host_id: HostId, spec: HostSpec, paused: bool },
+    Telemetry { sample: Telemetry },
     /// The owner paused or resumed the host locally.
-    PausedChanged {
-        paused: bool,
-    },
+    PausedChanged { paused: bool },
 }
 
 /// Coordinator to agent.
@@ -178,13 +170,9 @@ pub enum AgentMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
 pub enum CoordinatorMessage {
-    Welcome {
-        owner: UserLogin,
-    },
+    Welcome { owner: UserLogin },
     /// The owner paused or resumed the host from the dashboard.
-    SetPaused {
-        paused: bool,
-    },
+    SetPaused { paused: bool },
 }
 
 /// Coordinator to browser, over `/api/events`.
@@ -194,16 +182,9 @@ pub enum CoordinatorMessage {
 #[ts(export)]
 pub enum BrowserEvent {
     /// Every known host, with its recent in-memory samples (oldest first).
-    Snapshot {
-        hosts: Vec<HostWithRecent>,
-    },
-    HostUpserted {
-        host: Host,
-    },
-    HostTelemetry {
-        host_id: HostId,
-        sample: Telemetry,
-    },
+    Snapshot { hosts: Vec<HostWithRecent> },
+    HostUpserted { host: Host },
+    HostTelemetry { host_id: HostId, sample: Telemetry },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
