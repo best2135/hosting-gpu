@@ -130,7 +130,21 @@ cargo test --workspace
 cd web && pnpm lint && pnpm build
 ```
 
+## Use with AI Agents (Claude Code, Codex, Antigravity)
+
+Install the `hosting-gpu` CLI / stdio MCP server (`~/.local/bin/hosting-gpu`), the cross-agent `hosting-gpu` skill, and global MCP registrations for Claude Code, Codex, and Antigravity with one script:
+
+```bash
+./scripts/install-agent-tools.sh
+# Or point all agents at a remote tailnet coordinator by default:
+./scripts/install-agent-tools.sh --coordinator http://100.65.213.80:7420
+```
+
+This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
+
 ## Documentation
 
 - [docs/phase-2-jobs-design.md](docs/phase-2-jobs-design.md): job and task design for phase 2, from a read of Flamenco
+- [docs/phase-3-api.md](docs/phase-3-api.md): multi-workload compute & engine connectors API
+- [docs/phase-4-api.md](docs/phase-4-api.md): interactive GPU sessions, soft reclaim & distributed gang compute
 - [crates/protocol/src/lib.rs](crates/protocol/src/lib.rs): every message between agent, coordinator and dashboard
