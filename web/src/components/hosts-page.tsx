@@ -56,7 +56,7 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
 
 export function HostsPage() {
   const dashboard = useDashboard()
-  const { hosts, retryNow } = dashboard
+  const { hosts, coordinator, retryNow } = dashboard
   const entries = useMemo(() => (hosts ? sortEntries(hosts.values()) : null), [hosts])
   const block = coordinatorBlock(dashboard)
 
@@ -74,7 +74,7 @@ export function HostsPage() {
               icon={<PlugZap />}
               title="No hosts yet"
               description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run this once and it shows up here within a second."
-              action={<CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl()}`} />}
+              action={<CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />}
             />
           ) : (
             <HostGrid entries={entries} />

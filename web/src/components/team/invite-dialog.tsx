@@ -4,9 +4,12 @@ import { ExternalLink, JoinSteps } from "@/components/team/join-steps"
 import { Button } from "@/components/ui/button"
 import { Callout } from "@/components/ui/callout"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { useDashboard } from "@/app/dashboard-context"
+import { coordinatorHttpUrl } from "@/lib/coordinator-url"
 import { TAILSCALE_LINKS } from "@/lib/team"
 
 export function InviteDialog() {
+  const { coordinator } = useDashboard()
   return (
     <Dialog>
       <DialogTrigger render={<Button variant="brand" />}>
@@ -23,7 +26,7 @@ export function InviteDialog() {
         </DialogHeader>
         <div className="flex flex-col gap-1.5">
           <p className="text-xs font-medium text-muted-foreground">Dashboard link</p>
-          <CopyCommand text={location.origin} variant="url" label="Copy dashboard link" />
+          <CopyCommand text={coordinatorHttpUrl(coordinator)} variant="url" label="Copy dashboard link" />
         </div>
         <JoinSteps
           steps={[

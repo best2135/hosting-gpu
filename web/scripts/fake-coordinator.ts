@@ -10,6 +10,7 @@ import type { Artifact } from "../src/gen/Artifact.ts"
 import type { BlobHash } from "../src/gen/BlobHash.ts"
 import type { BlobList } from "../src/gen/BlobList.ts"
 import type { BrowserEvent } from "../src/gen/BrowserEvent.ts"
+import type { CoordinatorInfo } from "../src/gen/CoordinatorInfo.ts"
 import type { CreateJob } from "../src/gen/CreateJob.ts"
 import type { EngineInstall } from "../src/gen/EngineInstall.ts"
 import type { GpuSpec } from "../src/gen/GpuSpec.ts"
@@ -76,6 +77,7 @@ const uploadDelayMs = integerFlag("upload-delay-ms", options["upload-delay-ms"],
 const seedJobs = options.jobs !== "empty" && hostCount > 0
 const login = options.login
 const loginName = login.split("@")[0] || login
+const coordinatorInfo: CoordinatorInfo = { dns_name: "renderbox.tail4f2a9c.ts.net", tailscale_ipv4: "100.101.12.7" }
 const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1), profile_pic_url: null }
 
 type GpuModel = Omit<GpuSpec, "index" | "uuid">
@@ -2072,6 +2074,7 @@ const server = createServer(async (request, response) => {
     return
   }
 
+  if (request.method === "GET" && pathname === "/api/coordinator") return json(response, 200, coordinatorInfo)
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())

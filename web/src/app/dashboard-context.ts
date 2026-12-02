@@ -1,4 +1,5 @@
 import { createContext, use } from "react"
+import type { CoordinatorInfo } from "@/gen/CoordinatorInfo"
 import type { HostId } from "@/gen/HostId"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { Me } from "@/gen/Me"
@@ -10,6 +11,8 @@ export type DashboardContextValue = DashboardState & {
   /** Online hosts whose readings are stale. See `silentHosts`. */
   silent: ReadonlySet<HostId>
   me: Remote<Me>
+  /** Null until `/api/coordinator` answers; links then fall back to the browser's own host. */
+  coordinator: CoordinatorInfo | null
   retryNow: () => void
   /** Hydrates a fetched JobDetail into the shared store without regressing newer live events. */
   hydrateJobDetail: (detail: JobDetail) => void

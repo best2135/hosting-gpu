@@ -300,6 +300,17 @@ pub struct Member {
     pub last_seen_ms: UnixMs,
 }
 
+/// `GET /api/coordinator`: how people outside the browser's own tailnet reach
+/// this coordinator. Both are `None` when Tailscale is unavailable or the
+/// coordinator listens on loopback.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CoordinatorInfo {
+    /// Full MagicDNS name, such as `renderbox.tail1234.ts.net`, without the trailing dot.
+    pub dns_name: Option<String>,
+    pub tailscale_ipv4: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

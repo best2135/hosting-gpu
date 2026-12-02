@@ -11,8 +11,8 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentMessage, BrowserEvent, CoordinatorMessage, HostId, Job, JobStatus, SessionRuntime, Task,
-    TaskId, TaskOutcome, TaskPayload, TaskStatus,
+    AgentMessage, BrowserEvent, CoordinatorInfo, CoordinatorMessage, HostId, Job, JobStatus,
+    SessionRuntime, Task, TaskId, TaskOutcome, TaskPayload, TaskStatus,
 };
 use reqwest::Client;
 use serde_json::json;
@@ -180,6 +180,7 @@ async fn exercise_session(runtime: SessionRuntime, disconnect: bool) {
             hub.clone(),
             AllowedOrigins::default(),
             files.clone(),
+            CoordinatorInfo::default(),
             Identity::new(caller, store.clone()),
         )
         .unwrap()
@@ -429,6 +430,7 @@ async fn gang_assignments_and_sibling_cancellation_are_persisted_as_one_change()
                 hub,
                 AllowedOrigins::default(),
                 files,
+                CoordinatorInfo::default(),
                 Identity::new(Some(alice()), store.clone()),
             )
             .unwrap(),

@@ -1,8 +1,10 @@
 import { Check, Clapperboard, Copy, Download, Film, Layers, Plug, Terminal } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
+import { useDashboard } from "@/app/dashboard-context"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { surface } from "@/components/ui/section-card"
+import { coordinatorHttpUrl } from "@/lib/coordinator-url"
 import { cn } from "@/lib/utils"
 
 type ConnectorSpec = {
@@ -108,7 +110,7 @@ function CopyButton({ value, label = "Copy", tone = "default" }: { value: string
 }
 
 export function ConnectorsPage() {
-  const coordinatorUrl = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420"
+  const coordinatorUrl = coordinatorHttpUrl(useDashboard().coordinator)
 
   return (
     <div className="flex flex-col gap-6">

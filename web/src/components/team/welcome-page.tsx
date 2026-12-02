@@ -68,11 +68,12 @@ function SignedIn() {
 }
 
 function ShareGpu({ hostName, hostId, gpus }: { hostName?: string; hostId?: string; gpus?: string }) {
+  const { coordinator } = useDashboard()
   return (
     <div className="flex flex-col gap-3">
       <CopyCommand text={`git clone ${REPO_URL}`} />
       <CopyCommand text="cd hosting-gpu && cargo install --path crates/agent" />
-      <CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl()}`} />
+      <CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />
       <div aria-live="polite">
         {hostName && hostId ? (
           <Callout tone="success" icon={<CircleCheck />} title={`${hostName} is connected`}>
@@ -93,7 +94,7 @@ function ShareGpu({ hostName, hostId, gpus }: { hostName?: string; hostId?: stri
 }
 
 export function WelcomePage() {
-  const { me, hosts, jobs } = useDashboard()
+  const { me, hosts, jobs, coordinator } = useDashboard()
   const navigate = useNavigate()
   const login = me.status === "ok" ? me.data.login : null
   const myHost = hosts && login ? [...hosts.values()].find((entry) => entry.host.owner === login)?.host : undefined
@@ -141,7 +142,7 @@ export function WelcomePage() {
             <p className="text-xs text-muted-foreground">
               For Claude Code, Codex and Antigravity, run this from the same checkout:
             </p>
-            <CopyCommand text={`./scripts/install-agent-tools.sh --coordinator ${coordinatorHttpUrl()}`} />
+            <CopyCommand text={`./scripts/install-agent-tools.sh --coordinator ${coordinatorHttpUrl(coordinator)}`} />
           </div>
         </Step>
       </ol>
