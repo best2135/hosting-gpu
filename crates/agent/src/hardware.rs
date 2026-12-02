@@ -1,16 +1,27 @@
 //! Reads specs and samples from sysinfo and NVML.
 
-use std::{collections::BTreeMap, path::PathBuf, process::Command, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    net::Ipv4Addr,
+    path::PathBuf,
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
 
 use nvml_wrapper::{
     Nvml,
     enum_wrappers::device::{Clock, TemperatureSensor},
 };
 use protocol::{
-    CpuSpec, DiskSpec, Engine, EngineInstall, GpuSpec, GpuTelemetry, GpuVendor, HostSpec, Telemetry,
+    CpuSpec, DiskSpec, Engine, EngineInstall, GpuSpec, GpuTelemetry, GpuVendor, HostCapabilities,
+    HostSpec, Telemetry,
 };
 use sysinfo::{Disk, Disks, Networks, System};
 use tracing::warn;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_OUTPUT_LIMIT: u64 = 256 * 1024;
 
 pub struct Hardware {
     system: System,
@@ -79,6 +90,7 @@ impl Hardware {
                 .into_iter()
                 .chain(engines.iter().cloned())
                 .collect(),
+            capabilities: detect_capabilities(),
         }
     }
 
@@ -228,4 +240,221 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
+}
+
+fn detect_capabilities() -> HostCapabilities {
+    std::thread::scope(|s| {
+        let docker_job = s.spawn(|| {
+            let Some((status, stdout, _)) =
+                run_command_with_timeout("docker", &["info"], PROBE_TIMEOUT)
+            else {
+                return (false, false);
+            };
+            if !status.success() {
+                return (false, false);
+            }
+            let docker_gpu = parse_docker_info_has_nvidia(&stdout)
+                || find_on_path("nvidia-ctk").is_some()
+                || find_on_path("nvidia-container-runtime").is_some();
+            (true, docker_gpu)
+        });
+
+        let ffmpeg_job = s.spawn(|| {
+            run_command_with_timeout("ffmpeg", &["-version"], PROBE_TIMEOUT)
+                .is_some_and(|(status, _, _)| status.success())
+        });
+
+        let python_job = s.spawn(|| {
+            let (status, stdout, stderr) =
+                run_command_with_timeout("python3", &["--version"], PROBE_TIMEOUT)?;
+            if !status.success() {
+                return None;
+            }
+            parse_python_version(&stdout).or_else(|| parse_python_version(&stderr))
+        });
+
+        let tailscale_job = s.spawn(|| {
+            let (status, stdout, _) =
+                run_command_with_timeout("tailscale", &["ip", "-4"], PROBE_TIMEOUT)?;
+            if !status.success() {
+                return None;
+            }
+            parse_tailscale_ipv4(&stdout)
+        });
+
+        let (docker, docker_gpu) = docker_job.join().unwrap_or((false, false));
+        let ffmpeg = ffmpeg_job.join().unwrap_or(false);
+        let python = python_job.join().unwrap_or(None);
+        let tailscale_ip = tailscale_job.join().unwrap_or(None);
+
+        HostCapabilities {
+            docker,
+            docker_gpu,
+            ffmpeg,
+            python,
+            tailscale_ip,
+        }
+    })
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(ExitStatus, String, String)> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let status = status?;
+    Some((
+        status,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+pub(crate) fn parse_docker_info_has_nvidia(output: &str) -> bool {
+    output.lines().any(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let value = if let Some(rest) = lower.strip_prefix("runtimes:") {
+            rest
+        } else if let Some(rest) = lower.strip_prefix("default runtime:") {
+            rest
+        } else {
+            return false;
+        };
+        value
+            .split_whitespace()
+            .any(|token| token == "nvidia" || token.contains("nvidia"))
+    })
+}
+
+pub(crate) fn parse_python_version(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let mut parts = trimmed.split_whitespace();
+        let first = parts.next()?;
+        if first.eq_ignore_ascii_case("python") {
+            let version = parts.next()?;
+            if version.starts_with(|c: char| c.is_ascii_digit()) {
+                return Some(version.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_tailscale_ipv4(output: &str) -> Option<String> {
+    let first = output.lines().map(str::trim).find(|l| !l.is_empty())?;
+    first.parse::<Ipv4Addr>().ok().map(|ip| ip.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_docker_info_nvidia_runtime() {
+        let with_nvidia = "\
+Server:
+ Containers: 2
+ Runtimes: io.containerd.runc.v2 nvidia runc
+ Default Runtime: runc
+";
+        assert!(parse_docker_info_has_nvidia(with_nvidia));
+
+        let default_nvidia = " Default Runtime: nvidia\n";
+        assert!(parse_docker_info_has_nvidia(default_nvidia));
+
+        let without_nvidia = "\
+Server:
+ Name: nvidia-workstation
+ Runtimes: io.containerd.runc.v2 runc
+ Default Runtime: runc
+";
+        assert!(!parse_docker_info_has_nvidia(without_nvidia));
+    }
+
+    #[test]
+    fn parses_python_version_string() {
+        assert_eq!(
+            parse_python_version("Python 3.13.1\n").as_deref(),
+            Some("3.13.1")
+        );
+        assert_eq!(
+            parse_python_version("Python 3.14.8 (main, Nov 2026)").as_deref(),
+            Some("3.14.8")
+        );
+        assert_eq!(parse_python_version("python3: not found"), None);
+        assert_eq!(parse_python_version(""), None);
+    }
+
+    #[test]
+    fn parses_tailscale_ipv4_address() {
+        assert_eq!(
+            parse_tailscale_ipv4("100.65.213.80\n").as_deref(),
+            Some("100.65.213.80")
+        );
+        assert_eq!(
+            parse_tailscale_ipv4("  100.100.1.2  \nfd7a:115c:a1e0::1\n").as_deref(),
+            Some("100.100.1.2")
+        );
+        assert_eq!(parse_tailscale_ipv4("fd7a:115c:a1e0::1\n"), None);
+        assert_eq!(parse_tailscale_ipv4("Tailscale is stopped.\n"), None);
+        assert_eq!(parse_tailscale_ipv4(""), None);
+    }
+
+    #[test]
+    fn probe_timeout_kills_hanging_command() {
+        let start = Instant::now();
+        let res = run_command_with_timeout("sh", &["-c", "sleep 10"], Duration::from_millis(150));
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }
