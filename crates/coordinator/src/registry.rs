@@ -135,6 +135,8 @@ pub enum PauseError {
     UnknownHost,
     NotOwner,
     Offline,
+    /// The agent is not reading its queue, so the request was not sent.
+    AgentBusy,
 }
 
 #[derive(Debug, Default)]
@@ -342,15 +344,17 @@ impl Registry {
         }
         match &entry.presence {
             Presence::Offline => Err(PauseError::Offline),
-            Presence::Online(online) => {
-                if let Err(TrySendError::Full(_)) = online
-                    .agent
-                    .try_send(CoordinatorMessage::SetPaused { paused })
-                {
-                    warn!(host = %id.0, "agent is not reading; dropped a pause request");
+            Presence::Online(online) => match online
+                .agent
+                .try_send(CoordinatorMessage::SetPaused { paused })
+            {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(_)) => {
+                    warn!(host = %id.0, "agent is not reading; refused a pause request");
+                    Err(PauseError::AgentBusy)
                 }
-                Ok(())
-            }
+                Err(TrySendError::Closed(_)) => Err(PauseError::Offline),
+            },
         }
     }
 
@@ -822,14 +826,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pause_requests_to_an_agent_that_is_not_reading_stay_bounded() {
+    fn pause_requests_to_an_agent_that_is_not_reading_are_refused_once_its_queue_is_full() {
         let mut reg = Registry::default();
         let (mut agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
         agent.received();
 
-        for n in 0..100 {
+        for n in 0..AGENT_QUEUE {
             assert_eq!(reg.request_pause(host_id(1), &alice(), n % 2 == 0), Ok(()));
         }
+        assert_eq!(
+            reg.request_pause(host_id(1), &alice(), true),
+            Err(PauseError::AgentBusy)
+        );
 
         assert_eq!(agent.received().len(), AGENT_QUEUE);
     }

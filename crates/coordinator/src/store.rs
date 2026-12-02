@@ -135,13 +135,16 @@ impl Store {
     /// Rollups for `id` with `minute >= since`, oldest first.
     pub async fn history(&self, id: HostId, since: UnixMs) -> anyhow::Result<Vec<TelemetryRollup>> {
         let id = id.0.to_string();
+        // One read transaction, so a flush that commits between the two
+        // queries cannot mix CPU and GPU rows from different moments.
+        let mut tx = self.pool.begin().await?;
         let minutes = sqlx::query(
             "SELECT minute, samples, cpu_sum, ram_max FROM minute_folds
              WHERE host_id = ? AND minute >= ? ORDER BY minute",
         )
         .bind(&id)
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let mut folds: BTreeMap<UnixMs, MinuteFold> = minutes
             .iter()
@@ -163,7 +166,7 @@ impl Store {
         )
         .bind(&id)
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         for row in &gpus {
             let Some(fold) = folds.get_mut(&row.get("minute")) else {

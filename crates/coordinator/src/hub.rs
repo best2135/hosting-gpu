@@ -77,7 +77,7 @@ enum Command {
         reply: oneshot::Sender<(BrowserEvent, broadcast::Receiver<BrowserEvent>)>,
     },
     Shutdown {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<bool>,
     },
 }
 
@@ -163,7 +163,8 @@ impl Hub {
 
     /// Writes every open minute and `last_seen`, closes agent sockets, and
     /// stops the registry.
-    pub async fn shutdown(&self) {
+    /// Writes open minutes and `last_seen`. False if any write failed.
+    pub async fn shutdown(&self) -> bool {
         self.ask(|reply| Command::Shutdown { reply }).await
     }
 
@@ -182,8 +183,8 @@ async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<
         let effects = tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Shutdown { reply }) => {
-                    apply(&store, &registry.shutdown().writes).await;
-                    let _ = reply.send(());
+                    let saved = apply(&store, &registry.shutdown().writes).await;
+                    let _ = reply.send(saved);
                     break;
                 }
                 Some(command) => handle(&mut registry, &store, &events, clock.now(), command).await,
@@ -205,12 +206,16 @@ async fn run(mut registry: Registry, store: Store, mut commands: mpsc::Receiver<
     }
 }
 
-async fn apply(store: &Store, writes: &[Write]) {
+/// Applies every write, logging failures. True if all of them landed.
+async fn apply(store: &Store, writes: &[Write]) -> bool {
+    let mut all = true;
     for write in writes {
         if let Err(e) = store.apply(write).await {
             error!("writing {write:?}: {e:#}");
+            all = false;
         }
     }
+    all
 }
 
 /// Stores the host before it goes online, so nothing hears of a host whose
@@ -423,7 +428,7 @@ mod tests {
         let minute = crate::rollup::minute_of(now_ms());
         hub.telemetry(conn, sample(minute, 42.0, 7, vec![])).await;
 
-        hub.shutdown().await;
+        assert!(hub.shutdown().await);
 
         let reopened = Store::open(&url).await.unwrap();
         assert!(reopened.hosts().await.unwrap()[0].last_seen > welcomed_at);

@@ -94,6 +94,7 @@ async fn pause(
         Err(PauseError::UnknownHost) => StatusCode::NOT_FOUND,
         Err(PauseError::NotOwner) => StatusCode::FORBIDDEN,
         Err(PauseError::Offline) => StatusCode::CONFLICT,
+        Err(PauseError::AgentBusy) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 

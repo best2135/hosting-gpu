@@ -89,7 +89,10 @@ async fn main() -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => info!("SIGINT, stopping"),
         _ = sigterm.recv() => info!("SIGTERM, stopping"),
     }
-    hub.shutdown().await;
+    anyhow::ensure!(
+        hub.shutdown().await,
+        "could not write open minutes and last_seen; recent history is lost"
+    );
     info!("open minutes and last_seen written");
     Ok(())
 }

@@ -87,9 +87,16 @@ async fn connect(
                     last_heard.elapsed() < SILENCE_TIMEOUT,
                     "coordinator stopped answering"
                 );
-                sync_paused(&mut socket, state, &mut reported_paused).await?;
-                send(&mut socket, &AgentMessage::Telemetry { sample: hardware.sample() }).await?;
-                socket.send(Message::Ping(Default::default())).await?;
+                // A stalled write would otherwise hold the loop here past the
+                // silence deadline, so the whole tick shares that deadline.
+                timeout(SILENCE_TIMEOUT, async {
+                    sync_paused(&mut socket, state, &mut reported_paused).await?;
+                    send(&mut socket, &AgentMessage::Telemetry { sample: hardware.sample() }).await?;
+                    socket.send(Message::Ping(Default::default())).await?;
+                    anyhow::Ok(())
+                })
+                .await
+                .context("coordinator stopped reading")??;
             }
             frame = socket.next() => {
                 last_heard = Instant::now();
