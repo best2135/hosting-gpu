@@ -14,8 +14,8 @@ import {
   Upload,
   X,
 } from "lucide-react"
-import { useMemo, useRef, useState, type DragEvent, type FormEvent, type InputHTMLAttributes } from "react"
-import { Link, useNavigate } from "react-router"
+import { useMemo, useRef, useState, type DragEvent, type FormEvent, type InputHTMLAttributes, type ReactNode } from "react"
+import { Link, useNavigate, useSearchParams } from "react-router"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { StatusBadge } from "@/components/status-badge"
@@ -27,6 +27,7 @@ import type { CyclesDevice } from "@/gen/CyclesDevice"
 import type { EnvVar } from "@/gen/EnvVar"
 import type { HostId } from "@/gen/HostId"
 import type { JobSpec } from "@/gen/JobSpec"
+import type { SessionRuntime } from "@/gen/SessionRuntime"
 import { formatBytes } from "@/lib/format"
 import { chunkFrames, isSafeRelPath, parseFrames } from "@/lib/frames"
 import { gpuSummary } from "@/lib/telemetry"
@@ -42,6 +43,8 @@ import {
   hostMatchesWorkload,
   parseCudaVersion,
   parseShellArgs,
+  SESSION_RUNTIME_META,
+  sessionRuntimeLabel,
   WORKLOAD_META,
   type HostMatchQuery,
   type WorkloadEngine,
@@ -53,8 +56,17 @@ const WORKLOAD_TABS: ReadonlyArray<{ id: WorkloadEngine; label: string; subtitle
   { id: "blender", label: "Blender", subtitle: "Cycles / EEVEE frame render" },
   { id: "command", label: "Script", subtitle: "Distributed shell & Python" },
   { id: "container", label: "Container / AI", subtitle: "Docker & GPU batch inference" },
+  { id: "session", label: "Interactive Session", subtitle: "Jupyter, ComfyUI & vLLM" },
+  { id: "distributed", label: "Multi-Node Cluster", subtitle: "Gang-scheduled DDP / NCCL" },
   { id: "unreal", label: "Unreal Engine 5", subtitle: "Movie Render Queue" },
   { id: "unity", label: "Unity", subtitle: "Headless batchmode builds" },
+]
+
+const SESSION_RUNTIMES: ReadonlyArray<{ id: SessionRuntime; label: string }> = [
+  { id: "jupyter", label: "JupyterLab" },
+  { id: "comfy_ui", label: "ComfyUI" },
+  { id: "vllm", label: "vLLM" },
+  { id: "custom", label: "Custom" },
 ]
 
 const FORMATS = [
@@ -97,6 +109,37 @@ type ContainerPreset = {
   image: string
   command: string
   tasks: number
+  useGpu: boolean
+  minVramGb: string
+  minCuda: string
+  wholeHost: boolean
+  env: EnvRow[]
+}
+
+type SessionPreset = {
+  id: string
+  label: string
+  jobName: string
+  runtime: SessionRuntime
+  image: string
+  port: number
+  command: string
+  persistWorkspace: boolean
+  useGpu: boolean
+  minVramGb: string
+  minCuda: string
+  wholeHost: boolean
+  env: EnvRow[]
+}
+
+type DistributedPreset = {
+  id: string
+  label: string
+  jobName: string
+  image: string
+  command: string
+  nodes: number
+  masterPort: number
   useGpu: boolean
   minVramGb: string
   minCuda: string
@@ -229,6 +272,106 @@ const CONTAINER_PRESETS: readonly ContainerPreset[] = [
     minCuda: "",
     wholeHost: false,
     env: [],
+  },
+]
+
+const SESSION_PRESETS: readonly SessionPreset[] = [
+  {
+    id: "jupyter-pytorch",
+    label: "JupyterLab PyTorch GPU",
+    jobName: "JupyterLab PyTorch GPU",
+    runtime: "jupyter",
+    image: "quay.io/jupyter/pytorch-notebook:cuda12-latest",
+    port: 8888,
+    command: "",
+    persistWorkspace: true,
+    useGpu: true,
+    minVramGb: "8",
+    minCuda: "12.0",
+    wholeHost: false,
+    env: [],
+  },
+  {
+    id: "comfyui",
+    label: "ComfyUI",
+    jobName: "ComfyUI Studio",
+    runtime: "comfy_ui",
+    image: "comfyanonymous/comfyui:latest",
+    port: 8188,
+    command: "",
+    persistWorkspace: true,
+    useGpu: true,
+    minVramGb: "12",
+    minCuda: "12.0",
+    wholeHost: false,
+    env: [],
+  },
+  {
+    id: "vllm-openai",
+    label: "vLLM OpenAI Server",
+    jobName: "vLLM OpenAI Server",
+    runtime: "vllm",
+    image: "vllm/vllm-openai:latest",
+    port: 8000,
+    command: "--model meta-llama/Llama-3.1-8B-Instruct --port 8000",
+    persistWorkspace: true,
+    useGpu: true,
+    minVramGb: "16",
+    minCuda: "12.0",
+    wholeHost: false,
+    env: [],
+  },
+  {
+    id: "custom-web",
+    label: "Custom Web Container",
+    jobName: "Custom Web Session",
+    runtime: "custom",
+    image: "python:3.12-slim",
+    port: 8080,
+    command: "python3 -m http.server 8080 --directory /workspace",
+    persistWorkspace: true,
+    useGpu: false,
+    minVramGb: "",
+    minCuda: "",
+    wholeHost: false,
+    env: [],
+  },
+]
+
+const DISTRIBUTED_PRESETS: readonly DistributedPreset[] = [
+  {
+    id: "pytorch-ddp",
+    label: "PyTorch DDP / torchrun",
+    jobName: "PyTorch DDP Training",
+    image: "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+    command: `sh -c "torchrun --nnodes=$WORLD_SIZE --nproc_per_node=$LOCAL_WORLD_SIZE --node_rank=$NODE_RANK --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT /work/train_ddp.py"`,
+    nodes: 2,
+    masterPort: 29500,
+    useGpu: true,
+    minVramGb: "12",
+    minCuda: "12.0",
+    wholeHost: true,
+    env: [
+      { id: 1, key: "PYTHONUNBUFFERED", value: "1" },
+      { id: 2, key: "NCCL_DEBUG", value: "INFO" },
+    ],
+  },
+  {
+    id: "nccl-allreduce",
+    label: "NCCL All-Reduce Benchmark",
+    jobName: "NCCL All-Reduce Benchmark",
+    image: "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+    command: `python3 -c "import os, torch, torch.distributed as dist; dist.init_process_group(backend='nccl'); rank=dist.get_rank(); world=dist.get_world_size(); t=torch.ones(1024*1024, device='cuda')*(rank+1); dist.all_reduce(t); print(f'Rank {rank}/{world}: sum={t[0].item()}', flush=True); print('PROGRESS: 100', flush=True)"`,
+    nodes: 2,
+    masterPort: 29500,
+    useGpu: true,
+    minVramGb: "8",
+    minCuda: "12.0",
+    wholeHost: true,
+    env: [
+      { id: 1, key: "PYTHONUNBUFFERED", value: "1" },
+      { id: 2, key: "NCCL_DEBUG", value: "INFO" },
+    ],
   },
 ]
 
@@ -697,10 +840,12 @@ function EnvEditor({
   rows,
   busy,
   onChange,
+  emptyHint,
 }: {
   rows: readonly EnvRow[]
   busy: boolean
   onChange: (next: EnvRow[]) => void
+  emptyHint?: ReactNode
 }) {
   const nextId = useRef(100)
 
@@ -720,8 +865,12 @@ function EnvEditor({
       </div>
       {rows.length === 0 ? (
         <p className="text-xs text-muted-foreground">
-          No custom env vars. <code className="font-mono">OUT_DIR</code>, <code className="font-mono">WORK_DIR</code>,{" "}
-          <code className="font-mono">TASK_INDEX</code>, and <code className="font-mono">TASK_COUNT</code> are always injected.
+          {emptyHint ?? (
+            <>
+              No custom env vars. <code className="font-mono">OUT_DIR</code>, <code className="font-mono">WORK_DIR</code>,{" "}
+              <code className="font-mono">TASK_INDEX</code>, and <code className="font-mono">TASK_COUNT</code> are always injected.
+            </>
+          )}
         </p>
       ) : (
         <div className="flex flex-col gap-2">
@@ -776,11 +925,30 @@ export function NewJobPage() {
   const dashboard = useDashboard()
   const { hosts, retryNow } = dashboard
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const abortRef = useRef<AbortController | null>(null)
 
-  const [engine, setEngine] = useState<WorkloadEngine>("blender")
-  const [name, setName] = useState("")
-  const [autoName, setAutoName] = useState("")
+  const initialEngine = (() => {
+    const param = searchParams.get("tab") ?? searchParams.get("engine")
+    if (param && WORKLOAD_TABS.some((t) => t.id === param)) return param as WorkloadEngine
+    return "blender"
+  })()
+
+  const [engine, setEngine] = useState<WorkloadEngine>(initialEngine)
+  const [name, setName] = useState(() =>
+    initialEngine === "session"
+      ? SESSION_PRESETS[0].jobName
+      : initialEngine === "distributed"
+        ? DISTRIBUTED_PRESETS[0].jobName
+        : "",
+  )
+  const [autoName, setAutoName] = useState(() =>
+    initialEngine === "session"
+      ? SESSION_PRESETS[0].jobName
+      : initialEngine === "distributed"
+        ? DISTRIBUTED_PRESETS[0].jobName
+        : "",
+  )
   const [files, setFiles] = useState<InputBlobCandidate[]>([])
 
   // Blender state
@@ -816,6 +984,29 @@ export function NewJobPage() {
   const [containerMinVramGb, setContainerMinVramGb] = useState("")
   const [containerMinCuda, setContainerMinCuda] = useState("")
   const [containerWholeHost, setContainerWholeHost] = useState(false)
+
+  // Interactive Session state
+  const [sessionRuntime, setSessionRuntime] = useState<SessionRuntime>(SESSION_PRESETS[0].runtime)
+  const [sessionImage, setSessionImage] = useState(SESSION_PRESETS[0].image)
+  const [sessionPortInput, setSessionPortInput] = useState(String(SESSION_PRESETS[0].port))
+  const [sessionCmd, setSessionCmd] = useState(SESSION_PRESETS[0].command)
+  const [sessionPersistWorkspace, setSessionPersistWorkspace] = useState(SESSION_PRESETS[0].persistWorkspace)
+  const [sessionUseGpu, setSessionUseGpu] = useState(SESSION_PRESETS[0].useGpu)
+  const [sessionMinVramGb, setSessionMinVramGb] = useState(SESSION_PRESETS[0].minVramGb)
+  const [sessionMinCuda, setSessionMinCuda] = useState(SESSION_PRESETS[0].minCuda)
+  const [sessionWholeHost, setSessionWholeHost] = useState(SESSION_PRESETS[0].wholeHost)
+  const [sessionEnv, setSessionEnv] = useState<EnvRow[]>(SESSION_PRESETS[0].env)
+
+  // Multi-Node Distributed Cluster state
+  const [distImage, setDistImage] = useState(DISTRIBUTED_PRESETS[0].image)
+  const [distCmd, setDistCmd] = useState(DISTRIBUTED_PRESETS[0].command)
+  const [distNodesInput, setDistNodesInput] = useState(String(DISTRIBUTED_PRESETS[0].nodes))
+  const [distMasterPortInput, setDistMasterPortInput] = useState(String(DISTRIBUTED_PRESETS[0].masterPort))
+  const [distUseGpu, setDistUseGpu] = useState(DISTRIBUTED_PRESETS[0].useGpu)
+  const [distMinVramGb, setDistMinVramGb] = useState(DISTRIBUTED_PRESETS[0].minVramGb)
+  const [distMinCuda, setDistMinCuda] = useState(DISTRIBUTED_PRESETS[0].minCuda)
+  const [distWholeHost, setDistWholeHost] = useState(DISTRIBUTED_PRESETS[0].wholeHost)
+  const [distEnv, setDistEnv] = useState<EnvRow[]>(DISTRIBUTED_PRESETS[0].env)
 
   // Unreal Engine 5 state
   const [ueProjectFile, setUeProjectFile] = useState("")
@@ -919,6 +1110,37 @@ export function NewJobPage() {
     setSubmitError(null)
   }
 
+  const applySessionPreset = (preset: SessionPreset) => {
+    setSessionRuntime(preset.runtime)
+    setSessionImage(preset.image)
+    setSessionPortInput(String(preset.port))
+    setSessionCmd(preset.command)
+    setSessionPersistWorkspace(preset.persistWorkspace)
+    setSessionUseGpu(preset.useGpu)
+    setSessionMinVramGb(preset.minVramGb)
+    setSessionMinCuda(preset.minCuda)
+    setSessionWholeHost(preset.wholeHost)
+    setSessionEnv(preset.env)
+    setName(preset.jobName)
+    setAutoName(preset.jobName)
+    setSubmitError(null)
+  }
+
+  const applyDistributedPreset = (preset: DistributedPreset) => {
+    setDistImage(preset.image)
+    setDistCmd(preset.command)
+    setDistNodesInput(String(preset.nodes))
+    setDistMasterPortInput(String(preset.masterPort))
+    setDistUseGpu(preset.useGpu)
+    setDistMinVramGb(preset.minVramGb)
+    setDistMinCuda(preset.minCuda)
+    setDistWholeHost(preset.wholeHost)
+    setDistEnv(preset.env)
+    setName(preset.jobName)
+    setAutoName(preset.jobName)
+    setSubmitError(null)
+  }
+
   const blendFiles = useMemo(
     () => files.filter((f) => f.relPath.toLowerCase().endsWith(".blend")),
     [files],
@@ -929,8 +1151,26 @@ export function NewJobPage() {
   )
 
   // Parse scheduling constraints for live Matching Hosts preview
-  const activeVramGb = engine === "command" ? commandMinVramGb : engine === "container" ? containerMinVramGb : ""
-  const activeCuda = engine === "command" ? commandMinCuda : engine === "container" ? containerMinCuda : ""
+  const activeVramGb =
+    engine === "command"
+      ? commandMinVramGb
+      : engine === "container"
+        ? containerMinVramGb
+        : engine === "session"
+          ? sessionMinVramGb
+          : engine === "distributed"
+            ? distMinVramGb
+            : ""
+  const activeCuda =
+    engine === "command"
+      ? commandMinCuda
+      : engine === "container"
+        ? containerMinCuda
+        : engine === "session"
+          ? sessionMinCuda
+          : engine === "distributed"
+            ? distMinCuda
+            : ""
   const parsedVramGb = activeVramGb.trim() === "" ? 0 : Number(activeVramGb)
   const vramValid = activeVramGb.trim() === "" || (Number.isFinite(parsedVramGb) && parsedVramGb >= 0)
   const minVramBytes = vramValid && parsedVramGb > 0 ? Math.round(parsedVramGb * GiB) : 0
@@ -955,6 +1195,22 @@ export function NewJobPage() {
           minCuda: cudaValid && containerMinCuda.trim() ? containerMinCuda.trim() : null,
           wholeHost: containerWholeHost,
         }
+      case "session":
+        return {
+          engine: "session",
+          useGpu: sessionUseGpu,
+          minVramBytes,
+          minCuda: cudaValid && sessionMinCuda.trim() ? sessionMinCuda.trim() : null,
+          wholeHost: sessionWholeHost,
+        }
+      case "distributed":
+        return {
+          engine: "distributed",
+          useGpu: distUseGpu,
+          minVramBytes,
+          minCuda: cudaValid && distMinCuda.trim() ? distMinCuda.trim() : null,
+          wholeHost: distWholeHost,
+        }
       case "unreal":
         return { engine: "unreal", engineVersion: ueVersion.trim() || null }
       case "unity":
@@ -969,6 +1225,12 @@ export function NewJobPage() {
     containerUseGpu,
     containerMinCuda,
     containerWholeHost,
+    sessionUseGpu,
+    sessionMinCuda,
+    sessionWholeHost,
+    distUseGpu,
+    distMinCuda,
+    distWholeHost,
     ueVersion,
     unityVersion,
   ])
@@ -1003,6 +1265,21 @@ export function NewJobPage() {
   const containerTasksValid =
     /^\d+$/.test(containerTasksInput.trim()) && Number.isInteger(containerTasks) && containerTasks >= 1 && containerTasks <= 1000
 
+  const sessionPort = Number(sessionPortInput)
+  const sessionPortValid =
+    /^\d+$/.test(sessionPortInput.trim()) && Number.isInteger(sessionPort) && sessionPort >= 1 && sessionPort <= 65535
+
+  const distNodes = Number(distNodesInput)
+  const distNodesValid =
+    /^\d+$/.test(distNodesInput.trim()) && Number.isInteger(distNodes) && distNodes >= 1 && distNodes <= 64
+
+  const distMasterPort = Number(distMasterPortInput)
+  const distMasterPortValid =
+    /^\d+$/.test(distMasterPortInput.trim()) &&
+    Number.isInteger(distMasterPort) &&
+    distMasterPort >= 1 &&
+    distMasterPort <= 65535
+
   const samplesVal = samplesInput.trim() === "" ? null : Number(samplesInput)
   const samplesValid =
     samplesInput.trim() === "" || (/^\d+$/.test(samplesInput.trim()) && Number.isInteger(samplesVal) && (samplesVal ?? 0) >= 1)
@@ -1023,7 +1300,16 @@ export function NewJobPage() {
   const unsafeFile = files.find((f) => !isSafeRelPath(f.relPath))
   const nameError = name.trim().length === 0 ? "Enter a job name." : null
 
-  const activeEnvRows = engine === "command" ? commandEnv : engine === "container" ? containerEnv : []
+  const activeEnvRows =
+    engine === "command"
+      ? commandEnv
+      : engine === "container"
+        ? containerEnv
+        : engine === "session"
+          ? sessionEnv
+          : engine === "distributed"
+            ? distEnv
+            : []
   const envError = activeEnvRows.some((r) => (r.key.trim().length === 0 && r.value.length > 0) || r.key.includes("=") || r.key.includes("\0"))
     ? "Environment variable keys must be non-empty and cannot contain '='."
     : null
@@ -1055,6 +1341,24 @@ export function NewJobPage() {
     else if (!vramValid) engineError = "Min VRAM must be 0 or greater."
     else if (!cudaValid) engineError = "Min CUDA must look like 12.0 or 12.6."
     else if (envError) engineError = envError
+  } else if (engine === "session") {
+    if (!sessionImage.trim() || /\s/.test(sessionImage.trim())) {
+      engineError = "Enter a valid Docker image name (no spaces)."
+    } else if (!sessionPortValid) {
+      engineError = "Container port must be a whole number between 1 and 65535."
+    } else if (!vramValid) engineError = "Min VRAM must be 0 or greater."
+    else if (!cudaValid) engineError = "Min CUDA must look like 12.0 or 12.6."
+    else if (envError) engineError = envError
+  } else if (engine === "distributed") {
+    if (!distImage.trim() || /\s/.test(distImage.trim())) {
+      engineError = "Enter a valid Docker image name (no spaces)."
+    } else if (!distNodesValid) {
+      engineError = "Node count must be a whole number between 1 and 64."
+    } else if (!distMasterPortValid) {
+      engineError = "Master port must be a whole number between 1 and 65535."
+    } else if (!vramValid) engineError = "Min VRAM must be 0 or greater."
+    else if (!cudaValid) engineError = "Min CUDA must look like 12.0 or 12.6."
+    else if (envError) engineError = envError
   } else if (engine === "unreal") {
     if (!ueProjectFile.trim()) engineError = "Enter the .uproject path."
     else if (!ueMap.trim()) engineError = "Enter a Map path (e.g. /Game/Maps/MainLevel)."
@@ -1079,7 +1383,9 @@ export function NewJobPage() {
   const hostsError =
     targetMode === "specific" && effectiveSelectedHosts.length === 0
       ? "Select at least one matching host, or switch to Any host."
-      : null
+      : targetMode === "specific" && engine === "distributed" && distNodesValid && effectiveSelectedHosts.length < distNodes
+        ? `Select at least ${distNodes} matching hosts for a ${distNodes}-node cluster, or switch to Any matching host.`
+        : null
 
   const busy = uploadProgress !== null
   const canSubmit = !nameError && !filesError && !engineError && !hostsError && !busy
@@ -1094,6 +1400,10 @@ export function NewJobPage() {
         return commandTasksValid ? commandTasks : null
       case "container":
         return containerTasksValid ? containerTasks : null
+      case "session":
+        return 1
+      case "distributed":
+        return distNodesValid ? distNodes : null
       case "unreal":
         return parsedUeFrames.ok && ueChunkValid
           ? chunkFrames(parsedUeFrames.frames, ueChunk).length
@@ -1110,6 +1420,8 @@ export function NewJobPage() {
     commandTasks,
     containerTasksValid,
     containerTasks,
+    distNodesValid,
+    distNodes,
     parsedUeFrames,
     ueChunkValid,
     ueChunk,
@@ -1160,6 +1472,33 @@ export function NewJobPage() {
           min_vram_bytes: minVramBytes,
           min_cuda: containerMinCuda.trim() || null,
           whole_host: containerWholeHost,
+        }
+      case "session":
+        return {
+          engine: "session",
+          runtime: sessionRuntime,
+          image: sessionImage.trim(),
+          command: parseShellArgs(sessionCmd),
+          env: toEnvVars(sessionEnv),
+          port: sessionPort,
+          persist_workspace: sessionPersistWorkspace,
+          use_gpu: sessionUseGpu,
+          min_vram_bytes: minVramBytes,
+          min_cuda: sessionMinCuda.trim() || null,
+          whole_host: sessionWholeHost,
+        }
+      case "distributed":
+        return {
+          engine: "distributed",
+          image: distImage.trim(),
+          command: parseShellArgs(distCmd),
+          env: toEnvVars(distEnv),
+          nodes: distNodes,
+          master_port: distMasterPort,
+          use_gpu: distUseGpu,
+          min_vram_bytes: minVramBytes,
+          min_cuda: distMinCuda.trim() || null,
+          whole_host: distWholeHost,
         }
       case "unreal":
         return {
@@ -1239,6 +1578,10 @@ export function NewJobPage() {
 
   const stageInfo = uploadProgress ? progressLabel(uploadProgress) : null
   const parsedContainerArgs = parseShellArgs(containerCmd)
+  const parsedSessionArgs = parseShellArgs(sessionCmd)
+  const parsedDistArgs = parseShellArgs(distCmd)
+  const distInsufficientHosts =
+    engine === "distributed" && distNodesValid && readyMatchingCount < distNodes
 
   return (
     <div className="flex flex-col gap-6">
@@ -1254,7 +1597,7 @@ export function NewJobPage() {
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">Compute &amp; Render Studio</h1>
             <p className="text-sm text-muted-foreground">
-              Dispatch Blender renders, distributed scripts, Docker AI containers, UE5 MRQ, or Unity batch builds across the farm.
+              Dispatch Blender renders, scripts, AI containers, interactive GPU sessions, multi-node clusters, UE5 MRQ, or Unity builds across the farm.
             </p>
           </div>
           <Link
@@ -1270,7 +1613,7 @@ export function NewJobPage() {
       <div
         role="tablist"
         aria-label="Workload type"
-        className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5"
+        className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7"
       >
         {WORKLOAD_TABS.map((tab) => {
           const active = engine === tab.id
@@ -1330,9 +1673,13 @@ export function NewJobPage() {
                       ? "Distributed Python Shards"
                       : engine === "container"
                         ? "PyTorch CUDA Batch"
-                        : engine === "unreal"
-                          ? "Shot01 MRQ Render"
-                          : "Unity StandaloneLinux64 Build"
+                        : engine === "session"
+                          ? "JupyterLab PyTorch GPU"
+                          : engine === "distributed"
+                            ? "PyTorch DDP Training"
+                            : engine === "unreal"
+                              ? "Shot01 MRQ Render"
+                              : "Unity StandaloneLinux64 Build"
                 }
                 aria-invalid={touched && Boolean(nameError)}
                 onChange={(event) => setName(event.target.value)}
@@ -1881,6 +2228,421 @@ export function NewJobPage() {
             </>
           )}
 
+          {/* TAB 4: INTERACTIVE SESSION */}
+          {engine === "session" && (
+            <>
+              <section className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold tracking-tight">Interactive session presets</h2>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Sparkles aria-hidden className="size-3" /> One-click templates
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {SESSION_PRESETS.map((preset) => (
+                    <Button
+                      key={preset.id}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => applySessionPreset(preset)}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+              </section>
+
+              <FileDropzone
+                title="Input files (optional)"
+                hint="Staged read-only at /inputs inside the container. Save notebooks and checkpoints to /workspace for persistence."
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
+
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <h2 className="text-sm font-semibold tracking-tight">Interactive session settings</h2>
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">Runtime proxy mode</span>
+                  <ToggleGroup
+                    variant="outline"
+                    size="sm"
+                    spacing={0}
+                    value={[sessionRuntime]}
+                    disabled={busy}
+                    onValueChange={(value: string[]) => {
+                      const next = SESSION_RUNTIMES.find((r) => r.id === value[0])
+                      if (next) {
+                        setSessionRuntime(next.id)
+                        setSessionPortInput(String(SESSION_RUNTIME_META[next.id].defaultPort))
+                      }
+                    }}
+                    aria-label="Session runtime"
+                    className="flex flex-wrap"
+                  >
+                    {SESSION_RUNTIMES.map((option) => (
+                      <ToggleGroupItem key={option.id} value={option.id} className="px-3">
+                        {option.label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="flex flex-col gap-1.5 sm:col-span-2">
+                    <label htmlFor="session-image" className="text-xs font-medium text-muted-foreground">
+                      Docker image
+                    </label>
+                    <input
+                      id="session-image"
+                      type="text"
+                      value={sessionImage}
+                      disabled={busy}
+                      placeholder="quay.io/jupyter/pytorch-notebook:cuda12-latest"
+                      onChange={(event) => setSessionImage(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono text-xs")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="session-port" className="text-xs font-medium text-muted-foreground">
+                      Container port (1–65535)
+                    </label>
+                    <input
+                      id="session-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      step={1}
+                      value={sessionPortInput}
+                      disabled={busy}
+                      aria-invalid={!sessionPortValid}
+                      onChange={(event) => setSessionPortInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="session-cmd" className="text-xs font-medium text-muted-foreground">
+                    Startup command tokens <span className="font-normal">(optional; leave blank for runtime default)</span>
+                  </label>
+                  <textarea
+                    id="session-cmd"
+                    value={sessionCmd}
+                    disabled={busy}
+                    rows={2}
+                    spellCheck={false}
+                    placeholder={
+                      sessionRuntime === "jupyter"
+                        ? "Default: jupyter lab --ip=0.0.0.0 --port=8888 --ServerApp.base_url=..."
+                        : "Leave blank to use image ENTRYPOINT/CMD"
+                    }
+                    onChange={(event) => setSessionCmd(event.target.value)}
+                    className={cn(TEXTAREA_CLASS, "min-h-16")}
+                  />
+                  {parsedSessionArgs.length > 0 && (
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      argv[{parsedSessionArgs.length}]: {JSON.stringify(parsedSessionArgs)}
+                    </p>
+                  )}
+                </div>
+
+                <ToggleRow
+                  id="session-persist-workspace"
+                  checked={sessionPersistWorkspace}
+                  disabled={busy}
+                  onChange={setSessionPersistWorkspace}
+                  title="Persistent /workspace storage"
+                  description="Mount your per-user host volume at /workspace so notebooks, models, and files survive across sessions and soft reclaims."
+                />
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="session-vram" className="text-xs font-medium text-muted-foreground">
+                      Min VRAM (GB)
+                    </label>
+                    <input
+                      id="session-vram"
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={sessionMinVramGb}
+                      disabled={busy}
+                      placeholder="Any"
+                      aria-invalid={!vramValid}
+                      onChange={(event) => setSessionMinVramGb(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="session-cuda" className="text-xs font-medium text-muted-foreground">
+                      Min CUDA
+                    </label>
+                    <input
+                      id="session-cuda"
+                      type="text"
+                      value={sessionMinCuda}
+                      disabled={busy}
+                      placeholder="e.g. 12.0"
+                      aria-invalid={!cudaValid}
+                      onChange={(event) => setSessionMinCuda(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <ToggleRow
+                    id="session-use-gpu"
+                    checked={sessionUseGpu}
+                    disabled={busy}
+                    onChange={(checked) => {
+                      setSessionUseGpu(checked)
+                      if (!checked) setSessionWholeHost(false)
+                    }}
+                    title="Use NVIDIA GPU (--gpus)"
+                    description="Requires Docker GPU runtime on host. Disable for CPU-only web tools."
+                  />
+                  <ToggleRow
+                    id="session-whole-host"
+                    checked={sessionWholeHost}
+                    disabled={busy || !sessionUseGpu}
+                    onChange={setSessionWholeHost}
+                    title="Whole host (--gpus all)"
+                    description="Reserve every GPU on the host for large models or multi-GPU interactive notebooks."
+                  />
+                </div>
+
+                <EnvEditor
+                  rows={sessionEnv}
+                  busy={busy}
+                  onChange={setSessionEnv}
+                  emptyHint={
+                    <>
+                      No custom env vars. <code className="font-mono">SESSION_PORT</code>,{" "}
+                      <code className="font-mono">SESSION_BASE_PATH</code>,{" "}
+                      <code className="font-mono">SESSION_TOKEN</code>, and{" "}
+                      <code className="font-mono">HF_HOME</code> are injected automatically.
+                    </>
+                  }
+                />
+              </section>
+            </>
+          )}
+
+          {/* TAB 5: MULTI-NODE CLUSTER (DISTRIBUTED) */}
+          {engine === "distributed" && (
+            <>
+              <section className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold tracking-tight">Distributed cluster presets</h2>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Sparkles aria-hidden className="size-3" /> One-click templates
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {DISTRIBUTED_PRESETS.map((preset) => (
+                    <Button
+                      key={preset.id}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => applyDistributedPreset(preset)}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+              </section>
+
+              <FileDropzone
+                title="Training code & inputs (optional)"
+                hint="Mounted at /work on every node rank. Outputs written to /outputs ($OUT_DIR) are uploaded when ranks finish."
+                files={files}
+                busy={busy}
+                error={touched ? filesError : null}
+                onAddFiles={handleAddFiles}
+                onRemoveFile={handleRemoveFile}
+                onClearAll={handleClearFiles}
+              />
+
+              <section className="flex flex-col gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 sm:p-5">
+                <h2 className="text-sm font-semibold tracking-tight">Gang cluster configuration</h2>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="dist-nodes" className="text-xs font-medium text-muted-foreground">
+                        Nodes (WORLD_SIZE, 1–64)
+                      </label>
+                      <span
+                        className={cn(
+                          "text-[11px] font-medium tabular",
+                          distInsufficientHosts ? "text-status-paused-fg" : "text-status-idle-fg",
+                        )}
+                      >
+                        {readyMatchingCount} eligible {readyMatchingCount === 1 ? "host" : "hosts"} ready
+                      </span>
+                    </div>
+                    <input
+                      id="dist-nodes"
+                      type="number"
+                      min={1}
+                      max={64}
+                      step={1}
+                      value={distNodesInput}
+                      disabled={busy}
+                      aria-invalid={!distNodesValid}
+                      onChange={(event) => setDistNodesInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      {distInsufficientHosts
+                        ? `Needs ${distNodes} distinct unpaused hosts simultaneously (${matchingHosts.length} online match, ${readyMatchingCount} ready now).`
+                        : `All-or-nothing gang scheduling reserves ${distNodesValid ? distNodes : "N"} distinct hosts simultaneously.`}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="dist-master-port" className="text-xs font-medium text-muted-foreground">
+                      Master port (MASTER_PORT)
+                    </label>
+                    <input
+                      id="dist-master-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      step={1}
+                      value={distMasterPortInput}
+                      disabled={busy}
+                      aria-invalid={!distMasterPortValid}
+                      onChange={(event) => setDistMasterPortInput(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      Rank 0 Tailscale IP is automatically injected as <code className="font-mono">MASTER_ADDR</code>.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="dist-image" className="text-xs font-medium text-muted-foreground">
+                    Docker image
+                  </label>
+                  <input
+                    id="dist-image"
+                    type="text"
+                    value={distImage}
+                    disabled={busy}
+                    placeholder="pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
+                    onChange={(event) => setDistImage(event.target.value)}
+                    className={cn(INPUT_CLASS, "font-mono text-xs")}
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="dist-cmd" className="text-xs font-medium text-muted-foreground">
+                    Command arguments <span className="font-normal">(shell-quoted tokens)</span>
+                  </label>
+                  <textarea
+                    id="dist-cmd"
+                    value={distCmd}
+                    disabled={busy}
+                    rows={3}
+                    spellCheck={false}
+                    placeholder='sh -c "torchrun --nnodes=$WORLD_SIZE --node_rank=$NODE_RANK ..."'
+                    onChange={(event) => setDistCmd(event.target.value)}
+                    className={cn(TEXTAREA_CLASS, "min-h-20")}
+                  />
+                  {parsedDistArgs.length > 0 && (
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      argv[{parsedDistArgs.length}]: {JSON.stringify(parsedDistArgs)}
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="dist-vram" className="text-xs font-medium text-muted-foreground">
+                      Min VRAM (GB)
+                    </label>
+                    <input
+                      id="dist-vram"
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={distMinVramGb}
+                      disabled={busy}
+                      placeholder="Any"
+                      aria-invalid={!vramValid}
+                      onChange={(event) => setDistMinVramGb(event.target.value)}
+                      className={cn(INPUT_CLASS, "tabular")}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="dist-cuda" className="text-xs font-medium text-muted-foreground">
+                      Min CUDA
+                    </label>
+                    <input
+                      id="dist-cuda"
+                      type="text"
+                      value={distMinCuda}
+                      disabled={busy}
+                      placeholder="e.g. 12.0"
+                      aria-invalid={!cudaValid}
+                      onChange={(event) => setDistMinCuda(event.target.value)}
+                      className={cn(INPUT_CLASS, "font-mono")}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <ToggleRow
+                    id="dist-use-gpu"
+                    checked={distUseGpu}
+                    disabled={busy}
+                    onChange={(checked) => {
+                      setDistUseGpu(checked)
+                      if (!checked) setDistWholeHost(false)
+                    }}
+                    title="Use NVIDIA GPU (--gpus)"
+                    description="Requires Docker GPU runtime on every participating node."
+                  />
+                  <ToggleRow
+                    id="dist-whole-host"
+                    checked={distWholeHost}
+                    disabled={busy || !distUseGpu}
+                    onChange={setDistWholeHost}
+                    title="Whole host (--gpus all)"
+                    description="Reserve all GPUs on each node (recommended for multi-node DDP / NCCL)."
+                  />
+                </div>
+
+                <EnvEditor
+                  rows={distEnv}
+                  busy={busy}
+                  onChange={setDistEnv}
+                  emptyHint={
+                    <>
+                      No custom env vars. <code className="font-mono">MASTER_ADDR</code>,{" "}
+                      <code className="font-mono">MASTER_PORT</code>, <code className="font-mono">WORLD_SIZE</code>,{" "}
+                      <code className="font-mono">NODE_RANK</code>, <code className="font-mono">RANK</code>,{" "}
+                      <code className="font-mono">LOCAL_WORLD_SIZE</code>, and{" "}
+                      <code className="font-mono">NCCL_SOCKET_IFNAME</code> are injected automatically.
+                    </>
+                  }
+                />
+              </section>
+            </>
+          )}
+
           {/* TAB 4: UNREAL ENGINE 5 */}
           {engine === "unreal" && (
             <>
@@ -2242,12 +3004,12 @@ export function NewJobPage() {
             <div
               className={cn(
                 "flex items-start gap-2.5 rounded-lg p-3 ring-1 ring-inset",
-                matchingHosts.length > 0
+                matchingHosts.length > 0 && !distInsufficientHosts
                   ? "bg-status-idle/10 text-status-idle-fg ring-status-idle/25"
                   : "bg-status-paused/10 text-status-paused-fg ring-status-paused/25",
               )}
             >
-              {matchingHosts.length > 0 ? (
+              {matchingHosts.length > 0 && !distInsufficientHosts ? (
                 <CheckCircle2 aria-hidden className="mt-0.5 size-4 shrink-0" />
               ) : (
                 <Server aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -2257,9 +3019,11 @@ export function NewJobPage() {
                   {matchingHosts.length} of {onlineCount} online {onlineCount === 1 ? "host" : "hosts"} match
                 </p>
                 <p className="mt-0.5 text-[11px] opacity-85">
-                  {matchingHosts.length > 0
-                    ? `${readyMatchingCount} unpaused and ready for ${WORKLOAD_META[engine].label} tasks.`
-                    : `No online hosts currently match. Job will stay queued until one connects.`}
+                  {distInsufficientHosts
+                    ? `Only ${readyMatchingCount} unpaused ${readyMatchingCount === 1 ? "host is" : "hosts are"} ready; cluster needs ${distNodes} hosts simultaneously.`
+                    : matchingHosts.length > 0
+                      ? `${readyMatchingCount} unpaused and ready for ${WORKLOAD_META[engine].label} tasks.`
+                      : `No online hosts currently match. Job will stay queued until one connects.`}
                 </p>
               </div>
             </div>
@@ -2335,7 +3099,53 @@ export function NewJobPage() {
                   </div>
                 </>
               )}
-              {(engine === "command" || engine === "container") && (minVramBytes > 0 || activeCuda.trim()) && (
+              {engine === "session" && (
+                <>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Runtime</dt>
+                    <dd className="font-medium">{sessionRuntimeLabel(sessionRuntime)}</dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Image / Port</dt>
+                    <dd className="truncate font-mono font-medium">
+                      {sessionImage.trim() || "—"}:{sessionPortValid ? sessionPort : "?"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">/workspace</dt>
+                    <dd className="font-medium">{sessionPersistWorkspace ? "Persistent" : "Ephemeral"}</dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Compute</dt>
+                    <dd className="font-medium">
+                      {sessionUseGpu ? (sessionWholeHost ? "All GPUs" : "1 GPU") : "CPU only"}
+                    </dd>
+                  </div>
+                </>
+              )}
+              {engine === "distributed" && (
+                <>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Gang size</dt>
+                    <dd className="font-medium tabular">
+                      {distNodesValid ? `${distNodes} ${distNodes === 1 ? "node" : "nodes"}` : "—"} · port{" "}
+                      {distMasterPortValid ? distMasterPort : "?"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Image</dt>
+                    <dd className="truncate font-mono font-medium">{distImage.trim() || "—"}</dd>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-muted-foreground">Compute</dt>
+                    <dd className="font-medium">
+                      {distUseGpu ? (distWholeHost ? "All GPUs / node" : "1 GPU / node") : "CPU only"}
+                    </dd>
+                  </div>
+                </>
+              )}
+              {(engine === "command" || engine === "container" || engine === "session" || engine === "distributed") &&
+                (minVramBytes > 0 || activeCuda.trim()) && (
                 <div className="flex justify-between gap-3">
                   <dt className="text-muted-foreground">GPU constraints</dt>
                   <dd className="font-medium tabular">
@@ -2411,7 +3221,11 @@ export function NewJobPage() {
                 ) : (
                   <>
                     <Upload data-icon="inline-start" />
-                    Submit {WORKLOAD_META[engine].shortLabel} job
+                    {engine === "session"
+                      ? "Launch interactive session"
+                      : engine === "distributed"
+                        ? "Launch multi-node cluster"
+                        : `Submit ${WORKLOAD_META[engine].shortLabel} job`}
                   </>
                 )}
               </Button>

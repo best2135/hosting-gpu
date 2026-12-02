@@ -6,6 +6,7 @@ import type { Task } from "../src/gen/Task.ts"
 import {
   activeHostsForJob,
   activeJobsForHost,
+  activeSessions,
   initialJobsState,
   jobsReducer,
   sortedJobs,
@@ -72,6 +73,8 @@ function makeTask(overrides: Partial<Task> & { id: string; job_id: string }): Ta
     error: null,
     started_at: null,
     finished_at: null,
+    endpoint_url: null,
+    reclaim_deadline_at: null,
     ...overrides,
   }
 }
@@ -274,4 +277,145 @@ test("jobEventSeq increments on repeated job_upserted events and not on job_deta
 
   state = jobsReducer(state, { type: "event", event: { type: "job_upserted", job: j1Succeeded } })
   assert.equal(state.jobEventSeq.get("j1"), 2)
+})
+
+test("activeSessions filters running and assigned interactive sessions sorted newest first", () => {
+  const makeSessionSpec = () => ({
+    engine: "session" as const,
+    runtime: "jupyter" as const,
+    image: "quay.io/jupyter/pytorch-notebook:cuda12-latest",
+    command: [],
+    env: [],
+    port: 8888,
+    persist_workspace: true,
+    use_gpu: true,
+    min_vram_bytes: 0,
+    min_cuda: null,
+    whole_host: false,
+  })
+  const makeSessionPayload = (taskId: string) => ({
+    engine: "session" as const,
+    runtime: "jupyter" as const,
+    image: "quay.io/jupyter/pytorch-notebook:cuda12-latest",
+    command: [],
+    env: [],
+    port: 8888,
+    persist_workspace: true,
+    owner: "dhruv@github",
+    base_path: `/sessions/${taskId}`,
+    auth_token: "tok",
+    use_gpu: true,
+    whole_host: false,
+  })
+
+  const s1 = makeJob({ id: "s1", name: "Older Jupyter", spec: makeSessionSpec(), status: "running", created_at: 1_000, frames_total: 0 })
+  const s2 = makeJob({ id: "s2", name: "Starting ComfyUI", spec: makeSessionSpec(), status: "running", created_at: 3_000, frames_total: 0 })
+  const sEnded = makeJob({ id: "s3", name: "Stopped Jupyter", spec: makeSessionSpec(), status: "cancelled", created_at: 4_000, frames_total: 0 })
+  const sQueued = makeJob({ id: "s4", name: "Queued Session", spec: makeSessionSpec(), status: "queued", created_at: 5_000, frames_total: 0 })
+  const blenderJob = makeJob({ id: "b1", name: "Blender Render", status: "running", created_at: 6_000 })
+
+  const state = applyEvents(
+    initialJobsState,
+    {
+      type: "snapshot",
+      hosts: [],
+      jobs: [s1, s2, sEnded, sQueued, blenderJob],
+      active_tasks: [
+        makeTask({
+          id: "t-s1",
+          job_id: "s1",
+          payload: makeSessionPayload("t-s1"),
+          status: "running",
+          attempt: 1,
+          max_attempts: 1,
+          host: "h1",
+          gpu_index: 0,
+          started_at: 1_500,
+          endpoint_url: "/sessions/t-s1/?token=tok",
+        }),
+        makeTask({
+          id: "t-s2",
+          job_id: "s2",
+          payload: makeSessionPayload("t-s2"),
+          status: "assigned",
+          attempt: 1,
+          max_attempts: 1,
+          host: "h2",
+          gpu_index: 0,
+          started_at: 3_500,
+          endpoint_url: null,
+        }),
+        makeTask({
+          id: "t-s3",
+          job_id: "s3",
+          payload: makeSessionPayload("t-s3"),
+          status: "cancelled",
+          attempt: 1,
+          max_attempts: 1,
+          host: "h1",
+          gpu_index: 0,
+        }),
+        makeTask({
+          id: "t-s4",
+          job_id: "s4",
+          payload: makeSessionPayload("t-s4"),
+          status: "queued",
+          attempt: 0,
+          max_attempts: 1,
+        }),
+        makeTask({
+          id: "t-b1",
+          job_id: "b1",
+          status: "running",
+          attempt: 1,
+          host: "h1",
+          gpu_index: 0,
+        }),
+      ],
+    },
+  )
+
+  const sessions = activeSessions(state)
+  assert.deepEqual(
+    sessions.map((s) => s.job.id),
+    ["s2", "s1"],
+  )
+  assert.equal(sessions[0].task.endpoint_url, null)
+  assert.equal(sessions[1].task.endpoint_url, "/sessions/t-s1/?token=tok")
+})
+
+test("stale job_detail_loaded does not clobber live endpoint_url or reclaim_deadline_at", () => {
+  const sessionJob = makeJob({
+    id: "j-sess",
+    status: "running",
+    frames_total: 0,
+    tasks_total: 1,
+  })
+  const liveTask = makeTask({
+    id: "t-sess",
+    job_id: "j-sess",
+    status: "running",
+    attempt: 1,
+    host: "h1",
+    endpoint_url: "/sessions/t-sess/",
+    reclaim_deadline_at: 99_000,
+  })
+
+  let state = applyEvents(
+    initialJobsState,
+    { type: "snapshot", hosts: [], jobs: [sessionJob], active_tasks: [liveTask] },
+  )
+
+  // Stale HTTP detail arrives without endpoint_url or reclaim_deadline_at
+  state = jobsReducer(state, {
+    type: "job_detail_loaded",
+    detail: {
+      job: sessionJob,
+      tasks: [{ ...liveTask, endpoint_url: null, reclaim_deadline_at: null }],
+      artifacts: [],
+    },
+  })
+
+  assert.equal(state.tasks.get("t-sess")?.endpoint_url, "/sessions/t-sess/")
+  assert.equal(state.tasks.get("t-sess")?.reclaim_deadline_at, 99_000)
 })

@@ -112,7 +112,11 @@ function isDetailTaskNewer(existing: Task | undefined, incoming: Task): boolean 
   if (TASK_STATUS_RANK[incoming.status] !== TASK_STATUS_RANK[existing.status]) {
     return TASK_STATUS_RANK[incoming.status] > TASK_STATUS_RANK[existing.status]
   }
-  return incoming.frames_done >= existing.frames_done
+  if (incoming.frames_done !== existing.frames_done) return incoming.frames_done > existing.frames_done
+  // Preserve newer live session readiness / soft-reclaim state against a stale GET /api/jobs/{id} response.
+  if (existing.endpoint_url && !incoming.endpoint_url) return false
+  if (existing.reclaim_deadline_at != null && incoming.reclaim_deadline_at == null) return false
+  return true
 }
 
 function upsertTask(state: JobsState, task: Task, preferLive: boolean): JobsState {
@@ -289,6 +293,28 @@ export function activeHostsForJob(state: JobsState, jobId: JobId): HostId[] {
     if (task.host && isTaskActive(task.status)) hosts.add(task.host)
   }
   return [...hosts]
+}
+
+export type ActiveSession = {
+  job: Job
+  task: Task
+}
+
+/** Running or assigned interactive sessions paired with their job, newest first. */
+export function activeSessions(state: JobsState): ActiveSession[] {
+  if (!state.jobs) return []
+  const list: ActiveSession[] = []
+  for (const task of state.tasks.values()) {
+    if (task.payload.engine !== "session" || !isTaskActive(task.status)) continue
+    const job = state.jobs.get(task.job_id)
+    if (!job || job.spec.engine !== "session" || !isJobActive(job.status)) continue
+    list.push({ job, task })
+  }
+  return list.sort(
+    (a, b) =>
+      (b.task.started_at ?? b.job.created_at) - (a.task.started_at ?? a.job.created_at) ||
+      a.job.id.localeCompare(b.job.id),
+  )
 }
 
 /** Unique active jobs currently rendering on `hostId`, newest first. */

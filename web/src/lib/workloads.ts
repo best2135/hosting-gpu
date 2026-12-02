@@ -1,12 +1,27 @@
 import type { Host } from "../gen/Host.ts"
 import type { Job } from "../gen/Job.ts"
 import type { JobSpec } from "../gen/JobSpec.ts"
+import type { SessionRuntime } from "../gen/SessionRuntime.ts"
 import type { Task } from "../gen/Task.ts"
 import type { TaskPayload } from "../gen/TaskPayload.ts"
 import { formatBytes } from "./format.ts"
 import { formatFrameRange } from "./frames.ts"
 
 export type WorkloadEngine = JobSpec["engine"]
+
+export const SESSION_RUNTIME_META: Record<
+  SessionRuntime,
+  { label: string; shortLabel: string; defaultPort: number }
+> = {
+  jupyter: { label: "JupyterLab", shortLabel: "JupyterLab", defaultPort: 8888 },
+  comfy_ui: { label: "ComfyUI", shortLabel: "ComfyUI", defaultPort: 8188 },
+  vllm: { label: "vLLM OpenAI Server", shortLabel: "vLLM", defaultPort: 8000 },
+  custom: { label: "Custom Web Container", shortLabel: "Custom Web", defaultPort: 8080 },
+}
+
+export function sessionRuntimeLabel(runtime: SessionRuntime): string {
+  return SESSION_RUNTIME_META[runtime].shortLabel
+}
 
 export const WORKLOAD_META: Record<
   WorkloadEngine,
@@ -42,6 +57,18 @@ export const WORKLOAD_META: Record<
     activeVerb: "Building",
     emptyWaitLabel: "an available Unity host",
   },
+  session: {
+    label: "Interactive Session",
+    shortLabel: "Session",
+    activeVerb: "Serving",
+    emptyWaitLabel: "a matching Docker host",
+  },
+  distributed: {
+    label: "Multi-Node Cluster",
+    shortLabel: "Cluster",
+    activeVerb: "Training",
+    emptyWaitLabel: "matching Docker hosts",
+  },
 }
 
 export function taskHasFrames(
@@ -60,7 +87,65 @@ export function taskPayloadLabel(payload: TaskPayload): string {
       return `Task ${payload.task_index + 1}/${payload.task_count}`
     case "unity":
       return payload.build_target ? payload.build_target : "Batch"
+    case "session":
+      return `${sessionRuntimeLabel(payload.runtime)} :${payload.port}`
+    case "distributed":
+      return payload.node_rank === 0
+        ? `Rank 0/${payload.world_size} (Master)`
+        : `Rank ${payload.node_rank}/${payload.world_size}`
   }
+}
+
+export function taskReservesWholeHost(payload: TaskPayload): boolean {
+  switch (payload.engine) {
+    case "command":
+    case "container":
+    case "session":
+    case "distributed":
+      return payload.whole_host
+    case "blender":
+    case "unreal":
+    case "unity":
+      return false
+  }
+}
+
+export function sessionGpuDescription(task: Task, host: Host | undefined): string {
+  if (task.payload.engine !== "session") return "GPU"
+  if (!task.payload.use_gpu) return "CPU only"
+  if (taskReservesWholeHost(task.payload)) {
+    const count = host?.spec.gpus.length ?? 0
+    if (count > 1) return `All ${count} GPUs`
+    return host?.spec.gpus[0]?.name ?? "All GPUs"
+  }
+  if (task.gpu_index != null) {
+    const gpu = host?.spec.gpus.find((g) => g.index === task.gpu_index)
+    return gpu ? `GPU ${task.gpu_index} · ${gpu.name}` : `GPU ${task.gpu_index}`
+  }
+  return "GPU"
+}
+
+export function reclaimRemainingSeconds(
+  deadlineAt: number | null | undefined,
+  now = Date.now(),
+): number | null {
+  if (deadlineAt == null) return null
+  return Math.max(0, Math.ceil((deadlineAt - now) / 1000))
+}
+
+export function formatReclaimCountdown(deadlineAt: number, now = Date.now()): string {
+  const seconds = reclaimRemainingSeconds(deadlineAt, now) ?? 0
+  return `Host owner is reclaiming GPU in ${seconds}s — save your work to /workspace!`
+}
+
+export function earliestReclaimDeadline(tasks: readonly Task[]): number | null {
+  let earliest: number | null = null
+  for (const task of tasks) {
+    if (task.reclaim_deadline_at != null && (earliest === null || task.reclaim_deadline_at < earliest)) {
+      earliest = task.reclaim_deadline_at
+    }
+  }
+  return earliest
 }
 
 export function taskProgressPct(task: Task): number {
@@ -87,6 +172,10 @@ export function taskProgressText(task: Task): string {
         : ""
     return `${task.frames_done}/${total}${suffix}`
   }
+  if (task.payload.engine === "session" && (task.status === "running" || task.status === "assigned")) {
+    if (task.reclaim_deadline_at != null) return "Reclaiming"
+    return task.endpoint_url ? "Ready" : "Starting…"
+  }
   if (task.status === "succeeded") return "100%"
   if (task.status === "running") {
     return task.frame_progress != null ? `${Math.round(task.frame_progress * 100)}%` : "Running"
@@ -112,6 +201,32 @@ export function jobProgress(
     }
   }
 
+  if (job.spec.engine === "session" && job.status === "running") {
+    const sessionTask = tasks?.find((t) => t.payload.engine === "session")
+    if (sessionTask?.reclaim_deadline_at != null) {
+      return {
+        pct: 100,
+        label: "Reclaiming GPU",
+        shortLabel: "Reclaiming",
+        ariaText: "Interactive session reclaiming GPU",
+      }
+    }
+    if (sessionTask?.endpoint_url) {
+      return {
+        pct: 100,
+        label: "Session ready",
+        shortLabel: "Ready",
+        ariaText: "Interactive session ready",
+      }
+    }
+    return {
+      pct: 35,
+      label: "Starting container…",
+      shortLabel: "Starting",
+      ariaText: "Interactive session starting container",
+    }
+  }
+
   const total = Math.max(0, job.tasks_total)
   const succeeded = Math.min(total, Math.max(0, job.tasks_succeeded))
   let partial = 0
@@ -129,7 +244,14 @@ export function jobProgress(
       : total > 0
         ? Math.min(100, Math.max(0, Math.round(((succeeded + partial) / total) * 100)))
         : 0
-  const unit = total === 1 ? "task" : "tasks"
+  const unit =
+    job.spec.engine === "distributed"
+      ? total === 1
+        ? "node"
+        : "nodes"
+      : total === 1
+        ? "task"
+        : "tasks"
   return {
     pct,
     label: `${succeeded} / ${total} ${unit}`,
@@ -185,6 +307,21 @@ export function jobSpecSummaryParts(spec: JobSpec): string[] {
       if (spec.no_graphics) parts.push("No graphics")
       return parts
     }
+    case "session": {
+      const parts = [sessionRuntimeLabel(spec.runtime), spec.image, `:${spec.port}`, spec.use_gpu ? "GPU" : "CPU"]
+      if (spec.persist_workspace) parts.push("/workspace")
+      if (spec.whole_host) parts.push("whole host")
+      if (spec.min_vram_bytes > 0) parts.push(`≥${formatBytes(spec.min_vram_bytes, 0)} VRAM`)
+      if (spec.min_cuda) parts.push(`CUDA ≥${spec.min_cuda}`)
+      return parts
+    }
+    case "distributed": {
+      const parts = [spec.nodes === 1 ? "1 node" : `${spec.nodes} nodes`, spec.image, spec.use_gpu ? "GPU" : "CPU"]
+      if (spec.whole_host) parts.push("whole host")
+      if (spec.min_vram_bytes > 0) parts.push(`≥${formatBytes(spec.min_vram_bytes, 0)} VRAM`)
+      if (spec.min_cuda) parts.push(`CUDA ≥${spec.min_cuda}`)
+      return parts
+    }
   }
 }
 
@@ -231,6 +368,26 @@ export function jobSpecDetailParts(spec: JobSpec): string[] {
       if (spec.no_graphics) parts.push("No graphics (-nographics)")
       return parts
     }
+    case "session": {
+      const parts = [sessionRuntimeLabel(spec.runtime), spec.image, `Port ${spec.port}`, spec.use_gpu ? "GPU enabled" : "CPU only"]
+      if (spec.persist_workspace) parts.push("Persistent /workspace")
+      if (spec.whole_host) parts.push("Whole host (all GPUs)")
+      if (spec.min_vram_bytes > 0) parts.push(`Min VRAM ${formatBytes(spec.min_vram_bytes, 0)}`)
+      if (spec.min_cuda) parts.push(`Min CUDA ${spec.min_cuda}`)
+      return parts
+    }
+    case "distributed": {
+      const parts = [
+        `${spec.nodes} ${spec.nodes === 1 ? "node" : "nodes"} (gang)`,
+        `Master port ${spec.master_port}`,
+        spec.image,
+        spec.use_gpu ? "GPU enabled" : "CPU only",
+      ]
+      if (spec.whole_host) parts.push("Whole host (all GPUs)")
+      if (spec.min_vram_bytes > 0) parts.push(`Min VRAM ${formatBytes(spec.min_vram_bytes, 0)}`)
+      if (spec.min_cuda) parts.push(`Min CUDA ${spec.min_cuda}`)
+      return parts
+    }
   }
 }
 
@@ -260,11 +417,13 @@ export type HostMatchQuery =
   | { engine: "blender" }
   | { engine: "command"; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "container"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
+  | { engine: "session"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
+  | { engine: "distributed"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "unreal"; engineVersion: string | null }
   | { engine: "unity"; engineVersion: string | null }
 
 /**
- * Mirrors the Phase 3 coordinator scheduling eligibility rules (`docs/phase-3-api.md` §3):
+ * Mirrors the Phase 3/4 coordinator scheduling eligibility rules:
  * engine installs + version prefix, Docker / Docker GPU capabilities, VRAM, semantic CUDA,
  * whole-host GPU checks, and CPU-only fallback.
  */
@@ -290,8 +449,12 @@ export function hostMatchesWorkload(host: Host, query: HostMatchQuery): boolean 
     }
 
     case "command":
-    case "container": {
-      if (query.engine === "container") {
+    case "container":
+    case "session":
+    case "distributed": {
+      const isDockerEngine =
+        query.engine === "container" || query.engine === "session" || query.engine === "distributed"
+      if (isDockerEngine) {
         if (!capabilities?.docker) return false
         if (query.useGpu && !capabilities?.docker_gpu) return false
       }
@@ -301,7 +464,7 @@ export function hostMatchesWorkload(host: Host, query: HostMatchQuery): boolean 
         query.minVramBytes > 0 ||
         minCuda !== null ||
         query.wholeHost ||
-        (query.engine === "container" && query.useGpu)
+        (isDockerEngine && query.useGpu)
 
       if (!needsGpu) {
         // CPU-only fallback: matches hosts with or without GPUs.

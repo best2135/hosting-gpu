@@ -1,4 +1,4 @@
-import { Box, Clapperboard, Film, Layers, Terminal } from "lucide-react"
+import { Box, Clapperboard, Film, Globe, Layers, Network, Terminal } from "lucide-react"
 import { WORKLOAD_META, type WorkloadEngine } from "@/lib/workloads"
 import { cn } from "@/lib/utils"
 
@@ -8,6 +8,8 @@ const ENGINE_TONE: Record<WorkloadEngine, string> = {
   container: "bg-sky-500/12 text-sky-700 ring-sky-500/25 dark:text-sky-300",
   unreal: "bg-violet-500/12 text-violet-700 ring-violet-500/25 dark:text-violet-300",
   unity: "bg-zinc-500/12 text-zinc-700 ring-zinc-500/25 dark:text-zinc-300",
+  session: "bg-teal-500/12 text-teal-700 ring-teal-500/25 dark:text-teal-300",
+  distributed: "bg-fuchsia-500/12 text-fuchsia-700 ring-fuchsia-500/25 dark:text-fuchsia-300",
 }
 
 export function WorkloadIcon({ engine, className }: { engine: WorkloadEngine; className?: string }) {
@@ -23,6 +25,10 @@ export function WorkloadIcon({ engine, className }: { engine: WorkloadEngine; cl
       return <Film aria-hidden className={iconClass} />
     case "unity":
       return <Layers aria-hidden className={iconClass} />
+    case "session":
+      return <Globe aria-hidden className={iconClass} />
+    case "distributed":
+      return <Network aria-hidden className={iconClass} />
   }
 }
 
