@@ -1,23 +1,38 @@
+import { createHash, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import path from "node:path"
 import { parseArgs } from "node:util"
+import { deflateSync } from "node:zlib"
 import { WebSocket, WebSocketServer } from "ws"
+import type { Artifact } from "../src/gen/Artifact.ts"
+import type { BlobHash } from "../src/gen/BlobHash.ts"
+import type { BlobList } from "../src/gen/BlobList.ts"
 import type { BrowserEvent } from "../src/gen/BrowserEvent.ts"
+import type { CreateJob } from "../src/gen/CreateJob.ts"
 import type { EngineInstall } from "../src/gen/EngineInstall.ts"
 import type { GpuSpec } from "../src/gen/GpuSpec.ts"
 import type { Host } from "../src/gen/Host.ts"
+import type { HostId } from "../src/gen/HostId.ts"
 import type { HostSpec } from "../src/gen/HostSpec.ts"
 import type { HostWithRecent } from "../src/gen/HostWithRecent.ts"
+import type { Job } from "../src/gen/Job.ts"
+import type { JobDetail } from "../src/gen/JobDetail.ts"
+import type { JobId } from "../src/gen/JobId.ts"
 import type { Me } from "../src/gen/Me.ts"
+import type { Task } from "../src/gen/Task.ts"
+import type { TaskId } from "../src/gen/TaskId.ts"
 import type { Telemetry } from "../src/gen/Telemetry.ts"
 import type { TelemetryRollup } from "../src/gen/TelemetryRollup.ts"
+import { chunkFrames, isSafeRelPath, parseFrames } from "../src/lib/frames.ts"
 
 const second = 1_000
 const minute = 60 * second
 const GiB = 1024 ** 3
 const recentLimit = 120
+const MAX_JSON_BYTES = 1024 * 1024
+const MAX_BLOB_BYTES = 512 * 1024 * 1024
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
@@ -28,6 +43,8 @@ const { values: options } = parseArgs({
     port: { type: "string", default: "7420" },
     login: { type: "string", default: "dhruv@github" },
     hosts: { type: "string", default: "10" },
+    jobs: { type: "string", default: "seed" },
+    "upload-delay-ms": { type: "string", default: "0" },
     stable: { type: "boolean" },
     "web-dir": { type: "string" },
     /** Answer every /api route with 401, as the real coordinator does for a caller Tailscale can't name. */
@@ -45,6 +62,8 @@ function integerFlag(flag: string, raw: string, min: number, max: number) {
 
 const port = integerFlag("port", options.port, 1, 65_535)
 const hostCount = integerFlag("hosts", options.hosts, 0, 10)
+const uploadDelayMs = integerFlag("upload-delay-ms", options["upload-delay-ms"], 0, 30_000)
+const seedJobs = options.jobs !== "empty" && hostCount > 0
 const login = options.login
 const loginName = login.split("@")[0] || login
 const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1) }
@@ -124,7 +143,7 @@ const fleet: FleetEntry[] = [
     },
   },
   {
-    id: "82c6023f-61e5-4a87-a8bc-65e426c74922", owner: ownerA, ramGiB: 64, gpus: [rtx4080], status: "busy",
+    id: "82c6023f-61e5-4a87-a8bc-65e426c74922", owner: ownerA, ramGiB: 64, gpus: [rtx4080],
     spec: {
       ...windows, hostname: "ember", cpu: cpu("Intel Core i7-14700K", 20, 28, 5600),
       disks: [disk("C:/", 1024), disk("D:/", 2048)], engines: [windowsBlender, windowsUnreal],
@@ -258,6 +277,785 @@ const states = new Map(fleet.slice(0, hostCount).map((entry, index) => {
   return [host.id, state]
 }))
 
+// ---------------------------------------------------------------------------
+// PNG + ZIP generators and content-addressed blob store
+// ---------------------------------------------------------------------------
+
+const CRC_TABLE = new Uint32Array(256)
+for (let i = 0; i < 256; i++) {
+  let c = i
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+  CRC_TABLE[i] = c >>> 0
+}
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const out = Buffer.alloc(12 + data.length)
+  out.writeUInt32BE(data.length, 0)
+  out.write(type, 4, 4, "ascii")
+  Buffer.from(data).copy(out, 8)
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+  return out
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const c = (1 - Math.abs(2 * l - 1)) * s
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1))
+  const m = l - c / 2
+  let r = 0, g = 0, b = 0
+  if (h < 60) [r, g, b] = [c, x, 0]
+  else if (h < 120) [r, g, b] = [x, c, 0]
+  else if (h < 180) [r, g, b] = [0, c, x]
+  else if (h < 240) [r, g, b] = [0, x, c]
+  else if (h < 300) [r, g, b] = [x, 0, c]
+  else [r, g, b] = [c, 0, x]
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)]
+}
+
+/** Generates a valid 160x90 RGB PNG with a smooth gradient colored by seed and frame number. */
+function makeFramePng(seed: number, frame: number): Buffer {
+  const width = 160
+  const height = 90
+  const hue = (seed * 67 + frame * 19) % 360
+  const [r1, g1, b1] = hslToRgb(hue, 0.52, 0.24)
+  const [r2, g2, b2] = hslToRgb((hue + 38) % 360, 0.65, 0.56)
+
+  const stride = 1 + width * 3
+  const raw = Buffer.alloc(stride * height)
+  for (let y = 0; y < height; y++) {
+    const t = y / (height - 1)
+    const r = Math.round(r1 + (r2 - r1) * t)
+    const g = Math.round(g1 + (g2 - g1) * t)
+    const b = Math.round(b1 + (b2 - b1) * t)
+    const row = y * stride
+    raw[row] = 0 // filter None
+    for (let x = 0; x < width; x++) {
+      const px = row + 1 + x * 3
+      raw[px] = r
+      raw[px + 1] = g
+      raw[px + 2] = b
+    }
+  }
+
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8 // bit depth
+  ihdr[9] = 2 // RGB
+  const idat = deflateSync(raw)
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  return Buffer.concat([signature, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0))])
+}
+
+/** Builds a valid uncompressed (Store) ZIP archive in memory. */
+function makeZip(entries: Array<{ name: string; data: Uint8Array }>): Buffer {
+  const localParts: Buffer[] = []
+  const centralParts: Buffer[] = []
+  let offset = 0
+
+  for (const entry of entries) {
+    const nameBytes = Buffer.from(entry.name, "utf8")
+    const data = Buffer.from(entry.data)
+    const crc = crc32(data)
+
+    const local = Buffer.alloc(30 + nameBytes.length)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(nameBytes.length, 26)
+    nameBytes.copy(local, 30)
+    localParts.push(local, data)
+
+    const central = Buffer.alloc(46 + nameBytes.length)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(nameBytes.length, 28)
+    central.writeUInt32LE(offset, 42)
+    nameBytes.copy(central, 46)
+    centralParts.push(central)
+
+    offset += local.length + data.length
+  }
+
+  const centralDir = Buffer.concat(centralParts)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralDir.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+
+  return Buffer.concat([...localParts, centralDir, eocd])
+}
+
+type StoredBlob = { bytes: Buffer; contentType: string }
+const blobs = new Map<BlobHash, StoredBlob>()
+
+function sha256Hex(bytes: Uint8Array): BlobHash {
+  return createHash("sha256").update(bytes).digest("hex")
+}
+
+function storeBlob(bytes: Buffer, contentType = "application/octet-stream"): { hash: BlobHash; created: boolean } {
+  const hash = sha256Hex(bytes)
+  const existed = blobs.has(hash)
+  if (!existed) blobs.set(hash, { bytes, contentType })
+  return { hash, created: !existed }
+}
+
+function contentTypeForExtension(name: string): string {
+  switch (path.extname(name).toLowerCase()) {
+    case ".png": return "image/png"
+    case ".jpg":
+    case ".jpeg": return "image/jpeg"
+    case ".exr": return "image/x-exr"
+    case ".webp": return "image/webp"
+    case ".blend": return "application/octet-stream"
+    default: return "application/octet-stream"
+  }
+}
+
+function formatExtension(format: string): string {
+  switch (format.toUpperCase()) {
+    case "JPEG": return "jpg"
+    case "OPEN_EXR": return "exr"
+    default: return "png"
+  }
+}
+
+function makeArtifactForFrame(taskId: TaskId, jobSeed: number, frame: number, format: string): Artifact {
+  const ext = formatExtension(format)
+  const relPath = `out/frame_${String(frame).padStart(5, "0")}.${ext}`
+  let bytes: Buffer
+  if (ext === "exr") {
+    // OpenEXR magic header + deterministic bytes (browsers cannot render EXR natively).
+    bytes = Buffer.concat([Buffer.from([0x76, 0x2f, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]), Buffer.from(`fake-exr-${jobSeed}-${frame}`)])
+  } else {
+    bytes = makeFramePng(jobSeed, frame)
+  }
+  const { hash } = storeBlob(bytes, contentTypeForExtension(relPath))
+  return { task_id: taskId, rel_path: relPath, frame, hash, size_bytes: bytes.length }
+}
+
+// ---------------------------------------------------------------------------
+// Simulated Jobs, Tasks, Logs & Scheduler
+// ---------------------------------------------------------------------------
+
+type SimulatedTask = {
+  task: Task
+  logs: string[]
+  /** When true, attempt 1 fails partway through so the UI demonstrates retry on another host. */
+  failOnce: boolean
+  pendingArtifacts: Artifact[]
+  jobSeed: number
+}
+
+type SimulatedJob = {
+  job: Job
+  taskIds: TaskId[]
+  artifacts: Artifact[]
+  seed: number
+}
+
+const jobs = new Map<JobId, SimulatedJob>()
+const tasks = new Map<TaskId, SimulatedTask>()
+let jobSeedCounter = 1
+
+function isTerminalTask(status: Task["status"]): boolean {
+  return status === "succeeded" || status === "failed" || status === "cancelled"
+}
+
+function sortedArtifacts(list: Artifact[]): Artifact[] {
+  return [...list].sort((a, b) => {
+    const af = a.frame ?? Number.MAX_SAFE_INTEGER
+    const bf = b.frame ?? Number.MAX_SAFE_INTEGER
+    return af - bf || a.rel_path.localeCompare(b.rel_path)
+  })
+}
+
+function activeTasksOnHost(hostId: HostId): SimulatedTask[] {
+  const list: SimulatedTask[] = []
+  for (const sim of tasks.values()) {
+    if (sim.task.host === hostId && (sim.task.status === "assigned" || sim.task.status === "running")) {
+      list.push(sim)
+    }
+  }
+  return list
+}
+
+function refreshHostBusyStatus(hostId: HostId, shouldBroadcast = true) {
+  const hostState = states.get(hostId)
+  if (!hostState) return
+  const { host } = hostState.view
+  if (host.status === "offline" || host.status === "paused") return
+  const busy = activeTasksOnHost(hostId).length > 0
+  const nextStatus: Host["status"] = busy ? "busy" : "idle"
+  if (host.status !== nextStatus) {
+    host.status = nextStatus
+    host.last_seen = Date.now()
+    if (shouldBroadcast) broadcast({ type: "host_upserted", host })
+  }
+}
+
+function recomputeJob(simJob: SimulatedJob, shouldBroadcast = true) {
+  const jobTasks = simJob.taskIds.map((id) => tasks.get(id)!.task)
+  let framesDone = 0
+  let succeeded = 0
+  let failed = 0
+  let cancelled = 0
+  let running = 0
+
+  for (const t of jobTasks) {
+    framesDone += t.frames_done
+    if (t.status === "succeeded") succeeded += 1
+    else if (t.status === "failed") failed += 1
+    else if (t.status === "cancelled") cancelled += 1
+    else if (t.status === "running" || t.status === "assigned") running += 1
+  }
+
+  simJob.job.frames_done = framesDone
+  simJob.job.tasks_succeeded = succeeded
+
+  if (simJob.job.status !== "cancelled") {
+    if (succeeded === jobTasks.length && jobTasks.length > 0) {
+      simJob.job.status = "succeeded"
+      simJob.job.finished_at ??= Date.now()
+    } else if (succeeded + failed + cancelled === jobTasks.length && failed > 0) {
+      simJob.job.status = "failed"
+      simJob.job.error = jobTasks.find((t) => t.status === "failed")?.error ?? "One or more tasks failed"
+      simJob.job.finished_at ??= Date.now()
+    } else if (running > 0 || succeeded > 0) {
+      simJob.job.status = "running"
+    } else {
+      simJob.job.status = "queued"
+    }
+  }
+
+  if (shouldBroadcast) broadcast({ type: "job_upserted", job: simJob.job })
+}
+
+function appendTaskLog(simTask: SimulatedTask, lines: string[], shouldBroadcast = true) {
+  if (lines.length === 0) return
+  simTask.logs.push(...lines)
+  if (shouldBroadcast) broadcast({ type: "task_log", task_id: simTask.task.id, lines })
+}
+
+function hostHasBlender(host: Host): boolean {
+  return host.spec.engines.some((e) => e.engine === "blender")
+}
+
+function findFreeGpu(simJob: SimulatedJob, simTask: SimulatedTask): { host: Host; gpuIndex: number } | null {
+  const allowed = simJob.job.target_hosts.length > 0 ? new Set(simJob.job.target_hosts) : null
+  for (const { view: { host } } of states.values()) {
+    if (host.status === "offline" || host.status === "paused") continue
+    if (!hostHasBlender(host)) continue
+    if (allowed && !allowed.has(host.id)) continue
+    if (simTask.task.failed_on.includes(host.id)) continue
+
+    const usedGpus = new Set(activeTasksOnHost(host.id).map((t) => t.task.gpu_index))
+    for (const gpu of host.spec.gpus) {
+      if (!usedGpus.has(gpu.index)) return { host, gpuIndex: gpu.index }
+    }
+  }
+  return null
+}
+
+function scheduleTasks(shouldBroadcast = true) {
+  for (const simJob of jobs.values()) {
+    if (simJob.job.status !== "queued" && simJob.job.status !== "running") continue
+    for (const taskId of simJob.taskIds) {
+      const simTask = tasks.get(taskId)
+      if (!simTask || simTask.task.status !== "queued") continue
+      const slot = findFreeGpu(simJob, simTask)
+      if (!slot) continue
+
+      const { task } = simTask
+      task.attempt += 1
+      task.host = slot.host.id
+      task.gpu_index = slot.gpuIndex
+      task.status = "assigned"
+      task.frames_done = 0
+      task.frame_progress = 0
+      task.error = null
+      task.started_at = Date.now()
+      task.finished_at = null
+      simTask.logs = [
+        `render | Starting Blender ${slot.host.spec.engines.find((e) => e.engine === "blender")?.version ?? "4.5"} on ${slot.host.spec.hostname} (GPU ${slot.gpuIndex}: ${slot.host.spec.gpus[slot.gpuIndex]?.name ?? "GPU"})`,
+        `render | Scene: ${task.payload.blend_file} | Device: ${task.payload.device.toUpperCase()} | Frames: ${task.payload.frames.join(",")}`,
+      ]
+      simTask.pendingArtifacts = []
+
+      refreshHostBusyStatus(slot.host.id, shouldBroadcast)
+      if (shouldBroadcast) {
+        broadcast({ type: "task_upserted", task })
+        broadcast({ type: "task_log", task_id: task.id, lines: simTask.logs })
+      }
+      recomputeJob(simJob, shouldBroadcast)
+
+      const assignedAttempt = task.attempt
+      setTimeout(() => {
+        if (task.status !== "assigned" || task.attempt !== assignedAttempt) return
+        task.status = "running"
+        broadcast({ type: "task_upserted", task })
+        appendTaskLog(simTask, [`render | Loading Cycles kernels for attempt ${task.attempt}/${task.max_attempts}`])
+      }, 350)
+    }
+  }
+}
+
+function requeueHostTasks(hostId: HostId) {
+  const affectedJobs = new Set<SimulatedJob>()
+  for (const simTask of activeTasksOnHost(hostId)) {
+    const { task } = simTask
+    task.status = "queued"
+    task.host = null
+    task.gpu_index = null
+    task.frames_done = 0
+    task.frame_progress = null
+    simTask.pendingArtifacts = []
+    appendTaskLog(simTask, ["render | Host paused or went offline; task requeued with no retry penalty"])
+    broadcast({ type: "task_upserted", task })
+    const simJob = jobs.get(task.job_id)
+    if (simJob) affectedJobs.add(simJob)
+  }
+  for (const simJob of affectedJobs) recomputeJob(simJob)
+  scheduleTasks()
+}
+
+function tickJobs() {
+  for (const simJob of jobs.values()) {
+    if (simJob.job.status !== "queued" && simJob.job.status !== "running") continue
+    let changed = false
+
+    for (const taskId of simJob.taskIds) {
+      const simTask = tasks.get(taskId)
+      if (!simTask || simTask.task.status !== "running") continue
+      const { task } = simTask
+      const totalFrames = task.payload.frames.length
+      if (totalFrames === 0) continue
+
+      const currentFrame = task.payload.frames[Math.min(task.frames_done, totalFrames - 1)]
+      const nextProgress = (task.frame_progress ?? 0) + 0.16
+
+      // Demonstrate an engine failure once on attempt 1, then retry on another host.
+      if (simTask.failOnce && task.attempt === 1 && nextProgress >= 0.4) {
+        const failedHost = task.host
+        const errorText = "CUDA error: Out of memory in cuMemAlloc (retrying on another host)"
+        appendTaskLog(simTask, [
+          `render | Fra:${currentFrame} Mem:22940.12M | Sample 18/64`,
+          `render | Error: ${errorText}`,
+        ])
+        if (failedHost && !task.failed_on.includes(failedHost)) task.failed_on.push(failedHost)
+        task.error = errorText
+        task.host = null
+        task.gpu_index = null
+        task.frames_done = 0
+        task.frame_progress = null
+        simTask.pendingArtifacts = []
+        task.status = task.attempt >= task.max_attempts ? "failed" : "queued"
+        if (task.status === "failed") task.finished_at = Date.now()
+        broadcast({ type: "task_upserted", task })
+        if (failedHost) refreshHostBusyStatus(failedHost)
+        changed = true
+        continue
+      }
+
+      if (nextProgress >= 1) {
+        const artifact = makeArtifactForFrame(task.id, simTask.jobSeed, currentFrame, task.payload.format)
+        simTask.pendingArtifacts.push(artifact)
+        task.frames_done += 1
+        task.frame_progress = task.frames_done >= totalFrames ? null : 0
+
+        appendTaskLog(simTask, [
+          `render | Fra:${currentFrame} Mem:1482.40M | Sample 64/64`,
+          `render | Saved: '${artifact.rel_path}'`,
+          `render | Time: 00:02.${String(10 + ((currentFrame * 17) % 85)).padStart(2, "0")} (Saving: 00:00.06)`,
+        ])
+
+        if (task.frames_done >= totalFrames) {
+          const finishedHost = task.host
+          task.status = "succeeded"
+          task.finished_at = Date.now()
+          simJob.artifacts = sortedArtifacts([...simJob.artifacts, ...simTask.pendingArtifacts])
+          simTask.pendingArtifacts = []
+          appendTaskLog(simTask, [`render | Uploaded ${totalFrames} output blobs. Task succeeded.`])
+          broadcast({ type: "task_upserted", task })
+          if (finishedHost) refreshHostBusyStatus(finishedHost)
+        } else {
+          broadcast({ type: "task_upserted", task })
+        }
+        changed = true
+      } else {
+        task.frame_progress = Math.round(nextProgress * 100) / 100
+        const sample = Math.max(1, Math.min(63, Math.round(task.frame_progress * 64)))
+        appendTaskLog(simTask, [`render | Fra:${currentFrame} Mem:1480.20M | Sample ${sample}/64`])
+        broadcast({ type: "task_upserted", task })
+      }
+    }
+
+    if (changed) {
+      recomputeJob(simJob)
+      scheduleTasks()
+    }
+  }
+}
+
+function seedInitialJobs() {
+  if (!seedJobs) return
+  const hostList = Array.from(states.values(), ({ view }) => view.host)
+  const atlas = hostList[0]
+  const ember = hostList[1] ?? hostList[0]
+  const twinPeaks = hostList[2] ?? hostList[0]
+  if (!atlas || !ember) return
+
+  // 1. Running job submitted by me.login (with completed PNGs, live streaming task, and a retrying task)
+  {
+    const jobId = "00000000-0000-4000-8000-000000000101"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 6 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000110"
+    const t1Id = "00000000-0000-4000-9000-000000000111"
+    const t2Id = "00000000-0000-4000-9000-000000000112"
+    const t3Id = "00000000-0000-4000-9000-000000000113"
+
+    const t0Artifacts = [1, 2, 3, 4, 5, 6].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
+    const baseSpec = {
+      engine: "blender" as const,
+      blend_file: "kitchen_interior.blend",
+      scene: "MainCamera",
+      frames: "1-24",
+      chunk_size: 6,
+      format: "PNG",
+      device: "optix" as const,
+    }
+
+    const t0: SimulatedTask = {
+      task: {
+        id: t0Id, job_id: jobId, index: 0,
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [1, 2, 3, 4, 5, 6], format: "PNG", device: "optix" },
+        status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
+        frames_done: 6, frame_progress: null, failed_on: [], error: null,
+        started_at: createdAt + 2_000, finished_at: createdAt + 95_000,
+      },
+      logs: [
+        `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
+        "render | Fra:1 Mem:1410.22M | Sample 64/64",
+        "render | Saved: 'out/frame_00001.png'",
+        "render | Saved: 'out/frame_00002.png'",
+        "render | Saved: 'out/frame_00003.png'",
+        "render | Saved: 'out/frame_00004.png'",
+        "render | Saved: 'out/frame_00005.png'",
+        "render | Saved: 'out/frame_00006.png'",
+        "render | Uploaded 6 output blobs. Task succeeded.",
+      ],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    }
+
+    const t1: SimulatedTask = {
+      task: {
+        id: t1Id, job_id: jobId, index: 1,
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [7, 8, 9, 10, 11, 12], format: "PNG", device: "optix" },
+        status: "running", attempt: 1, max_attempts: 3, host: ember.id, gpu_index: 0,
+        frames_done: 1, frame_progress: 0.25, failed_on: [], error: null,
+        started_at: createdAt + 15_000, finished_at: null,
+      },
+      logs: [
+        `render | Starting Blender 4.3.2 on ${ember.spec.hostname} (GPU 0)`,
+        "render | Loading Cycles OptiX kernels",
+        "render | Fra:7 Mem:1488.40M | Sample 64/64",
+        "render | Saved: 'out/frame_00007.png'",
+        "render | Time: 00:03.12 (Saving: 00:00.05)",
+        "render | Fra:8 Mem:1491.10M | Sample 16/64",
+      ],
+      failOnce: false,
+      pendingArtifacts: [makeArtifactForFrame(t1Id, seed, 7, "PNG")],
+      jobSeed: seed,
+    }
+
+    const t2: SimulatedTask = {
+      task: {
+        id: t2Id, job_id: jobId, index: 2,
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [13, 14, 15, 16, 17, 18], format: "PNG", device: "optix" },
+        status: "running", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
+        frames_done: 0, frame_progress: 0.25, failed_on: [], error: null,
+        started_at: createdAt + 100_000, finished_at: null,
+      },
+      logs: [
+        `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
+        "render | Fra:13 Mem:21120.00M | Sample 16/64",
+      ],
+      failOnce: hostList.length >= 3,
+      pendingArtifacts: [],
+      jobSeed: seed,
+    }
+
+    const t3: SimulatedTask = {
+      task: {
+        id: t3Id, job_id: jobId, index: 3,
+        payload: { engine: "blender", blend_file: baseSpec.blend_file, scene: baseSpec.scene, frames: [19, 20, 21, 22, 23, 24], format: "PNG", device: "optix" },
+        status: "queued", attempt: 0, max_attempts: 3, host: null, gpu_index: null,
+        frames_done: 0, frame_progress: null, failed_on: [], error: null,
+        started_at: null, finished_at: null,
+      },
+      logs: [],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    }
+
+    for (const t of [t0, t1, t2, t3]) tasks.set(t.task.id, t)
+    const simJob: SimulatedJob = {
+      job: {
+        id: jobId, name: "kitchen_interior.blend", submitter: me.login, spec: baseSpec,
+        target_hosts: [], status: "running", tasks_total: 4, tasks_succeeded: 1,
+        frames_total: 24, frames_done: 7, error: null, created_at: createdAt, finished_at: null,
+      },
+      taskIds: [t0Id, t1Id, t2Id, t3Id],
+      artifacts: sortedArtifacts(t0Artifacts),
+      seed,
+    }
+    jobs.set(jobId, simJob)
+    refreshHostBusyStatus(atlas.id, false)
+    refreshHostBusyStatus(ember.id, false)
+  }
+
+  // 2. Finished PNG job submitted by another friend (tests non-submitter hiding cancel + full gallery)
+  {
+    const jobId = "00000000-0000-4000-8000-000000000102"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 42 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000120"
+    const t1Id = "00000000-0000-4000-9000-000000000121"
+    const spec = {
+      engine: "blender" as const,
+      blend_file: "product_turntable.blend",
+      scene: null,
+      frames: "1-8",
+      chunk_size: 4,
+      format: "PNG",
+      device: "auto" as const,
+    }
+    const a0 = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
+    const a1 = [5, 6, 7, 8].map((f) => makeArtifactForFrame(t1Id, seed, f, "PNG"))
+    tasks.set(t0Id, {
+      task: {
+        id: t0Id, job_id: jobId, index: 0,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: null, frames: [1, 2, 3, 4], format: "PNG", device: "auto" },
+        status: "succeeded", attempt: 1, max_attempts: 3, host: twinPeaks.id, gpu_index: 0,
+        frames_done: 4, frame_progress: null, failed_on: [], error: null,
+        started_at: createdAt + 1_000, finished_at: createdAt + 75_000,
+      },
+      logs: [
+        `render | Starting Blender 4.5.1 on ${twinPeaks.spec.hostname} (GPU 0)`,
+        "render | Saved: 'out/frame_00001.png'",
+        "render | Saved: 'out/frame_00002.png'",
+        "render | Saved: 'out/frame_00003.png'",
+        "render | Saved: 'out/frame_00004.png'",
+        "render | Uploaded 4 output blobs. Task succeeded.",
+      ],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    tasks.set(t1Id, {
+      task: {
+        id: t1Id, job_id: jobId, index: 1,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: null, frames: [5, 6, 7, 8], format: "PNG", device: "auto" },
+        status: "succeeded", attempt: 2, max_attempts: 3, host: ember.id, gpu_index: 0,
+        frames_done: 4, frame_progress: null, failed_on: [atlas.id], error: null,
+        started_at: createdAt + 35_000, finished_at: createdAt + 110_000,
+      },
+      logs: [
+        `render | Starting Blender 4.3.2 on ${ember.spec.hostname} (GPU 0) (attempt 2/3)`,
+        "render | Saved: 'out/frame_00005.png'",
+        "render | Saved: 'out/frame_00006.png'",
+        "render | Saved: 'out/frame_00007.png'",
+        "render | Saved: 'out/frame_00008.png'",
+        "render | Uploaded 4 output blobs. Task succeeded.",
+      ],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    jobs.set(jobId, {
+      job: {
+        id: jobId, name: "product_turntable.blend", submitter: ownerA, spec,
+        target_hosts: [], status: "succeeded", tasks_total: 2, tasks_succeeded: 2,
+        frames_total: 8, frames_done: 8, error: null, created_at: createdAt, finished_at: createdAt + 110_000,
+      },
+      taskIds: [t0Id, t1Id],
+      artifacts: sortedArtifacts([...a0, ...a1]),
+      seed,
+    })
+  }
+
+  // 3. Finished OPEN_EXR job (shows EXR file tiles in gallery)
+  {
+    const jobId = "00000000-0000-4000-8000-000000000103"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 95 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000130"
+    const spec = {
+      engine: "blender" as const,
+      blend_file: "hero_compositing.blend",
+      scene: "CompPass",
+      frames: "1-4",
+      chunk_size: 4,
+      format: "OPEN_EXR",
+      device: "cuda" as const,
+    }
+    const arts = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "OPEN_EXR"))
+    tasks.set(t0Id, {
+      task: {
+        id: t0Id, job_id: jobId, index: 0,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: spec.scene, frames: [1, 2, 3, 4], format: "OPEN_EXR", device: "cuda" },
+        status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
+        frames_done: 4, frame_progress: null, failed_on: [], error: null,
+        started_at: createdAt + 2_000, finished_at: createdAt + 140_000,
+      },
+      logs: [
+        `render | Starting Blender 4.5.1 on ${atlas.spec.hostname} (GPU 0)`,
+        "render | Saved: 'out/frame_00001.exr'",
+        "render | Saved: 'out/frame_00002.exr'",
+        "render | Saved: 'out/frame_00003.exr'",
+        "render | Saved: 'out/frame_00004.exr'",
+        "render | Uploaded 4 output blobs. Task succeeded.",
+      ],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    jobs.set(jobId, {
+      job: {
+        id: jobId, name: "hero_compositing.blend", submitter: me.login, spec,
+        target_hosts: [atlas.id], status: "succeeded", tasks_total: 1, tasks_succeeded: 1,
+        frames_total: 4, frames_done: 4, error: null, created_at: createdAt, finished_at: createdAt + 140_000,
+      },
+      taskIds: [t0Id],
+      artifacts: sortedArtifacts(arts),
+      seed,
+    })
+  }
+
+  // 4. Failed job (exhausted 3 attempts with Cycles error)
+  {
+    const jobId = "00000000-0000-4000-8000-000000000104"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 180 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000140"
+    const t1Id = "00000000-0000-4000-9000-000000000141"
+    const spec = {
+      engine: "blender" as const,
+      blend_file: "broken_shader_test.blend",
+      scene: null,
+      frames: "1-6",
+      chunk_size: 3,
+      format: "PNG",
+      device: "optix" as const,
+    }
+    const a0 = [1, 2, 3].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
+    const err = "Cycles: Illegal address in CUDA queue copy_from_device (integrator_shade_surface)"
+    tasks.set(t0Id, {
+      task: {
+        id: t0Id, job_id: jobId, index: 0,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: null, frames: [1, 2, 3], format: "PNG", device: "optix" },
+        status: "succeeded", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
+        frames_done: 3, frame_progress: null, failed_on: [], error: null,
+        started_at: createdAt + 2_000, finished_at: createdAt + 42_000,
+      },
+      logs: ["render | Saved: 'out/frame_00001.png'", "render | Saved: 'out/frame_00002.png'", "render | Saved: 'out/frame_00003.png'"],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    tasks.set(t1Id, {
+      task: {
+        id: t1Id, job_id: jobId, index: 1,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: null, frames: [4, 5, 6], format: "PNG", device: "optix" },
+        status: "failed", attempt: 3, max_attempts: 3, host: twinPeaks.id, gpu_index: 0,
+        frames_done: 0, frame_progress: null, failed_on: [atlas.id, ember.id, twinPeaks.id], error: err,
+        started_at: createdAt + 80_000, finished_at: createdAt + 92_000,
+      },
+      logs: [
+        `render | Starting Blender 4.5.1 on ${twinPeaks.spec.hostname} (GPU 0) (attempt 3/3)`,
+        "render | Fra:4 Mem:18200.40M | Sample 12/64",
+        `render | Error: ${err}`,
+        "render | Blender exited with status 1",
+      ],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    jobs.set(jobId, {
+      job: {
+        id: jobId, name: "broken_shader_test.blend", submitter: ownerB, spec,
+        target_hosts: [], status: "failed", tasks_total: 2, tasks_succeeded: 1,
+        frames_total: 6, frames_done: 3, error: err, created_at: createdAt, finished_at: createdAt + 92_000,
+      },
+      taskIds: [t0Id, t1Id],
+      artifacts: sortedArtifacts(a0),
+      seed,
+    })
+  }
+
+  // 5. Cancelled job
+  {
+    const jobId = "00000000-0000-4000-8000-000000000105"
+    const seed = jobSeedCounter++
+    const createdAt = boot - 320 * minute
+    const t0Id = "00000000-0000-4000-9000-000000000150"
+    const t1Id = "00000000-0000-4000-9000-000000000151"
+    const spec = {
+      engine: "blender" as const,
+      blend_file: "volumetric_clouds.blend",
+      scene: null,
+      frames: "1-8",
+      chunk_size: 4,
+      format: "PNG",
+      device: "auto" as const,
+    }
+    const a0 = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
+    tasks.set(t0Id, {
+      task: {
+        id: t0Id, job_id: jobId, index: 0,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: null, frames: [1, 2, 3, 4], format: "PNG", device: "auto" },
+        status: "succeeded", attempt: 1, max_attempts: 3, host: ember.id, gpu_index: 0,
+        frames_done: 4, frame_progress: null, failed_on: [], error: null,
+        started_at: createdAt + 2_000, finished_at: createdAt + 60_000,
+      },
+      logs: ["render | Saved: 'out/frame_00001.png'", "render | Uploaded 4 output blobs. Task succeeded."],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    tasks.set(t1Id, {
+      task: {
+        id: t1Id, job_id: jobId, index: 1,
+        payload: { engine: "blender", blend_file: spec.blend_file, scene: null, frames: [5, 6, 7, 8], format: "PNG", device: "auto" },
+        status: "cancelled", attempt: 1, max_attempts: 3, host: atlas.id, gpu_index: 0,
+        frames_done: 1, frame_progress: null, failed_on: [], error: null,
+        started_at: createdAt + 4_000, finished_at: createdAt + 65_000,
+      },
+      logs: ["render | Fra:5 Mem:3210.00M | Sample 64/64", "render | Cancelled by submitter"],
+      failOnce: false, pendingArtifacts: [], jobSeed: seed,
+    })
+    jobs.set(jobId, {
+      job: {
+        id: jobId, name: "volumetric_clouds.blend", submitter: me.login, spec,
+        target_hosts: [], status: "cancelled", tasks_total: 2, tasks_succeeded: 1,
+        frames_total: 8, frames_done: 4, error: null, created_at: createdAt, finished_at: createdAt + 65_000,
+      },
+      taskIds: [t0Id, t1Id],
+      artifacts: sortedArtifacts(a0),
+      seed,
+    })
+  }
+}
+
+seedInitialJobs()
+
+function listJobs(): Job[] {
+  return Array.from(jobs.values(), (entry) => entry.job).sort((a, b) => b.created_at - a.created_at)
+}
+
 function noise(seed: number, index: number) {
   const mixed = Math.imul(index ^ Math.imul(seed, 0x9e3779b9), 0x85ebca6b)
   return ((mixed ^ (mixed >>> 13)) >>> 0) / 2 ** 32
@@ -302,24 +1100,42 @@ function json(response: ServerResponse, status: number, data: unknown) {
   response.end(JSON.stringify(data))
 }
 
-async function readPaused(request: IncomingMessage): Promise<boolean | undefined> {
+function text(response: ServerResponse, status: number, body: string) {
+  response.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" })
+  response.end(body)
+}
+
+async function readBodyBuffer(request: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > maxBytes) {
+      request.resume()
+      return null
+    }
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks)
+}
+
+async function readJson<T>(request: IncomingMessage): Promise<T | undefined> {
   try {
-    request.setEncoding("utf8")
-    let body = ""
-    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-      body += chunk
-      if (body.length > 1024) {
-        request.resume()
-        return undefined
-      }
-    }
-    const payload: unknown = JSON.parse(body)
-    if (typeof payload === "object" && payload !== null && "paused" in payload && typeof payload.paused === "boolean") {
-      return payload.paused
-    }
+    const buf = await readBodyBuffer(request, MAX_JSON_BYTES)
+    if (!buf) return undefined
+    return JSON.parse(buf.toString("utf8")) as T
   } catch {
     return undefined
   }
+}
+
+async function readPaused(request: IncomingMessage): Promise<boolean | undefined> {
+  const payload = await readJson<unknown>(request)
+  if (typeof payload === "object" && payload !== null && "paused" in payload && typeof payload.paused === "boolean") {
+    return payload.paused
+  }
+  return undefined
 }
 
 /**
@@ -330,7 +1146,7 @@ let stalled = false
 const awaitingSnapshot = new Set<WebSocket>()
 
 function sendSnapshot(client: WebSocket) {
-  const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent(), jobs: [] }
+  const snapshot: BrowserEvent = { type: "snapshot", hosts: hostsWithRecent(), jobs: listJobs() }
   client.send(JSON.stringify(snapshot))
 }
 
@@ -356,6 +1172,8 @@ function setStatus(host: Host, status: Host["status"]) {
   host.status = status
   host.last_seen = Date.now()
   broadcast({ type: "host_upserted", host })
+  if (status === "paused" || status === "offline") requeueHostTasks(host.id)
+  if (status === "idle") scheduleTasks()
 }
 
 const address = `http://127.0.0.1:${port}`
@@ -366,12 +1184,213 @@ const server = createServer(async (request, response) => {
 
   const { pathname, searchParams } = url
   if (options.anonymous && pathname.startsWith("/api/")) {
-    response.writeHead(401, { "Content-Type": "text/plain" }).end("caller is not a known tailnet user")
-    return
+    return text(response, 401, "caller is not a known tailnet user")
   }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 
+  // Blobs API
+  if (request.method === "POST" && pathname === "/api/blobs/missing") {
+    const body = await readJson<BlobList>(request)
+    if (!body || !Array.isArray(body.hashes)) return text(response, 400, "expected hashes array")
+    const missing = body.hashes.filter((h) => typeof h === "string" && !blobs.has(h))
+    return json(response, 200, { hashes: missing } satisfies BlobList)
+  }
+
+  const blobRoute = /^\/api\/blobs\/([a-f0-9]{64})$/.exec(pathname)
+  if (blobRoute) {
+    const hash = blobRoute[1]
+    if (request.method === "PUT") {
+      const bytes = await readBodyBuffer(request, MAX_BLOB_BYTES)
+      if (!bytes) return text(response, 413, "blob too large")
+      if (uploadDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, uploadDelayMs))
+      const actual = sha256Hex(bytes)
+      if (actual !== hash) return text(response, 400, `blob bytes hash to ${actual}, expected ${hash}`)
+      const { created } = storeBlob(bytes)
+      response.writeHead(created ? 201 : 200).end()
+      return
+    }
+    if (request.method === "GET") {
+      const entry = blobs.get(hash)
+      if (!entry) return text(response, 404, "blob not found")
+      const name = searchParams.get("name")
+      const headers: Record<string, string | number> = {
+        "Content-Type": name ? contentTypeForExtension(name) : entry.contentType,
+        "Content-Length": entry.bytes.length,
+        "Cache-Control": "public, max-age=31536000, immutable",
+      }
+      if (name) {
+        const safeName = name.replace(/["\\\r\n]/g, "_")
+        headers["Content-Disposition"] = `attachment; filename="${safeName}"`
+      }
+      response.writeHead(200, headers)
+      response.end(entry.bytes)
+      return
+    }
+  }
+
+  // Jobs API
+  if (request.method === "GET" && pathname === "/api/jobs") {
+    return json(response, 200, listJobs())
+  }
+
+  if (request.method === "POST" && pathname === "/api/jobs") {
+    const body = await readJson<CreateJob>(request)
+    if (!body || typeof body.name !== "string" || !body.spec || !Array.isArray(body.inputs)) {
+      return text(response, 400, "invalid CreateJob payload")
+    }
+    const name = body.name.trim()
+    if (!name) return text(response, 400, "job name cannot be empty")
+    if (body.spec.engine !== "blender") return text(response, 400, "unsupported engine")
+    if (body.spec.scene === "MissingScene") {
+      return text(response, 400, "scene 'MissingScene' does not exist in blend file")
+    }
+    const parsedFrames = parseFrames(body.spec.frames)
+    if (!parsedFrames.ok) return text(response, 400, parsedFrames.error)
+    if (!Number.isInteger(body.spec.chunk_size) || body.spec.chunk_size < 1) {
+      return text(response, 400, "chunk_size must be a positive integer")
+    }
+    if (!isSafeRelPath(body.spec.blend_file)) return text(response, 400, "unsafe blend_file path")
+    for (const input of body.inputs) {
+      if (!isSafeRelPath(input.rel_path)) return text(response, 400, `unsafe rel_path: ${input.rel_path}`)
+      if (!blobs.has(input.hash)) return text(response, 400, `input blob is missing: ${input.hash}`)
+    }
+    if (!body.inputs.some((i) => i.rel_path === body.spec.blend_file)) {
+      return text(response, 400, `blend_file '${body.spec.blend_file}' is not among the job's inputs`)
+    }
+
+    const jobId = randomUUID()
+    const seed = jobSeedCounter++
+    const chunks = chunkFrames(parsedFrames.frames, body.spec.chunk_size)
+    const taskIds: TaskId[] = []
+    const blenderHostCount = Array.from(states.values()).filter(({ view: { host } }) => host.status !== "offline" && host.status !== "paused" && hostHasBlender(host)).length
+
+    chunks.forEach((frameChunk, index) => {
+      const taskId = randomUUID()
+      taskIds.push(taskId)
+      tasks.set(taskId, {
+        task: {
+          id: taskId,
+          job_id: jobId,
+          index,
+          payload: {
+            engine: "blender",
+            blend_file: body.spec.blend_file,
+            scene: body.spec.scene,
+            frames: frameChunk,
+            format: body.spec.format,
+            device: body.spec.device,
+          },
+          status: "queued",
+          attempt: 0,
+          max_attempts: 3,
+          host: null,
+          gpu_index: null,
+          frames_done: 0,
+          frame_progress: null,
+          failed_on: [],
+          error: null,
+          started_at: null,
+          finished_at: null,
+        },
+        logs: [],
+        failOnce: index === 1 && chunks.length >= 2 && blenderHostCount >= 2 && body.target_hosts.length !== 1,
+        pendingArtifacts: [],
+        jobSeed: seed,
+      })
+    })
+
+    const job: Job = {
+      id: jobId,
+      name,
+      submitter: me.login,
+      spec: body.spec,
+      target_hosts: Array.isArray(body.target_hosts) ? body.target_hosts : [],
+      status: "queued",
+      tasks_total: taskIds.length,
+      tasks_succeeded: 0,
+      frames_total: parsedFrames.count,
+      frames_done: 0,
+      error: null,
+      created_at: Date.now(),
+      finished_at: null,
+    }
+    jobs.set(jobId, { job, taskIds, artifacts: [], seed })
+
+    broadcast({ type: "job_upserted", job })
+    for (const id of taskIds) broadcast({ type: "task_upserted", task: tasks.get(id)!.task })
+    scheduleTasks()
+    return json(response, 201, job)
+  }
+
+  const jobActionRoute = /^\/api\/jobs\/([^/]+)(?:\/(cancel|outputs\.zip))?$/.exec(pathname)
+  if (jobActionRoute) {
+    const [, id, action] = jobActionRoute
+    const simJob = jobs.get(id)
+    if (!simJob) return text(response, 404, "job not found")
+
+    if (request.method === "GET" && !action) {
+      const detail: JobDetail = {
+        job: simJob.job,
+        tasks: simJob.taskIds.map((tid) => tasks.get(tid)!.task),
+        artifacts: simJob.artifacts,
+      }
+      return json(response, 200, detail)
+    }
+
+    if (request.method === "POST" && action === "cancel") {
+      if (simJob.job.submitter !== me.login) return text(response, 403, "only the submitter can cancel this job")
+      if (simJob.job.status !== "queued" && simJob.job.status !== "running") {
+        return text(response, 409, "job already ended")
+      }
+      simJob.job.status = "cancelled"
+      simJob.job.finished_at = Date.now()
+      const touchedHosts = new Set<HostId>()
+      for (const tid of simJob.taskIds) {
+        const simTask = tasks.get(tid)!
+        if (!isTerminalTask(simTask.task.status)) {
+          if (simTask.task.host) touchedHosts.add(simTask.task.host)
+          simTask.task.status = "cancelled"
+          simTask.task.frame_progress = null
+          simTask.task.finished_at = Date.now()
+          appendTaskLog(simTask, ["render | Cancelled by submitter"])
+          broadcast({ type: "task_upserted", task: simTask.task })
+        }
+      }
+      for (const hid of touchedHosts) refreshHostBusyStatus(hid)
+      broadcast({ type: "job_upserted", job: simJob.job })
+      scheduleTasks()
+      response.writeHead(202).end()
+      return
+    }
+
+    if (request.method === "GET" && action === "outputs.zip") {
+      const entries = simJob.artifacts
+        .map((a) => {
+          const blob = blobs.get(a.hash)
+          return blob ? { name: a.rel_path, data: blob.bytes } : null
+        })
+        .filter((e): e is { name: string; data: Buffer } => e !== null)
+      const zip = makeZip(entries)
+      const safeName = simJob.job.name.replace(/[^a-zA-Z0-9._-]+/g, "_")
+      response.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Length": zip.length,
+        "Content-Disposition": `attachment; filename="${safeName}-outputs.zip"`,
+      })
+      response.end(zip)
+      return
+    }
+  }
+
+  const taskLogRoute = /^\/api\/tasks\/([^/]+)\/log$/.exec(pathname)
+  if (taskLogRoute && request.method === "GET") {
+    const simTask = tasks.get(taskLogRoute[1])
+    if (!simTask) return text(response, 404, "task not found")
+    return text(response, 200, simTask.logs.join("\n"))
+  }
+
+  // Hosts API
   const route = /^\/api\/hosts\/([^/]+)\/(history|pause)$/.exec(pathname)
   if (route) {
     const [, id, action] = route
@@ -460,6 +1479,7 @@ setInterval(() => {
     host.last_seen = sample.at
     broadcast({ type: "host_telemetry", host_id: host.id, sample })
   }
+  tickJobs()
 }, second)
 
 if (!options.stable) {
@@ -474,5 +1494,5 @@ if (!options.stable) {
 }
 
 server.listen(port, "127.0.0.1", () => {
-  console.log(`Fake coordinator listening on ${address} (${states.size} hosts, ${me.login})`)
+  console.log(`Fake coordinator listening on ${address} (${states.size} hosts, ${jobs.size} jobs, ${me.login})`)
 })

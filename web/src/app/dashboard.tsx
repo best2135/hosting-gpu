@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useReducer, useRef, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useReducer, useRef, type ReactNode } from "react"
+import type { JobDetail } from "@/gen/JobDetail"
+import type { JobId } from "@/gen/JobId"
 import type { Me } from "@/gen/Me"
+import type { TaskId } from "@/gen/TaskId"
 import { DashboardContext } from "@/app/dashboard-context"
-import { useJson } from "@/lib/api"
+import { fetchJobDetail, fetchTaskLog, useJson } from "@/lib/api"
 import { openEventsSocket, type EventsSocket } from "@/lib/events-socket"
 import { dashboardReducer, initialDashboardState, silentHosts } from "@/lib/hosts-store"
 import { useNow } from "@/lib/use-now"
@@ -13,14 +16,43 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(dashboardReducer, initialDashboardState)
   const { remote: me, retry: retryMe } = useJson<Me>("/api/me")
   const socket = useRef<EventsSocket | null>(null)
+  const taskLogsRef = useRef(state.jobs.taskLogs)
+  useEffect(() => {
+    taskLogsRef.current = state.jobs.taskLogs
+  }, [state.jobs.taskLogs])
+  const inFlightTaskLogs = useRef(new Set<TaskId>())
+  const hydratedRunningJobs = useRef(new Set<JobId>())
 
   useEffect(() => {
     socket.current = openEventsSocket(
-      (event, receivedAt) => dispatch({ type: "event", event, receivedAt }),
+      (event, receivedAt) => {
+        if (event.type === "snapshot") hydratedRunningJobs.current.clear()
+        dispatch({ type: "event", event, receivedAt })
+      },
       (connection) => dispatch({ type: "connection", connection }),
     )
     return () => socket.current?.close()
   }, [])
+
+  // Snapshot carries jobs without their task assignments. Hydrate active jobs once so
+  // the Jobs list can show active hosts and busy HostCards can show which job they render.
+  useEffect(() => {
+    const jobs = state.jobs.jobs
+    if (!jobs) return
+    const controller = new AbortController()
+    for (const job of jobs.values()) {
+      if (job.status !== "running") continue
+      if (state.jobs.jobTasks.has(job.id) || hydratedRunningJobs.current.has(job.id)) continue
+      hydratedRunningJobs.current.add(job.id)
+      fetchJobDetail(job.id, controller.signal).then(
+        (detail) => dispatch({ type: "job_detail_loaded", detail }),
+        () => {
+          hydratedRunningJobs.current.delete(job.id)
+        },
+      )
+    }
+    return () => controller.abort()
+  }, [state.jobs.jobs, state.jobs.jobTasks])
 
   const now = useNow(1000)
   const silent = useMemo(() => silentHosts(state.hosts, now), [state.hosts, now])
@@ -45,6 +77,27 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     if (live && meStatus.current === "error") retryMe()
   }, [live, retryMe])
 
+  const hydrateJobDetail = useCallback((detail: JobDetail) => {
+    dispatch({ type: "job_detail_loaded", detail })
+  }, [])
+
+  const ensureTaskLog = useCallback((taskId: TaskId) => {
+    const current = taskLogsRef.current.get(taskId)
+    if (current?.loaded || current?.loading || inFlightTaskLogs.current.has(taskId)) return
+    inFlightTaskLogs.current.add(taskId)
+    dispatch({ type: "task_log_loading", taskId })
+    fetchTaskLog(taskId).then(
+      (lines) => {
+        inFlightTaskLogs.current.delete(taskId)
+        dispatch({ type: "task_log_loaded", taskId, lines })
+      },
+      () => {
+        inFlightTaskLogs.current.delete(taskId)
+        dispatch({ type: "task_log_error", taskId })
+      },
+    )
+  }, [])
+
   const value = useMemo(
     () => ({
       ...state,
@@ -54,8 +107,10 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         socket.current?.retryNow()
         if (me.status === "error") retryMe()
       },
+      hydrateJobDetail,
+      ensureTaskLog,
     }),
-    [state, silent, me, retryMe],
+    [state, silent, me, retryMe, hydrateJobDetail, ensureTaskLog],
   )
   return <DashboardContext value={value}>{children}</DashboardContext>
 }

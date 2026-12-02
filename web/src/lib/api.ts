@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from "react"
 import type { HostId } from "@/gen/HostId"
+import type { JobDetail } from "@/gen/JobDetail"
+import type { JobId } from "@/gen/JobId"
+import type { TaskId } from "@/gen/TaskId"
 
 export type Remote<T> =
   | { status: "loading" }
@@ -7,10 +10,10 @@ export type Remote<T> =
   /** `httpStatus` is set when the server answered; a network failure leaves it out. */
   | { status: "error"; message: string; httpStatus?: number }
 
-class HttpError extends Error {
+export class HttpError extends Error {
   readonly status: number
-  constructor(response: Response) {
-    super(`${response.status} ${response.statusText}`)
+  constructor(response: Response, detail?: string) {
+    super(detail || `${response.status} ${response.statusText}`)
     this.status = response.status
   }
 }
@@ -61,4 +64,32 @@ export async function setHostPaused(id: HostId, paused: boolean): Promise<void> 
   if (!response.ok) {
     throw new Error(PAUSE_ERRORS[response.status] ?? `${response.status} ${response.statusText}`)
   }
+}
+
+export async function fetchJobDetail(id: JobId, signal?: AbortSignal): Promise<JobDetail> {
+  return fetchJson<JobDetail>(`/api/jobs/${encodeURIComponent(id)}`, signal)
+}
+
+const CANCEL_ERRORS: Record<number, string> = {
+  403: "Only the job's submitter can cancel it.",
+  404: "This job no longer exists.",
+  409: "This job has already ended.",
+}
+
+export async function cancelJob(id: JobId): Promise<void> {
+  const response = await fetch(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" })
+  if (!response.ok) {
+    const body = (await response.text()).trim()
+    throw new HttpError(response, CANCEL_ERRORS[response.status] ?? (body || `${response.status} ${response.statusText}`))
+  }
+}
+
+export async function fetchTaskLog(id: TaskId, signal?: AbortSignal): Promise<string[]> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(id)}/log`, { signal })
+  if (!response.ok) throw new HttpError(response)
+  const text = await response.text()
+  if (text.length === 0) return []
+  const lines = text.split(/\r?\n/)
+  if (lines.at(-1) === "") lines.pop()
+  return lines
 }

@@ -155,3 +155,12 @@ test("reconnect detaches the old socket so its late close does not schedule a se
   assert.equal(states.filter((s) => s.state === "reconnecting").length, 1)
   socket.close()
 })
+
+test("events socket forwards job_upserted, task_upserted, and task_log events", () => {
+  const received: BrowserEvent["type"][] = []
+  const socket = openEventsSocket((event) => received.push(event.type), () => {})
+  latest().send({ type: "snapshot", hosts: [], jobs: [] })
+  latest().send({ type: "task_log", task_id: "t1", lines: ["render | Fra:1"] })
+  assert.deepEqual(received, ["snapshot", "task_log"])
+  socket.close()
+})

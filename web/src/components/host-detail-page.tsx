@@ -1,4 +1,4 @@
-import { ArrowLeft, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
+import { ArrowLeft, Clapperboard, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
 import { Skeleton } from "skullet/react"
@@ -16,6 +16,7 @@ import type { TelemetryRollup } from "@/gen/TelemetryRollup"
 import { setHostPaused, useJson } from "@/lib/api"
 import { formatAgo, formatBytes, formatMhz } from "@/lib/format"
 import type { HostEntry } from "@/lib/hosts-store"
+import { activeJobsForHost } from "@/lib/jobs-store"
 import { sampleEntry, sampleHost } from "@/lib/samples"
 import { historyRows, liveRows, METRICS, seriesColor, seriesFor, type Metric } from "@/lib/series"
 import { gpuSummary } from "@/lib/telemetry"
@@ -360,8 +361,13 @@ function LastSeen({ at }: { at: number }) {
 }
 
 function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: boolean; silent: boolean }) {
+  const { jobs } = useDashboard()
   const { host } = entry
   const offline = host.status === "offline"
+  const activeJobs = useMemo(
+    () => (host.status === "busy" ? activeJobsForHost(jobs, host.id) : []),
+    [jobs, host.id, host.status],
+  )
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
@@ -382,6 +388,25 @@ function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: b
         </div>
         {canPause && <PauseControl host={host} />}
       </div>
+
+      {activeJobs.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {activeJobs.map((job) => (
+            <Link
+              key={job.id}
+              to={`/jobs/${job.id}`}
+              className="inline-flex items-center gap-2 rounded-xl bg-status-busy/10 px-3.5 py-2 text-sm text-status-busy-fg ring-1 ring-status-busy/25 ring-inset transition-colors hover:bg-status-busy/15"
+            >
+              <Clapperboard aria-hidden className="size-4 shrink-0" />
+              <span>Rendering</span>
+              <span className="font-semibold">{job.name}</span>
+              <span className="text-xs opacity-80 tabular">
+                ({job.frames_done}/{job.frames_total} frames)
+              </span>
+            </Link>
+          ))}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_20rem] xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-6">
