@@ -196,6 +196,17 @@ pub enum AgentMessage {
     TaskLog { task_id: TaskId, attempt: u32, lines: Vec<String> },
     /// Sent once per attempt. On success every output blob is already uploaded.
     TaskFinished { task_id: TaskId, attempt: u32, outcome: TaskOutcome },
+    /// Interactive session container is listening and ready to receive proxied traffic.
+    /// `upstream_url` is the host-reachable HTTP base URL (e.g. `http://100.64.0.12:41234` or `http://127.0.0.1:41234`).
+    TaskEndpoint { task_id: TaskId, attempt: u32, upstream_url: String },
+    /// Owner paused a host running an AI/session workload; agent sent SIGTERM and is waiting
+    /// until `deadline_at` (e.g. 60s grace) before SIGKILL.
+    TaskReclaiming {
+        task_id: TaskId,
+        attempt: u32,
+        #[ts(type = "number")]
+        deadline_at: UnixMs,
+    },
 }
 
 /// Coordinator to agent.
@@ -489,6 +500,152 @@ mod tests {
             BrowserEvent::Snapshot { active_tasks, .. } if active_tasks.is_empty()
         ));
     }
+
+    #[test]
+    fn phase4_session_and_distributed_round_trip() {
+        let session_spec = JobSpec::Session {
+            runtime: SessionRuntime::Jupyter,
+            image: "quay.io/jupyter/pytorch-notebook:cuda12-latest".into(),
+            command: vec![],
+            env: vec![EnvVar {
+                key: "JUPYTER_ENABLE_LAB".into(),
+                value: "yes".into(),
+            }],
+            port: 8888,
+            persist_workspace: true,
+            use_gpu: true,
+            min_vram_bytes: 12_000_000_000,
+            min_cuda: Some("12.0".into()),
+            whole_host: false,
+        };
+        let dist_spec = JobSpec::Distributed {
+            image: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-runtime".into(),
+            command: vec!["torchrun".into(), "train.py".into()],
+            env: vec![],
+            nodes: 4,
+            master_port: 29500,
+            use_gpu: true,
+            min_vram_bytes: 16_000_000_000,
+            min_cuda: Some("12.4".into()),
+            whole_host: true,
+        };
+        for spec in [session_spec, dist_spec] {
+            let json = serde_json::to_string(&spec).unwrap();
+            assert_eq!(serde_json::from_str::<JobSpec>(&json).unwrap(), spec);
+        }
+
+        let payloads = [
+            TaskPayload::Session {
+                runtime: SessionRuntime::ComfyUi,
+                image: "comfyanonymous/comfyui:latest".into(),
+                command: vec!["python3".into(), "main.py".into()],
+                env: vec![],
+                port: 8188,
+                persist_workspace: true,
+                owner: UserLogin("alice@github".into()),
+                base_path: "/sessions/123".into(),
+                auth_token: "secret".into(),
+                use_gpu: true,
+                whole_host: true,
+            },
+            TaskPayload::Distributed {
+                image: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-runtime".into(),
+                command: vec!["python3".into(), "train.py".into()],
+                env: vec![],
+                node_rank: 1,
+                world_size: 4,
+                master_addr: "100.64.0.10".into(),
+                master_port: 29500,
+                use_gpu: true,
+                whole_host: true,
+            },
+        ];
+        for payload in payloads {
+            let json = serde_json::to_string(&payload).unwrap();
+            assert_eq!(serde_json::from_str::<TaskPayload>(&json).unwrap(), payload);
+        }
+
+        let msgs = [
+            AgentMessage::TaskEndpoint {
+                task_id: TaskId(Uuid::nil()),
+                attempt: 1,
+                upstream_url: "http://100.64.0.10:41234".into(),
+            },
+            AgentMessage::TaskReclaiming {
+                task_id: TaskId(Uuid::nil()),
+                attempt: 1,
+                deadline_at: 1_700_000_060_000,
+            },
+        ];
+        for msg in msgs {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn phase3_task_and_minimal_phase4_specs_deserialize_with_defaults() {
+        let phase3_task_json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "job_id": "00000000-0000-0000-0000-000000000002",
+            "index": 0,
+            "payload": {
+                "engine": "command",
+                "script": "echo ok",
+                "env": [],
+                "task_index": 0,
+                "task_count": 1,
+                "whole_host": false
+            },
+            "status": "running",
+            "attempt": 1,
+            "max_attempts": 3,
+            "host": null,
+            "gpu_index": null,
+            "frames_done": 0,
+            "frame_progress": null,
+            "failed_on": [],
+            "error": null,
+            "started_at": 100,
+            "finished_at": null
+        }"#;
+        let task: Task = serde_json::from_str(phase3_task_json).unwrap();
+        assert_eq!(task.endpoint_url, None);
+        assert_eq!(task.reclaim_deadline_at, None);
+
+        let min_session = r#"{
+            "engine": "session",
+            "runtime": "jupyter",
+            "image": "pytorch/pytorch:latest",
+            "port": 8888
+        }"#;
+        let parsed_session: JobSpec = serde_json::from_str(min_session).unwrap();
+        assert!(matches!(
+            parsed_session,
+            JobSpec::Session {
+                persist_workspace: true,
+                use_gpu: true,
+                whole_host: false,
+                ..
+            }
+        ));
+
+        let min_dist = r#"{
+            "engine": "distributed",
+            "image": "pytorch/pytorch:latest",
+            "nodes": 2
+        }"#;
+        let parsed_dist: JobSpec = serde_json::from_str(min_dist).unwrap();
+        assert!(matches!(
+            parsed_dist,
+            JobSpec::Distributed {
+                master_port: 29500,
+                use_gpu: true,
+                whole_host: true,
+                ..
+            }
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -573,6 +730,21 @@ fn default_one() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_master_port() -> u16 {
+    29500
+}
+
+/// Interactive session runtime kind exposed over the coordinator reverse proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionRuntime {
+    Jupyter,
+    ComfyUi,
+    Vllm,
+    Custom,
 }
 
 /// What a job runs across hosts.
@@ -677,6 +849,52 @@ pub enum JobSpec {
         #[serde(default)]
         no_graphics: bool,
     },
+    /// Long-lived interactive GPU session (JupyterLab, ComfyUI, vLLM, or custom web UI).
+    Session {
+        runtime: SessionRuntime,
+        image: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        /// Container port to expose through the coordinator reverse proxy.
+        port: u16,
+        /// Mount persistent per-user `/workspace` volume on the host.
+        #[serde(default = "default_true")]
+        persist_workspace: bool,
+        #[serde(default = "default_true")]
+        use_gpu: bool,
+        #[serde(default)]
+        #[ts(type = "number")]
+        min_vram_bytes: u64,
+        #[serde(default)]
+        min_cuda: Option<String>,
+        #[serde(default)]
+        whole_host: bool,
+    },
+    /// Gang-scheduled multi-node distributed compute/training job (PyTorch DDP/FSDP, NCCL, etc.).
+    Distributed {
+        image: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        /// Number of hosts (nodes) to reserve simultaneously (`WORLD_SIZE` / `NNODES`).
+        nodes: u32,
+        /// Master rendezvous TCP port on rank-0 node (`MASTER_PORT`, default 29500).
+        #[serde(default = "default_master_port")]
+        master_port: u16,
+        #[serde(default = "default_true")]
+        use_gpu: bool,
+        #[serde(default)]
+        #[ts(type = "number")]
+        min_vram_bytes: u64,
+        #[serde(default)]
+        min_cuda: Option<String>,
+        /// Reserve all GPUs on each participating node (default true).
+        #[serde(default = "default_true")]
+        whole_host: bool,
+    },
 }
 
 /// `POST /api/jobs`. Every input blob must already be uploaded.
@@ -771,6 +989,37 @@ pub enum TaskPayload {
         #[serde(default)]
         no_graphics: bool,
     },
+    Session {
+        runtime: SessionRuntime,
+        image: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        port: u16,
+        persist_workspace: bool,
+        /// Workspace owner login (used to name per-user persistent volume on host).
+        owner: UserLogin,
+        /// Coordinator base path prefix (e.g. `/sessions/{task_id}`) for Jupyter `--ServerApp.base_url` etc.
+        base_path: String,
+        /// Per-session bearer/query token generated by coordinator for runtime auth when applicable.
+        auth_token: String,
+        use_gpu: bool,
+        whole_host: bool,
+    },
+    Distributed {
+        image: String,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        node_rank: u32,
+        world_size: u32,
+        master_addr: String,
+        master_port: u16,
+        use_gpu: bool,
+        whole_host: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -797,6 +1046,14 @@ pub struct Task {
     pub started_at: Option<UnixMs>,
     #[ts(type = "number | null")]
     pub finished_at: Option<UnixMs>,
+    /// Coordinator-relative URL for interactive sessions once ready (e.g. `/sessions/{task_id}/`).
+    /// Never exposes raw host IPs/ports directly to browsers; coordinator proxies to the agent's upstream.
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    /// If the host owner initiated a soft reclaim (60s grace), the UnixMs deadline before SIGKILL.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub reclaim_deadline_at: Option<UnixMs>,
 }
 
 /// Everything an agent needs to run one attempt.
