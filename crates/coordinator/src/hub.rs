@@ -506,6 +506,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_requeues_persisted_attempts_and_resets_their_logs() {
+        use protocol::{JobStatus, TaskStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Files::new(temp.path().into());
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let now = now_ms();
+        let mut entry = crate::registry::job_tests::entry("1-2", vec![], now);
+        entry.job.status = JobStatus::Running;
+        entry.job.frames_done = 1;
+        for (task, status) in entry
+            .tasks
+            .iter_mut()
+            .zip([TaskStatus::Assigned, TaskStatus::Running])
+        {
+            task.status = status;
+            task.host = Some(host_id(2));
+            task.gpu_index = Some(task.index);
+            task.failed_on = vec![host_id(1)];
+            task.attempt = 4;
+            files
+                .write_log(&crate::registry::LogWrite::Append(
+                    task.id,
+                    vec!["old".into()],
+                ))
+                .await
+                .unwrap();
+        }
+        entry.tasks[1].frames_done = 1;
+        entry.tasks[1].started_at = Some(now);
+        store.insert_job(&entry).await.unwrap();
+
+        let hub = Hub::start(store.clone(), files.clone()).await.unwrap();
+        let detail = store.job_detail(entry.job.id).await.unwrap().unwrap();
+        assert_eq!(
+            (detail.job.status, detail.job.frames_done),
+            (JobStatus::Queued, 0)
+        );
+        for task in detail.tasks {
+            assert_eq!((task.status, task.attempt), (TaskStatus::Queued, 5));
+            assert_eq!(task.failed_on, [host_id(1)]);
+            assert_eq!(
+                (task.host, task.gpu_index, task.started_at),
+                (None, None, None)
+            );
+            assert!(
+                tokio::fs::read(files.log_path(task.id))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(hub.shutdown().await);
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_recent_jobs_and_only_the_submitter_can_cancel() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let hub = Hub::start(store.clone(), Files::new(temp.path().into()))
+            .await
+            .unwrap();
+        let now = now_ms();
+        for created_at in [now - JOB_HISTORY_MS - 60_000, now - 10, now] {
+            hub.create_job(crate::registry::job_tests::entry("1", vec![], created_at))
+                .await
+                .unwrap();
+        }
+        let (BrowserEvent::Snapshot { jobs, .. }, _) = hub.subscribe().await else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(
+            jobs.iter().map(|job| job.created_at).collect::<Vec<_>>(),
+            [now, now - 10]
+        );
+        let job = &jobs[0];
+        assert!(matches!(
+            hub.cancel_job(job.id, bob()).await.unwrap(),
+            CancelResult::NotSubmitter
+        ));
+        assert!(matches!(
+            hub.cancel_job(job.id, alice()).await.unwrap(),
+            CancelResult::Cancelled
+        ));
+        assert!(matches!(
+            hub.cancel_job(job.id, alice()).await.unwrap(),
+            CancelResult::Ended
+        ));
+        assert_eq!(
+            store.job_detail(job.id).await.unwrap().unwrap().job.status,
+            protocol::JobStatus::Cancelled
+        );
+        assert!(hub.shutdown().await);
+    }
+
+    #[tokio::test]
     async fn hello_for_a_host_stored_under_another_owner_is_refused() {
         let (hub, _) = start("stored-owner").await;
         let bobs = Host {

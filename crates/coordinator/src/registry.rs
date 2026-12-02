@@ -1242,3 +1242,7 @@ pub(crate) mod tests {
         assert_eq!(rolled_up, [0]);
     }
 }
+
+#[cfg(test)]
+#[path = "registry_job_tests.rs"]
+pub(crate) mod job_tests;
