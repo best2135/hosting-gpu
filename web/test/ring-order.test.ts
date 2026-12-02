@@ -22,9 +22,9 @@ test("a newer delta appends", () => {
   assert.deepEqual(ringOf(apply(start, telemetry(3_000))), [1_000, 2_000, 3_000])
 })
 
-test("a duplicate or late delta is dropped and leaves state untouched", () => {
-  assert.equal(apply(start, telemetry(2_000)), start)
-  assert.equal(apply(start, telemetry(1_500)), start)
+test("a duplicate or late delta is dropped from the ring", () => {
+  assert.deepEqual(ringOf(apply(start, telemetry(2_000))), [1_000, 2_000])
+  assert.deepEqual(ringOf(apply(start, telemetry(1_500))), [1_000, 2_000])
   assert.deepEqual(ringOf(apply(start, telemetry(3_000), telemetry(2_500), telemetry(4_000))), [1_000, 2_000, 3_000, 4_000])
 })
 
@@ -34,7 +34,7 @@ test("a clock jump back of more than a minute restarts the ring", () => {
 })
 
 test("a jump back of exactly a minute is still a late sample", () => {
-  assert.equal(apply(start, telemetry(2_000 - 60_000)), start)
+  assert.deepEqual(ringOf(apply(start, telemetry(2_000 - 60_000))), [1_000, 2_000])
 })
 
 test("a snapshot keeps newer samples already held and appends only newer ones", () => {

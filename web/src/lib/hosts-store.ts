@@ -74,8 +74,9 @@ function applyEvent(
     case "host_telemetry": {
       const entry = hosts?.get(event.host_id)
       if (!hosts || !entry) return hosts
+      // A frame proves the host is alive even when its sample is dropped as late,
+      // so an agent clock that stepped back does not make a healthy host look silent.
       const ring = pushToRing(entry.ring, event.sample)
-      if (ring === entry.ring) return hosts
       const next = new Map(hosts)
       next.set(event.host_id, { host: entry.host, ring, heardAt: receivedAt })
       return next

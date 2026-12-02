@@ -40,12 +40,13 @@ test("an online host goes stale after SILENT_AFTER_MS without a new sample", () 
   assert.deepEqual(silentAt(state, 1_001 + SILENT_AFTER_MS), ["a", "b"])
 })
 
-test("a new sample refreshes the host, a duplicate does not", () => {
-  const snapshot = at(initialDashboardState, 0, { type: "snapshot", hosts: [{ host: host("a"), recent: [sample(10)] }] })
-  const fresh = at(snapshot, 4_000, { type: "host_telemetry", host_id: "a", sample: sample(11) })
+test("any telemetry frame refreshes the host, even a late sample after an agent clock step back", () => {
+  const snapshot = at(initialDashboardState, 0, { type: "snapshot", hosts: [{ host: host("a"), recent: [sample(10_000)] }] })
+  const fresh = at(snapshot, 4_000, { type: "host_telemetry", host_id: "a", sample: sample(11_000) })
   assert.deepEqual(silentAt(fresh, 8_000), [])
-  const duplicate = at(snapshot, 4_000, { type: "host_telemetry", host_id: "a", sample: sample(10) })
-  assert.deepEqual(silentAt(duplicate, 8_000), ["a"])
+  const stepped_back = at(snapshot, 4_000, { type: "host_telemetry", host_id: "a", sample: sample(10_000 - 30_000) })
+  assert.deepEqual(silentAt(stepped_back, 8_000), [])
+  assert.deepEqual(silentAt(snapshot, 8_000), ["a"])
 })
 
 test("a host coming online gets a fresh grace period; a status change while online does not", () => {

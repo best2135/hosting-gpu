@@ -1,5 +1,5 @@
 import { ArrowLeft, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
@@ -57,6 +57,8 @@ function PauseControl({ host }: { host: Host }) {
   /** The paused state requested and not yet confirmed. */
   const [requested, setRequested] = useState<boolean | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** Only the latest request may report a failure. */
+  const latestRequest = useRef(0)
   const paused = host.status === "paused"
   const offline = host.status === "offline"
 
@@ -79,7 +81,9 @@ function PauseControl({ host }: { host: Host }) {
   const toggle = () => {
     setRequested(!paused)
     setError(null)
+    const request = ++latestRequest.current
     setHostPaused(host.id, !paused).catch((e: unknown) => {
+      if (request !== latestRequest.current) return
       setRequested(null)
       setError(e instanceof Error ? e.message : String(e))
     })
@@ -187,6 +191,13 @@ function History({ host }: { host: Host }) {
   const { remote, retry } = useJson<TelemetryRollup[]>(
     host === sampleHost ? null : `/api/hosts/${encodeURIComponent(host.id)}/history?minutes=${range.minutes}`,
   )
+  // A new host has no rollups yet. Ask again each minute until the first one lands.
+  const empty = remote.status === "ok" && remote.data.length === 0
+  useEffect(() => {
+    if (!empty) return
+    const timer = setInterval(retry, 60_000)
+    return () => clearInterval(timer)
+  }, [empty, retry])
   const historyData = useMemo(
     () => (remote.status === "ok" ? { rollups: remote.data, fetchedAt: remote.fetchedAt } : null),
     [remote],
