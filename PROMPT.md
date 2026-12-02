@@ -40,9 +40,9 @@ Use Tailscale. Every host and user joins one tailnet. The coordinator listens on
 
 Move scene files and outputs as content-addressed blobs (hash the file, skip the upload if the coordinator has it). Agents pull inputs from and push outputs to the coordinator over the tailnet.
 
-## Safety
+## Trust model
 
-A `.blend` file can carry Python that runs on open, and Unity and Unreal projects run arbitrary code at build time. A host runs a friend's code on its own machine. Run every job as an unprivileged user inside a container (Docker or Podman with GPU passthrough through the NVIDIA Container Toolkit) with only the job directory mounted. Each host owner sets limits in the agent config (max VRAM share, allowed hours, which engines) and can pause the agent from the dashboard or a tray command at any time.
+This is internal tooling for friends who trust each other. Keep security light and do not build hardening, quotas or session limits. Jobs run in Docker with GPU passthrough through the NVIDIA Container Toolkit, mainly so each job gets a clean engine and CUDA environment. Containers have normal internet access. Each host owner can pause their machine from the dashboard or with `hosting-gpu-agent pause` at any time.
 
 ## UI
 
