@@ -16,6 +16,16 @@
     --color-sidebar-foreground: var(--sidebar-foreground);
     --color-sidebar: var(--sidebar);
     --color-chart-5: var(--chart-5);
+    --color-brand: var(--brand);
+    --color-brand-foreground: var(--brand-foreground);
+    --color-status-idle: var(--status-idle);
+    --color-status-idle-fg: var(--status-idle-fg);
+    --color-status-busy: var(--status-busy);
+    --color-status-busy-fg: var(--status-busy-fg);
+    --color-status-paused: var(--status-paused);
+    --color-status-paused-fg: var(--status-paused-fg);
+    --color-status-offline: var(--status-offline);
+    --color-status-offline-fg: var(--status-offline-fg);
     --color-chart-4: var(--chart-4);
     --color-chart-3: var(--chart-3);
     --color-chart-2: var(--chart-2);
@@ -80,6 +90,18 @@
     --sidebar-accent-foreground: oklch(0.205 0 0);
     --sidebar-border: oklch(0.922 0 0);
     --sidebar-ring: oklch(0.708 0 0);
+    --brand: oklch(0.56 0.25 323);
+    --brand-foreground: oklch(0.985 0 0);
+    --brand-soft: oklch(0.56 0.25 323 / 14%);
+    --status-idle: oklch(0.65 0.17 158);
+    --status-idle-fg: oklch(0.47 0.11 163);
+    --status-busy: oklch(0.62 0.16 240);
+    --status-busy-fg: oklch(0.47 0.13 243);
+    --status-paused: oklch(0.75 0.17 70);
+    --status-paused-fg: oklch(0.5 0.13 55);
+    --status-offline: oklch(0.7 0 0);
+    --status-offline-fg: oklch(0.45 0 0);
+    color-scheme: light;
 }
 
 .dark {
@@ -114,6 +136,18 @@
     --sidebar-accent-foreground: oklch(0.985 0 0);
     --sidebar-border: oklch(1 0 0 / 10%);
     --sidebar-ring: oklch(0.556 0 0);
+    --brand: oklch(0.72 0.2 323);
+    --brand-foreground: oklch(0.18 0.03 323);
+    --brand-soft: oklch(0.72 0.2 323 / 16%);
+    --status-idle: oklch(0.76 0.15 160);
+    --status-idle-fg: oklch(0.84 0.12 162);
+    --status-busy: oklch(0.72 0.14 237);
+    --status-busy-fg: oklch(0.83 0.1 232);
+    --status-paused: oklch(0.8 0.16 75);
+    --status-paused-fg: oklch(0.87 0.13 88);
+    --status-offline: oklch(0.55 0 0);
+    --status-offline-fg: oklch(0.72 0 0);
+    color-scheme: dark;
 }
 
 @layer base {
@@ -126,4 +160,23 @@
   html {
     @apply font-sans;
     }
+}
+@layer base {
+  body {
+    @apply antialiased;
+    font-feature-settings: "cv11", "ss01";
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
