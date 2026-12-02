@@ -1,4 +1,5 @@
 mod api;
+mod files;
 mod hub;
 mod identity;
 mod registry;
@@ -31,6 +32,9 @@ struct Args {
     /// SQLite database file.
     #[arg(long, default_value = "./hosting-gpu.db")]
     db: String,
+    /// Directory for input blobs, output blobs, and task logs.
+    #[arg(long, default_value = "./hosting-gpu-data")]
+    data_dir: PathBuf,
     /// Login to use for loopback callers that Tailscale cannot identify.
     #[arg(long)]
     dev_user: Option<String>,
@@ -62,10 +66,9 @@ async fn main() -> anyhow::Result<()> {
     let identity = Identity::new(args.dev_user.map(UserLogin));
 
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let api = api::routes(hub.clone(), origins).layer(middleware::from_fn_with_state(
-        identity,
-        identity::require_caller,
-    ));
+    let api = api::routes(hub.clone(), origins, files::Files::new(args.data_dir)).layer(
+        middleware::from_fn_with_state(identity, identity::require_caller),
+    );
     let mut app = Router::new().nest("/api", api);
     if args.web_dir.is_dir() {
         let index = args.web_dir.join("index.html");

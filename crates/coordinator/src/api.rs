@@ -13,7 +13,7 @@ use axum::{
         header::{HOST, ORIGIN},
     },
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use protocol::{AgentMessage, BrowserEvent, HostId, MAX_MESSAGE_BYTES, Me, TelemetryRollup};
 use serde::Deserialize;
@@ -21,6 +21,7 @@ use tokio::sync::{broadcast::error::RecvError, mpsc};
 use tracing::{info, warn};
 
 use crate::{
+    files::{Files, get_blob, missing_blobs, put_blob},
     hub::{Hub, now_ms},
     registry::{AGENT_QUEUE, Hello, HelloError, PauseError},
     rollup::{MINUTE_MS, minute_of},
@@ -37,17 +38,25 @@ pub struct AllowedOrigins(pub Arc<[String]>);
 struct ApiState {
     hub: Hub,
     origins: AllowedOrigins,
+    files: Files,
 }
 
-pub fn routes(hub: Hub, origins: AllowedOrigins) -> Router {
+pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files) -> Router {
     Router::new()
         .route("/me", get(me))
         .route("/hosts", get(hosts))
         .route("/hosts/{id}/history", get(history))
         .route("/hosts/{id}/pause", post(pause))
+        .route("/blobs/missing", post(missing_blobs))
+        .route("/blobs/{hash}", get(get_blob))
+        .route("/blobs/{hash}", put(put_blob))
         .route("/agent", get(agent_socket))
         .route("/events", get(browser_socket))
-        .with_state(ApiState { hub, origins })
+        .with_state(ApiState {
+            hub,
+            origins,
+            files,
+        })
 }
 
 async fn me(Extension(me): Extension<Me>) -> Json<Me> {
@@ -306,7 +315,10 @@ mod tests {
             login: UserLogin("alice@github".into()),
             display_name: "Alice".into(),
         };
-        let app = Router::new().nest("/api", routes(hub, origins).layer(Extension(me)));
+        let app = Router::new().nest(
+            "/api",
+            routes(hub, origins, Files::new(std::env::temp_dir())).layer(Extension(me)),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
