@@ -3,6 +3,7 @@ import { Link } from "react-router"
 import { GpuSparkline } from "@/components/charts/gpu-sparkline"
 import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
+import { surface } from "@/components/ui/section-card"
 import { UsageBar } from "@/components/usage-bar"
 import { WorkloadIcon } from "@/components/workload-badge"
 import type { Engine } from "@/gen/Engine"
@@ -27,9 +28,9 @@ function LastSeen({ at }: { at: number }) {
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="min-w-0">
-      <dt className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{label}</dt>
-      <dd className="mt-0.5 truncate text-sm font-medium tabular">{value}</dd>
+    <div className="min-w-0 px-2.5 first:pl-0 last:pr-0">
+      <dt className="text-[11px] text-muted-foreground">{label}</dt>
+      <dd className="mt-0.5 truncate text-[13px] font-medium tabular">{value}</dd>
     </div>
   )
 }
@@ -60,10 +61,11 @@ export const HostCard = memo(function HostCard({
   return (
     <div
       className={cn(
-        "group/host relative flex flex-col gap-4 rounded-xl bg-card p-4 text-card-foreground ring-1 ring-foreground/10",
+        surface,
+        "group/host relative flex flex-col gap-3.5 p-4",
         "animate-in duration-300 fade-in-0 slide-in-from-bottom-1",
         "transition-[box-shadow,background-color] hover:ring-foreground/20 has-[>div>div>h2>a:focus-visible]:ring-3 has-[>div>div>h2>a:focus-visible]:ring-ring/50",
-        offline && "bg-card/50",
+        offline && "bg-card/60 shadow-none",
       )}
     >
       <div className="flex items-start justify-between gap-3">
@@ -83,7 +85,7 @@ export const HostCard = memo(function HostCard({
       {primaryJob && (
         <Link
           to={`/jobs/${primaryJob.id}`}
-          className="relative z-10 -mt-1 flex items-center gap-2 rounded-lg bg-status-busy/10 px-2.5 py-1.5 text-xs text-status-busy-fg ring-1 ring-status-busy/25 ring-inset transition-colors hover:bg-status-busy/16 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="relative z-10 -mt-0.5 flex items-center gap-2 rounded-lg bg-status-busy/8 px-2.5 py-1.5 text-xs text-status-busy-fg ring-1 ring-status-busy/20 ring-inset transition-colors outline-none hover:bg-status-busy/14 focus-visible:ring-2 focus-visible:ring-ring"
         >
           <WorkloadIcon engine={primaryJob.spec.engine} />
           <span className="min-w-0 flex-1 truncate font-medium">
@@ -96,7 +98,7 @@ export const HostCard = memo(function HostCard({
         </Link>
       )}
 
-      <div className={cn("flex flex-col gap-1 overflow-hidden rounded-lg bg-muted/40 pt-2", silent && "opacity-60")} skullet-block="">
+      <div className={cn("flex flex-col gap-1 overflow-hidden rounded-lg bg-muted/50 pt-2 ring-1 ring-border/60 ring-inset", silent && "opacity-60")} skullet-block="">
         <div className="flex items-baseline justify-between px-2.5 text-xs text-muted-foreground">
           <span>GPU</span>
           <span className="font-semibold text-foreground tabular">{formatPct(util)}</span>
@@ -114,7 +116,7 @@ export const HostCard = memo(function HostCard({
         valueText={latest ? `${formatBytes(vramUsed)} / ${formatBytes(vramTotal)}` : `— / ${formatBytes(vramTotal)}`}
       />
 
-      <dl className={cn("grid grid-cols-4 gap-3", silent && "opacity-60")}>
+      <dl className={cn("grid grid-cols-4 divide-x divide-border", silent && "opacity-60")}>
         <Stat label="Temp" value={latest ? formatTemp(maxGpuTemp(latest)) : "—"} />
         <Stat label="Power" value={latest ? formatWatts(totalGpuPower(latest)) : "—"} />
         <Stat label="CPU" value={latest ? formatPct(latest.cpu_util_pct) : "—"} />
@@ -122,11 +124,11 @@ export const HostCard = memo(function HostCard({
       </dl>
 
       {(engineNames.length > 0 || capabilityPills.length > 0) && (
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+        <div className="flex flex-wrap items-center gap-1 border-t border-border pt-3">
           {engineNames.map((label) => (
             <span
               key={label}
-              className="inline-flex items-center rounded-md bg-muted/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground/80"
+              className="inline-flex items-center rounded-md bg-brand/8 px-1.5 py-0.5 text-[10px] font-medium text-brand ring-1 ring-brand/15 ring-inset"
             >
               {label}
             </span>
@@ -134,7 +136,7 @@ export const HostCard = memo(function HostCard({
           {capabilityPills.map((pill) => (
             <span
               key={pill.id}
-              className="inline-flex items-center rounded-md bg-muted/45 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-border/70 ring-inset"
+              className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
             >
               {pill.label}
             </span>

@@ -1,14 +1,17 @@
+import { lazy, Suspense } from "react"
 import { BrowserRouter, Navigate, Route, Routes } from "react-router"
 import { SkulletProvider } from "skullet/react"
 import { DashboardProvider } from "@/app/dashboard"
 import { useTheme } from "@/app/theme"
 import { AppHeader } from "@/components/app-header"
-import { ConnectorsPage } from "@/components/connectors-page"
-import { HostDetailPage } from "@/components/host-detail-page"
-import { HostsPage } from "@/components/hosts-page"
-import { JobDetailPage } from "@/components/job-detail-page"
-import { JobsPage } from "@/components/jobs-page"
-import { NewJobPage } from "@/components/new-job-page"
+
+// Route-level splitting keeps recharts and the job forms out of the first paint.
+const HostsPage = lazy(() => import("@/components/hosts-page").then((m) => ({ default: m.HostsPage })))
+const HostDetailPage = lazy(() => import("@/components/host-detail-page").then((m) => ({ default: m.HostDetailPage })))
+const JobsPage = lazy(() => import("@/components/jobs-page").then((m) => ({ default: m.JobsPage })))
+const NewJobPage = lazy(() => import("@/components/new-job/new-job-page").then((m) => ({ default: m.NewJobPage })))
+const JobDetailPage = lazy(() => import("@/components/job-detail/job-detail-page").then((m) => ({ default: m.JobDetailPage })))
+const ConnectorsPage = lazy(() => import("@/components/connectors-page").then((m) => ({ default: m.ConnectorsPage })))
 
 export function App() {
   const [theme] = useTheme()
@@ -19,15 +22,17 @@ export function App() {
         <DashboardProvider>
           <AppHeader />
           <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
-            <Routes>
-              <Route path="/" element={<HostsPage />} />
-              <Route path="/hosts/:id" element={<HostDetailPage />} />
-              <Route path="/jobs" element={<JobsPage />} />
-              <Route path="/jobs/new" element={<NewJobPage />} />
-              <Route path="/jobs/:id" element={<JobDetailPage />} />
-              <Route path="/connectors" element={<ConnectorsPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            <Suspense fallback={null}>
+              <Routes>
+                <Route path="/" element={<HostsPage />} />
+                <Route path="/hosts/:id" element={<HostDetailPage />} />
+                <Route path="/jobs" element={<JobsPage />} />
+                <Route path="/jobs/new" element={<NewJobPage />} />
+                <Route path="/jobs/:id" element={<JobDetailPage />} />
+                <Route path="/connectors" element={<ConnectorsPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
           </main>
         </DashboardProvider>
       </SkulletProvider>
