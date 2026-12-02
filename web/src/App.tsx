@@ -1,8 +1,9 @@
-import { BrowserRouter, Route, Routes } from "react-router"
+import { BrowserRouter, Navigate, Route, Routes } from "react-router"
 import { SkulletProvider } from "skullet/react"
 import { DashboardProvider } from "@/app/dashboard"
 import { useTheme } from "@/app/theme"
 import { AppHeader } from "@/components/app-header"
+import { HostDetailPage } from "@/components/host-detail-page"
 import { HostsPage } from "@/components/hosts-page"
 
 export function App() {
@@ -16,6 +17,8 @@ export function App() {
           <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
             <Routes>
               <Route path="/" element={<HostsPage />} />
+              <Route path="/hosts/:id" element={<HostDetailPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </main>
         </DashboardProvider>
