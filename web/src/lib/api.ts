@@ -45,6 +45,13 @@ export function useJson<T>(url: string | null): { remote: Remote<T>; retry: () =
   return { remote: current ?? { status: "loading" }, retry }
 }
 
+const PAUSE_ERRORS: Record<number, string> = {
+  403: "Only the host's owner can pause it.",
+  404: "This host no longer exists.",
+  409: "The host is offline.",
+  503: "The host's agent isn't responding. Try again in a few seconds.",
+}
+
 export async function setHostPaused(id: HostId, paused: boolean): Promise<void> {
   const response = await fetch(`/api/hosts/${encodeURIComponent(id)}/pause`, {
     method: "POST",
@@ -52,6 +59,6 @@ export async function setHostPaused(id: HostId, paused: boolean): Promise<void> 
     body: JSON.stringify({ paused }),
   })
   if (!response.ok) {
-    throw new Error(response.status === 403 ? "Only the host's owner can pause it." : `${response.status} ${response.statusText}`)
+    throw new Error(PAUSE_ERRORS[response.status] ?? `${response.status} ${response.statusText}`)
   }
 }
