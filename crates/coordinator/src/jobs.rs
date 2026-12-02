@@ -90,6 +90,16 @@ fn validate_batch(tasks: u32, env: &[EnvVar], min_cuda: Option<&str>) -> Result<
     Ok(())
 }
 
+fn validate_video(video_fps: Option<u32>, video_crf: Option<u8>) -> Result<(), &'static str> {
+    if video_fps.is_some_and(|fps| !(1..=240).contains(&fps)) {
+        return Err("video_fps must be between 1 and 240");
+    }
+    if video_crf.is_some_and(|crf| crf > 51) {
+        return Err("video_crf must be between 0 and 51");
+    }
+    Ok(())
+}
+
 enum Split {
     Frames { frames: Vec<i32>, chunk_size: usize },
     Batch(u32),
@@ -121,6 +131,8 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
             samples,
             resolution,
             python_script,
+            video_fps,
+            video_crf,
             ..
         } => {
             if !paths.contains(blend_file.as_str()) {
@@ -144,6 +156,7 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
             {
                 return Err("python_script must be a safe relative path among the inputs");
             }
+            validate_video(*video_fps, *video_crf)?;
             (
                 TaskPayload::Blender {
                     blend_file: blend_file.clone(),
@@ -217,6 +230,9 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
             engine_version,
             frames,
             chunk_size,
+            video_fps,
+            video_crf,
+            ..
         } => {
             if [project_file, map, sequence, config]
                 .iter()
@@ -224,6 +240,7 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
             {
                 return Err("project_file, map, sequence, and config must be non-empty");
             }
+            validate_video(*video_fps, *video_crf)?;
             // Recognize Windows host-local paths independently of the coordinator's OS.
             let bytes = project_file.as_bytes();
             let absolute = project_file.starts_with('/')
@@ -252,6 +269,7 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
             build_target,
             engine_version,
             extra_args,
+            no_graphics,
         } => {
             if project_dir != "." && !safe_relative(project_dir) {
                 return Err("unsafe project_dir");
@@ -266,6 +284,7 @@ fn task_plan(spec: &JobSpec, paths: &BTreeSet<&str>) -> Result<(TaskPayload, Spl
                     build_target: build_target.clone(),
                     engine_version: engine_version.clone(),
                     extra_args: extra_args.clone(),
+                    no_graphics: *no_graphics,
                 },
                 Split::Single,
             )
@@ -837,6 +856,7 @@ mod tests {
         let unity = json!({
             "engine": "unity", "project_dir": ".", "execute_method": "Build.Run",
             "build_target": "Linux64", "engine_version": "6000.3", "extra_args": ["-quit"],
+            "no_graphics": false,
         });
         let entry = build(request(unity.clone())).unwrap();
         assert_eq!((entry.job.frames_total, entry.job.tasks_total), (0, 1));
@@ -856,6 +876,9 @@ mod tests {
             ("render_engine", json!(" ")),
             ("python_script", json!("../setup.py")),
             ("python_script", json!("missing.py")),
+            ("video_fps", json!(0)),
+            ("video_fps", json!(241)),
+            ("video_crf", json!(52)),
         ] {
             let mut spec = serde_json::to_value(&blender.spec).unwrap();
             spec[field] = value.clone();
@@ -906,6 +929,9 @@ mod tests {
             ("config", json!("")),
             ("frames", json!("2-1")),
             ("chunk_size", json!(0)),
+            ("video_fps", json!(0)),
+            ("video_fps", json!(241)),
+            ("video_crf", json!(52)),
         ] {
             let mut invalid = unreal.clone();
             invalid[field] = value;

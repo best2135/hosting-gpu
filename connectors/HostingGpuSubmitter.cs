@@ -28,6 +28,7 @@ namespace HostingGpu.Editor
         private string _buildTarget = "StandaloneLinux64";
         private string _unityVersion = "";
         private string _extraArgs = "";
+        private bool _noGraphics;
 
         private bool _submitting;
         private string _statusMessage = "";
@@ -49,6 +50,7 @@ namespace HostingGpu.Editor
             _executeMethod = EditorPrefs.GetString(PrefPrefix + "Method", "BuildScript.PerformBuild");
             _buildTarget = EditorPrefs.GetString(PrefPrefix + "Target", "StandaloneLinux64");
             _extraArgs = EditorPrefs.GetString(PrefPrefix + "ExtraArgs", "");
+            _noGraphics = EditorPrefs.GetBool(PrefPrefix + "NoGraphics", false);
             if (string.IsNullOrWhiteSpace(_jobName))
             {
                 _jobName = string.IsNullOrWhiteSpace(Application.productName)
@@ -67,6 +69,7 @@ namespace HostingGpu.Editor
             EditorPrefs.SetString(PrefPrefix + "Method", _executeMethod.Trim());
             EditorPrefs.SetString(PrefPrefix + "Target", _buildTarget.Trim());
             EditorPrefs.SetString(PrefPrefix + "ExtraArgs", _extraArgs.Trim());
+            EditorPrefs.SetBool(PrefPrefix + "NoGraphics", _noGraphics);
         }
 
         private void OnGUI()
@@ -87,6 +90,7 @@ namespace HostingGpu.Editor
                 _buildTarget = EditorGUILayout.TextField("Build Target", _buildTarget);
                 _unityVersion = EditorGUILayout.TextField("Unity Version", _unityVersion);
                 _extraArgs = EditorGUILayout.TextField("Extra Args", _extraArgs);
+                _noGraphics = EditorGUILayout.Toggle("Disable GPU (-nographics)", _noGraphics);
 
                 EditorGUILayout.Space(10f);
 
@@ -211,6 +215,7 @@ namespace HostingGpu.Editor
                         string.IsNullOrEmpty(buildTarget) ? null : buildTarget,
                         string.IsNullOrEmpty(unityVersion) ? null : unityVersion,
                         SplitArgs(_extraArgs),
+                        _noGraphics,
                         inputs);
 
                     var responseJson = PostJson(http, $"{baseUrl}/api/jobs", payload);
@@ -370,6 +375,7 @@ namespace HostingGpu.Editor
             string buildTarget,
             string engineVersion,
             List<string> extraArgs,
+            bool noGraphics,
             List<ProjectInput> inputs)
         {
             var sb = new StringBuilder();
@@ -387,7 +393,8 @@ namespace HostingGpu.Editor
                 if (i > 0) sb.Append(',');
                 sb.Append('"').Append(EscapeJson(extraArgs[i])).Append('"');
             }
-            sb.Append("]},");
+            sb.Append("],\"no_graphics\":").Append(noGraphics ? "true" : "false");
+            sb.Append("},");
             sb.Append("\"inputs\":[");
             for (var i = 0; i < inputs.Count; i++)
             {

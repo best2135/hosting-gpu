@@ -199,6 +199,9 @@ def submit_mrq_job(
     frames: str = DEFAULT_FRAMES,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     engine_version: Optional[str] = None,
+    encode_video: bool = False,
+    video_fps: Optional[int] = None,
+    video_crf: Optional[int] = None,
     target_hosts: Optional[Sequence[str]] = None,
     input_files: Optional[Iterable[tuple[str, str]]] = None,
 ) -> dict:
@@ -215,6 +218,9 @@ def submit_mrq_job(
         frames: Frame list string, e.g. '1-120' or '1,10-40'.
         chunk_size: Frames per distributed task.
         engine_version: Optional UE5 version filter prefix, e.g. '5.5'. Auto-detected if omitted.
+        encode_video: Assemble finished frames into output.mp4 on completion via ffmpeg.
+        video_fps: Optional MP4 framerate (1-240). Defaults to 24 on coordinator when omitted.
+        video_crf: Optional H.264 CRF quality (0 lossless - 51 worst). Defaults to 18 when omitted.
         target_hosts: Optional list of host UUIDs to restrict scheduling to.
         input_files: Optional iterable of (local_path, rel_path) pairs to upload alongside the job.
 
@@ -235,6 +241,10 @@ def submit_mrq_job(
         raise ValueError("config path cannot be empty.")
     if chunk_size < 1:
         raise ValueError("chunk_size must be at least 1.")
+    if video_fps is not None and not (1 <= int(video_fps) <= 240):
+        raise ValueError("video_fps must be between 1 and 240.")
+    if video_crf is not None and not (0 <= int(video_crf) <= 51):
+        raise ValueError("video_crf must be between 0 and 51.")
 
     resolved_name = (job_name or "").strip()
     if not resolved_name:
@@ -255,6 +265,9 @@ def submit_mrq_job(
             "engine_version": resolved_version.strip() if resolved_version else None,
             "frames": frames.strip(),
             "chunk_size": int(chunk_size),
+            "encode_video": bool(encode_video),
+            "video_fps": int(video_fps) if (encode_video and video_fps is not None) else None,
+            "video_crf": int(video_crf) if (encode_video and video_crf is not None) else None,
         },
         "inputs": inputs,
         "target_hosts": list(target_hosts) if target_hosts else [],

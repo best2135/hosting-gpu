@@ -139,7 +139,12 @@ impl Files {
         Ok(File::from_std(file))
     }
 
-    pub async fn encode_video(&self, artifacts: Vec<Artifact>) -> anyhow::Result<Artifact> {
+    pub async fn encode_video(
+        &self,
+        artifacts: Vec<Artifact>,
+        fps: u32,
+        crf: u8,
+    ) -> anyhow::Result<Artifact> {
         if artifacts
             .iter()
             .any(|artifact| artifact.rel_path == VIDEO_NAME)
@@ -168,7 +173,7 @@ impl Files {
         };
 
         // Numbered names keep artifact paths out of ffmpeg's arguments and
-        // let the image demuxer read exactly one frame per file at 24 fps.
+        // let the image demuxer read exactly one frame per file at the chosen fps.
         let work = tempfile::tempdir_in(self.0.as_path())?;
         for (index, (_, source_extension, artifact)) in frames.iter().enumerate() {
             let source = self
@@ -185,11 +190,13 @@ impl Files {
             }
         }
         let pattern = format!("frame-%06d.{extension}");
+        let fps_arg = fps.to_string();
+        let crf_arg = crf.to_string();
         ffmpeg(
             work.path(),
             &[
                 "-framerate",
-                "24",
+                &fps_arg,
                 "-start_number",
                 "0",
                 "-i",
@@ -198,6 +205,8 @@ impl Files {
                 "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                 "-c:v",
                 "libx264",
+                "-crf",
+                &crf_arg,
                 "-pix_fmt",
                 "yuv420p",
                 "-movflags",

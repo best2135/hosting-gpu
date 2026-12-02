@@ -300,6 +300,8 @@ mod tests {
                 resolution: Some([1920, 1080]),
                 python_script: Some("setup.py".into()),
                 encode_video: true,
+                video_fps: Some(60),
+                video_crf: Some(14),
             },
             JobSpec::Container {
                 image: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-runtime".into(),
@@ -333,6 +335,9 @@ mod tests {
                 engine_version: Some("5.4".into()),
                 frames: "1-10".into(),
                 chunk_size: 5,
+                encode_video: true,
+                video_fps: Some(30),
+                video_crf: Some(18),
             },
             JobSpec::Unity {
                 project_dir: ".".into(),
@@ -340,6 +345,7 @@ mod tests {
                 build_target: Some("Linux64".into()),
                 engine_version: Some("6000.0".into()),
                 extra_args: vec!["-release".into()],
+                no_graphics: false,
             },
         ];
 
@@ -391,6 +397,7 @@ mod tests {
                 build_target: None,
                 engine_version: Some("2022.3".into()),
                 extra_args: vec![],
+                no_graphics: true,
             },
         ];
 
@@ -431,10 +438,26 @@ mod tests {
             job_spec,
             JobSpec::Blender {
                 encode_video: false,
+                video_fps: None,
+                video_crf: None,
                 samples: None,
                 resolution: None,
                 render_engine: None,
                 python_script: None,
+                ..
+            }
+        ));
+
+        let old_unity_spec = r#"{
+            "engine": "unity",
+            "project_dir": ".",
+            "execute_method": "Build.Run"
+        }"#;
+        let unity_spec: JobSpec = serde_json::from_str(old_unity_spec).unwrap();
+        assert!(matches!(
+            unity_spec,
+            JobSpec::Unity {
+                no_graphics: false,
                 ..
             }
         ));
@@ -583,6 +606,12 @@ pub enum JobSpec {
         /// If true, assemble rendered frames into `output.mp4` via ffmpeg on completion.
         #[serde(default)]
         encode_video: bool,
+        /// Optional MP4 framerate (1-240). Defaults to 24 when omitted.
+        #[serde(default)]
+        video_fps: Option<u32>,
+        /// Optional H.264 CRF quality (0 lossless - 51 worst). Defaults to 18 when omitted.
+        #[serde(default)]
+        video_crf: Option<u8>,
     },
     Container {
         image: String,
@@ -625,6 +654,15 @@ pub enum JobSpec {
         engine_version: Option<String>,
         frames: String,
         chunk_size: u32,
+        /// If true, assemble rendered frames into `output.mp4` via ffmpeg on completion.
+        #[serde(default)]
+        encode_video: bool,
+        /// Optional MP4 framerate (1-240). Defaults to 24 when omitted.
+        #[serde(default)]
+        video_fps: Option<u32>,
+        /// Optional H.264 CRF quality (0 lossless - 51 worst). Defaults to 18 when omitted.
+        #[serde(default)]
+        video_crf: Option<u8>,
     },
     Unity {
         project_dir: String,
@@ -635,6 +673,9 @@ pub enum JobSpec {
         engine_version: Option<String>,
         #[serde(default)]
         extra_args: Vec<String>,
+        /// Pass `-nographics` (disables GPU; false by default so GPU lightmaps/renders work).
+        #[serde(default)]
+        no_graphics: bool,
     },
 }
 
@@ -727,6 +768,8 @@ pub enum TaskPayload {
         engine_version: Option<String>,
         #[serde(default)]
         extra_args: Vec<String>,
+        #[serde(default)]
+        no_graphics: bool,
     },
 }
 

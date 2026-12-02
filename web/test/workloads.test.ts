@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Host } from "../src/gen/Host.ts"
 import type { Job } from "../src/gen/Job.ts"
+import type { JobSpec } from "../src/gen/JobSpec.ts"
 import type { Task } from "../src/gen/Task.ts"
 import {
   isPreviewableImage,
@@ -13,6 +14,8 @@ import {
   hostCapabilityPills,
   hostMatchesWorkload,
   jobProgress,
+  jobSpecDetailParts,
+  jobSpecSummaryParts,
   parseShellArgs,
   taskPayloadLabel,
   taskProgressPct,
@@ -178,4 +181,56 @@ test("capability pills and media extension detection work cleanly", () => {
   assert.equal(isPreviewableText("out/report.csv"), true)
   assert.equal(isPreviewableText("out/run.log"), true)
   assert.equal(isPreviewableText("out/frame.exr"), false)
+})
+
+test("jobSpecSummaryParts and jobSpecDetailParts format MP4 FPS/CRF and Unity no_graphics", () => {
+  const blenderSpec: JobSpec = {
+    engine: "blender",
+    blend_file: "shot.blend",
+    scene: null,
+    frames: "1-24",
+    chunk_size: 12,
+    format: "PNG",
+    device: "optix",
+    render_engine: null,
+    samples: null,
+    resolution: null,
+    python_script: null,
+    encode_video: true,
+    video_fps: 60,
+    video_crf: 14,
+  }
+  assert.ok(jobSpecSummaryParts(blenderSpec).includes("MP4 (60 fps · CRF 14)"))
+  assert.ok(jobSpecDetailParts(blenderSpec).includes("Encode MP4 (60 fps · CRF 14)"))
+
+  const unrealSpec: JobSpec = {
+    engine: "unreal",
+    project_file: "Proj.uproject",
+    map: "/Game/Main",
+    sequence: "/Game/Seq/Shot01",
+    config: "/Game/MRQ/Cfg",
+    engine_version: "5.5",
+    frames: "1-48",
+    chunk_size: 16,
+    encode_video: true,
+    video_fps: null,
+    video_crf: null,
+  }
+  assert.ok(jobSpecSummaryParts(unrealSpec).includes("MP4 (24 fps · CRF 18)"))
+  assert.ok(jobSpecDetailParts(unrealSpec).includes("Encode MP4 (24 fps · CRF 18)"))
+
+  const unityGpuSpec: Extract<JobSpec, { engine: "unity" }> = {
+    engine: "unity",
+    project_dir: ".",
+    execute_method: "Build.Run",
+    build_target: "StandaloneLinux64",
+    engine_version: "6000.0",
+    extra_args: [],
+    no_graphics: false,
+  }
+  assert.equal(jobSpecSummaryParts(unityGpuSpec).includes("No graphics"), false)
+
+  const unityNoGfxSpec: JobSpec = { ...unityGpuSpec, no_graphics: true }
+  assert.ok(jobSpecSummaryParts(unityNoGfxSpec).includes("No graphics"))
+  assert.ok(jobSpecDetailParts(unityNoGfxSpec).includes("No graphics (-nographics)"))
 })

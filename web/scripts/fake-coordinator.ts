@@ -895,6 +895,8 @@ function seedInitialJobs() {
       resolution: [1920, 1080],
       python_script: null,
       encode_video: true,
+      video_fps: 24,
+      video_crf: 18,
     }
 
     const t0: SimulatedTask = {
@@ -1005,6 +1007,8 @@ function seedInitialJobs() {
       resolution: null,
       python_script: null,
       encode_video: false,
+      video_fps: null,
+      video_crf: null,
     }
     const a0 = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
     const a1 = [5, 6, 7, 8].map((f) => makeArtifactForFrame(t1Id, seed, f, "PNG"))
@@ -1075,6 +1079,8 @@ function seedInitialJobs() {
       resolution: null,
       python_script: null,
       encode_video: false,
+      video_fps: null,
+      video_crf: null,
     }
     const arts = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "OPEN_EXR"))
     tasks.set(t0Id, {
@@ -1127,6 +1133,8 @@ function seedInitialJobs() {
       resolution: null,
       python_script: null,
       encode_video: false,
+      video_fps: null,
+      video_crf: null,
     }
     const a0 = [1, 2, 3].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
     const err = "Cycles: Illegal address in CUDA queue copy_from_device (integrator_shade_surface)"
@@ -1189,6 +1197,8 @@ function seedInitialJobs() {
       resolution: null,
       python_script: null,
       encode_video: false,
+      video_fps: null,
+      video_crf: null,
     }
     const a0 = [1, 2, 3, 4].map((f) => makeArtifactForFrame(t0Id, seed, f, "PNG"))
     tasks.set(t0Id, {
@@ -1595,6 +1605,12 @@ const server = createServer(async (request, response) => {
         if (spec.python_script && !body.inputs.some((i) => i.rel_path === spec.python_script)) {
           return text(response, 400, `python_script '${spec.python_script}' is not among the job's inputs`)
         }
+        if (spec.video_fps != null && (!Number.isInteger(spec.video_fps) || spec.video_fps < 1 || spec.video_fps > 240)) {
+          return text(response, 400, "video_fps must be between 1 and 240")
+        }
+        if (spec.video_crf != null && (!Number.isInteger(spec.video_crf) || spec.video_crf < 0 || spec.video_crf > 51)) {
+          return text(response, 400, "video_crf must be between 0 and 51")
+        }
         framesTotal = parsedFrames.count
         const chunks = chunkFrames(parsedFrames.frames, spec.chunk_size)
         const matchingHosts = Array.from(states.values()).filter(
@@ -1664,6 +1680,12 @@ const server = createServer(async (request, response) => {
         if (!Number.isInteger(spec.chunk_size) || spec.chunk_size < 1) {
           return text(response, 400, "chunk_size must be a positive integer")
         }
+        if (spec.video_fps != null && (!Number.isInteger(spec.video_fps) || spec.video_fps < 1 || spec.video_fps > 240)) {
+          return text(response, 400, "video_fps must be between 1 and 240")
+        }
+        if (spec.video_crf != null && (!Number.isInteger(spec.video_crf) || spec.video_crf < 0 || spec.video_crf > 51)) {
+          return text(response, 400, "video_crf must be between 0 and 51")
+        }
         framesTotal = parsedFrames.count
         const chunks = chunkFrames(parsedFrames.frames, spec.chunk_size)
         chunks.forEach((frameChunk, index) => {
@@ -1689,6 +1711,7 @@ const server = createServer(async (request, response) => {
           build_target: spec.build_target ?? null,
           engine_version: spec.engine_version ?? null,
           extra_args: spec.extra_args ?? [],
+          no_graphics: Boolean(spec.no_graphics),
         })
         break
       }

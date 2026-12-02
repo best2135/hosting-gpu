@@ -464,6 +464,7 @@ fn prepare_run(
             build_target,
             engine_version,
             extra_args,
+            no_graphics,
         } => {
             let Some(install) = find_engine(&env.engines, Engine::Unity, engine_version.as_deref())
             else {
@@ -484,6 +485,7 @@ fn prepare_run(
                 execute_method,
                 build_target.as_deref(),
                 extra_args,
+                *no_graphics,
             );
 
             let mut envs = vec![
@@ -1435,16 +1437,19 @@ pub fn unity_args(
     execute_method: &str,
     build_target: Option<&str>,
     extra_args: &[String],
+    no_graphics: bool,
 ) -> Vec<OsString> {
-    let mut args = vec![
-        OsString::from("-batchmode"),
-        OsString::from("-nographics"),
+    let mut args = vec![OsString::from("-batchmode")];
+    if no_graphics {
+        args.push(OsString::from("-nographics"));
+    }
+    args.extend([
         OsString::from("-quit"),
         OsString::from("-projectPath"),
         project_path.as_os_str().to_owned(),
         OsString::from("-executeMethod"),
         OsString::from(execute_method),
-    ];
+    ]);
     if let Some(target) = build_target {
         args.push(OsString::from("-buildTarget"));
         args.push(OsString::from(target));
@@ -1917,14 +1922,40 @@ mod tests {
             ]
         );
 
-        let unity = to_strings(&unity_args(
+        let unity_gpu = to_strings(&unity_args(
             Path::new("/work/t1/Proj"),
             "BuildTool.Run",
             Some("Linux64"),
             &["-release".into(), "-custom".into()],
+            false,
         ));
         assert_eq!(
-            unity,
+            unity_gpu,
+            vec![
+                "-batchmode",
+                "-quit",
+                "-projectPath",
+                "/work/t1/Proj",
+                "-executeMethod",
+                "BuildTool.Run",
+                "-buildTarget",
+                "Linux64",
+                "-release",
+                "-custom",
+                "-logFile",
+                "-",
+            ]
+        );
+
+        let unity_nographics = to_strings(&unity_args(
+            Path::new("/work/t1/Proj"),
+            "BuildTool.Run",
+            Some("Linux64"),
+            &["-release".into(), "-custom".into()],
+            true,
+        ));
+        assert_eq!(
+            unity_nographics,
             vec![
                 "-batchmode",
                 "-nographics",

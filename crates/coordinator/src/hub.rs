@@ -302,14 +302,23 @@ async fn publish(
     for change in effects.jobs.into_values() {
         let job = change.job;
         let _ = events.send(BrowserEvent::JobUpserted { job: job.clone() });
+        let video_settings = match &job.spec {
+            JobSpec::Blender {
+                encode_video: true,
+                video_fps,
+                video_crf,
+                ..
+            }
+            | JobSpec::Unreal {
+                encode_video: true,
+                video_fps,
+                video_crf,
+                ..
+            } => Some((video_fps.unwrap_or(24), video_crf.unwrap_or(18))),
+            _ => None,
+        };
         if job.status == JobStatus::Succeeded
-            && matches!(
-                job.spec,
-                JobSpec::Blender {
-                    encode_video: true,
-                    ..
-                }
-            )
+            && let Some((fps, crf)) = video_settings
         {
             // Encoding can take longer than a host's heartbeat timeout.
             tokio::spawn(encode_video(
@@ -317,6 +326,8 @@ async fn publish(
                 files.clone(),
                 events.clone(),
                 job,
+                fps,
+                crf,
             ));
         }
         for task in change.tasks.into_values() {
@@ -331,10 +342,12 @@ async fn encode_video(
     files: Files,
     events: broadcast::Sender<BrowserEvent>,
     job: Job,
+    fps: u32,
+    crf: u8,
 ) {
     let result = async {
         let outputs = store.outputs(job.id).await?.expect("persisted job");
-        let video = files.encode_video(outputs).await?;
+        let video = files.encode_video(outputs, fps, crf).await?;
         store.attach_artifact(&video).await
     }
     .await;
@@ -642,10 +655,18 @@ mod tests {
             Some(CoordinatorMessage::Welcome { .. })
         ));
         let mut entry = crate::registry::job_tests::entry(frames, vec![], now_ms());
-        let JobSpec::Blender { encode_video, .. } = &mut entry.job.spec else {
+        let JobSpec::Blender {
+            encode_video,
+            video_fps,
+            video_crf,
+            ..
+        } = &mut entry.job.spec
+        else {
             panic!("expected Blender spec");
         };
         *encode_video = true;
+        *video_fps = Some(60);
+        *video_crf = Some(14);
         let job = hub.create_job(entry).await.unwrap();
         (conn, rx, job)
     }
@@ -858,7 +879,7 @@ mod tests {
         assert_eq!(
             metadata["streams"][0],
             serde_json::json!({
-                "codec_name": "h264", "pix_fmt": "yuv420p", "r_frame_rate": "24/1", "nb_frames": "2"
+                "codec_name": "h264", "pix_fmt": "yuv420p", "r_frame_rate": "60/1", "nb_frames": "2"
             })
         );
         let decoded = Command::new("ffmpeg")

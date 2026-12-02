@@ -80,6 +80,8 @@ export const sampleJob: Job = {
     resolution: null,
     python_script: null,
     encode_video: false,
+    video_fps: null,
+    video_crf: null,
   },
   target_hosts: [],
   status: "running",

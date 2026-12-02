@@ -138,6 +138,14 @@ export function jobProgress(
   }
 }
 
+function videoSummaryTag(fps: number | null, crf: number | null): string {
+  return `MP4 (${fps ?? 24} fps · CRF ${crf ?? 18})`
+}
+
+function videoDetailTag(fps: number | null, crf: number | null): string {
+  return `Encode MP4 (${fps ?? 24} fps · CRF ${crf ?? 18})`
+}
+
 export function jobSpecSummaryParts(spec: JobSpec): string[] {
   switch (spec.engine) {
     case "blender": {
@@ -145,7 +153,7 @@ export function jobSpecSummaryParts(spec: JobSpec): string[] {
       if (spec.render_engine) parts.push(spec.render_engine === "BLENDER_EEVEE" ? "EEVEE" : spec.render_engine)
       if (spec.samples != null) parts.push(`${spec.samples} samples`)
       if (spec.resolution) parts.push(`${spec.resolution[0]}×${spec.resolution[1]}`)
-      if (spec.encode_video) parts.push("MP4")
+      if (spec.encode_video) parts.push(videoSummaryTag(spec.video_fps, spec.video_crf))
       return parts
     }
     case "command": {
@@ -167,12 +175,14 @@ export function jobSpecSummaryParts(spec: JobSpec): string[] {
       const parts = [`frames ${spec.frames}`]
       if (spec.engine_version) parts.push(`UE ${spec.engine_version}`)
       parts.push(spec.sequence.split("/").pop() || spec.sequence)
+      if (spec.encode_video) parts.push(videoSummaryTag(spec.video_fps, spec.video_crf))
       return parts
     }
     case "unity": {
       const parts = [spec.execute_method]
       if (spec.build_target) parts.push(spec.build_target)
       if (spec.engine_version) parts.push(`Unity ${spec.engine_version}`)
+      if (spec.no_graphics) parts.push("No graphics")
       return parts
     }
   }
@@ -188,7 +198,7 @@ export function jobSpecDetailParts(spec: JobSpec): string[] {
       if (spec.resolution) parts.push(`${spec.resolution[0]}×${spec.resolution[1]}`)
       if (spec.python_script) parts.push(`--python ${spec.python_script}`)
       parts.push(`frames ${spec.frames} (chunk ${spec.chunk_size})`)
-      if (spec.encode_video) parts.push("Encode MP4")
+      if (spec.encode_video) parts.push(videoDetailTag(spec.video_fps, spec.video_crf))
       return parts
     }
     case "command": {
@@ -210,6 +220,7 @@ export function jobSpecDetailParts(spec: JobSpec): string[] {
     case "unreal": {
       const parts = [spec.project_file, `Map ${spec.map}`, `Seq ${spec.sequence}`, `frames ${spec.frames} (chunk ${spec.chunk_size})`]
       if (spec.engine_version) parts.push(`UE ${spec.engine_version}`)
+      if (spec.encode_video) parts.push(videoDetailTag(spec.video_fps, spec.video_crf))
       return parts
     }
     case "unity": {
@@ -217,6 +228,7 @@ export function jobSpecDetailParts(spec: JobSpec): string[] {
       if (spec.build_target) parts.push(`Target ${spec.build_target}`)
       if (spec.engine_version) parts.push(`Unity ${spec.engine_version}`)
       if (spec.project_dir !== ".") parts.push(`Dir ${spec.project_dir}`)
+      if (spec.no_graphics) parts.push("No graphics (-nographics)")
       return parts
     }
   }
