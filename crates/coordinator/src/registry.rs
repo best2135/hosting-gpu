@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use protocol::{
     BrowserEvent, CoordinatorMessage, Host, HostId, HostSpec, HostStatus, HostWithRecent,
-    Telemetry, TelemetryRollup, UnixMs, UserLogin,
+    Telemetry, UnixMs, UserLogin,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -69,7 +69,7 @@ impl Entry {
 #[allow(clippy::large_enum_variant)]
 pub enum Write {
     Host(Host),
-    Rollup(HostId, TelemetryRollup),
+    Rollup(HostId, MinuteFold),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -326,7 +326,7 @@ impl Registry {
         self.conns.remove(&online.conn);
         let mut effects = upserted(id, entry);
         if let Some(fold) = entry.minute.take() {
-            effects.writes.push(Write::Rollup(id, fold.close()));
+            effects.writes.push(Write::Rollup(id, fold));
         }
         effects
     }
@@ -602,9 +602,12 @@ pub(crate) mod tests {
 
         let rollups: Vec<_> = effects
             .writes
-            .iter()
+            .into_iter()
             .filter_map(|w| match w {
-                Write::Rollup(id, r) => Some((*id, r.minute, r.cpu_util_avg)),
+                Write::Rollup(id, fold) => {
+                    let r = fold.close();
+                    Some((id, r.minute, r.cpu_util_avg))
+                }
                 _ => None,
             })
             .collect();
@@ -622,7 +625,7 @@ pub(crate) mod tests {
             let effects = reg.telemetry(agent.conn, sample(at, 10.0, s as u64, vec![]), at);
             events += effects.events.iter().filter(|e| matches!(e, BrowserEvent::HostTelemetry { host_id: h, .. } if *h == host_id(1))).count();
             rollups.extend(effects.writes.into_iter().filter_map(|w| match w {
-                Write::Rollup(_, r) => Some(r),
+                Write::Rollup(_, fold) => Some(fold.close()),
                 _ => None,
             }));
         }

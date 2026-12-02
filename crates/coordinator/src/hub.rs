@@ -245,9 +245,12 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
-    use crate::registry::{
-        Write,
-        tests::{alice, bob, host_id, spec},
+    use crate::{
+        registry::{
+            Write,
+            tests::{alice, bob, host_id, spec},
+        },
+        rollup::tests::sample,
     };
 
     /// A hub over a fresh database file, and that file's URL.
@@ -340,6 +343,31 @@ mod tests {
         assert_eq!(
             (stored[0].id, stored[0].owner.clone()),
             (host_id(1), alice())
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnecting_within_a_minute_keeps_the_whole_minute_of_history() {
+        let (hub, _) = start("same-minute").await;
+        // A recent minute, so the startup prune of old rollups leaves it alone.
+        let minute = crate::rollup::minute_of(now_ms());
+        let samples = [(80.0, 100), (50.0, 40), (20.0, 10)];
+        for (n, (cpu, ram)) in samples.into_iter().enumerate() {
+            let (conn, _agent, result) = hello(&hub, alice(), host_id(1)).await;
+            result.unwrap();
+            let at = minute + 1_000 * n as i64;
+            hub.telemetry(conn, sample(at, cpu, ram, vec![])).await;
+            hub.disconnected(conn).await;
+        }
+        hub.hosts().await;
+
+        let history = hub.store.history(host_id(1), 0).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|r| (r.minute, r.cpu_util_avg, r.ram_used_max))
+                .collect::<Vec<_>>(),
+            vec![(minute, 50.0, 100)]
         );
     }
 }

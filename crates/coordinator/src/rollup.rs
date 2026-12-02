@@ -10,24 +10,26 @@ pub fn minute_of(at: UnixMs) -> UnixMs {
     at.div_euclid(MINUTE_MS) * MINUTE_MS
 }
 
-/// The samples of one minute that has not closed yet.
-#[derive(Debug)]
+/// Sums, counts and maxima of some samples of one minute. Two folds of the
+/// same minute merge by adding counts and sums and taking maxima, which is how
+/// the store combines a minute flushed more than once.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MinuteFold {
-    minute: UnixMs,
-    samples: u32,
-    cpu_sum: f64,
-    ram_max: u64,
-    gpus: BTreeMap<u32, GpuFold>,
+    pub minute: UnixMs,
+    pub samples: u32,
+    pub cpu_sum: f64,
+    pub ram_max: u64,
+    pub gpus: BTreeMap<u32, GpuFold>,
 }
 
-#[derive(Debug, Default)]
-struct GpuFold {
-    samples: u32,
-    util_sum: f64,
-    vram_max: u64,
-    temp_max: f32,
-    power_sum: f64,
-    power_samples: u32,
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuFold {
+    pub samples: u32,
+    pub util_sum: f64,
+    pub vram_max: u64,
+    pub temp_max: f32,
+    pub power_sum: f64,
+    pub power_samples: u32,
 }
 
 impl MinuteFold {
@@ -43,13 +45,12 @@ impl MinuteFold {
         fold
     }
 
-    /// Adds `sample` to this minute, or returns the closed rollup and starts the
+    /// Adds `sample` to this minute, or returns the finished fold and starts the
     /// sample's minute when the sample belongs to a later one. A sample from an
     /// earlier minute (agent clock stepped back) stays in the open minute.
-    pub fn push(&mut self, sample: &Telemetry) -> Option<TelemetryRollup> {
+    pub fn push(&mut self, sample: &Telemetry) -> Option<MinuteFold> {
         if minute_of(sample.at) > self.minute {
-            let closed = std::mem::replace(self, MinuteFold::new(sample));
-            Some(closed.close())
+            Some(std::mem::replace(self, MinuteFold::new(sample)))
         } else {
             self.add(sample);
             None
@@ -154,7 +155,9 @@ pub(crate) mod tests {
             None
         );
 
-        let closed = fold.push(&sample(T0 + 60_000, 99.0, 999, vec![]));
+        let closed = fold
+            .push(&sample(T0 + 60_000, 99.0, 999, vec![]))
+            .map(MinuteFold::close);
 
         assert_eq!(
             closed,
