@@ -119,7 +119,7 @@ const fleet: FleetEntry[] = [
     },
   },
   {
-    id: "82c6023f-61e5-4a87-a8bc-65e426c74922", owner: ownerA, ramGiB: 64, gpus: [rtx4080],
+    id: "82c6023f-61e5-4a87-a8bc-65e426c74922", owner: ownerA, ramGiB: 64, gpus: [rtx4080], status: "busy",
     spec: {
       ...windows, hostname: "ember", cpu: cpu("Intel Core i7-14700K", 20, 28, 5600),
       disks: [disk("C:/", 1024), disk("D:/", 2048)], engines: [windowsBlender, windowsUnreal],
@@ -203,7 +203,7 @@ function liveSample(state: SimulatedHost, at: number): Telemetry {
 
   const gpus = host.spec.gpus.map((gpu, index) => {
     const prior = previous?.gpus[index]
-    const target = paused ? 3 : state.burstSeconds > 0 ? 96 : 18 + state.seed * 2
+    const target = paused ? 3 : host.status === "busy" ? 94 : state.burstSeconds > 0 ? 96 : 18 + state.seed * 2
     const util = clamp((prior?.util_pct ?? target) * 0.82 + target * 0.18 + Math.random() * 12 - 6, 0, 100)
     const temp = clamp((prior?.temp_c ?? 40) * 0.92 + (37 + util * 0.48) * 0.08, 35, 85)
     const powerLimit = gpu.power_limit_w
