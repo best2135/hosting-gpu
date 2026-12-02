@@ -173,7 +173,12 @@ function HistoryMetric({ metric, host, rollups, minutes, now }: { metric: Metric
   )
 }
 
-const SAMPLE_HISTORY = { rollups: [] as TelemetryRollup[], fetchedAt: 0 }
+const SAMPLE_HISTORY = {
+  rollups: [
+    { minute: 0, cpu_util_avg: 0, ram_used_max: 0, gpus: [{ index: 0, util_avg: 0, vram_used_max: 0, temp_max: 0, power_avg: 0 }] },
+  ] satisfies TelemetryRollup[],
+  fetchedAt: 0,
+}
 
 function History({ host }: { host: Host }) {
   const [rangeId, setRangeId] = useState<RangeId>("1h")
@@ -218,13 +223,19 @@ function History({ host }: { host: Host }) {
         </Panel>
       ) : (
         <Skeleton data={historyData} sample={SAMPLE_HISTORY} label="Loading history">
-          {({ rollups, fetchedAt }) => (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {METRICS.map((metric) => (
-                <HistoryMetric key={metric.id} metric={metric} host={host} rollups={rollups} minutes={range.minutes} now={fetchedAt} />
-              ))}
-            </div>
-          )}
+          {({ rollups, fetchedAt }) =>
+            rollups.length === 0 ? (
+              <Panel className="py-10 text-center text-sm text-muted-foreground">
+                Collecting history. The first point appears after a full minute.
+              </Panel>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {METRICS.map((metric) => (
+                  <HistoryMetric key={metric.id} metric={metric} host={host} rollups={rollups} minutes={range.minutes} now={fetchedAt} />
+                ))}
+              </div>
+            )
+          }
         </Skeleton>
       )}
     </Section>
