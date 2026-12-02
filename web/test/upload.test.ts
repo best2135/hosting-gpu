@@ -91,6 +91,8 @@ test("uploads blob when coordinator reports it missing, then creates the job", a
       resolution: null,
       python_script: null,
       encode_video: false,
+      video_fps: null,
+      video_crf: null,
     },
     inputs: [{ rel_path: "shot01.blend", hash: result.hash, size_bytes: file.size }],
     target_hosts: ["host-a"],

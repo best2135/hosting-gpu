@@ -309,6 +309,39 @@ function progressLabel(progress: UploadProgress): { title: string; detail: strin
   }
 }
 
+const VIDEO_FPS_PRESETS = ["24", "30", "60", "120"] as const
+const VIDEO_CRF_PRESETS = [
+  { value: "0", label: "0 · Lossless" },
+  { value: "12", label: "12 · Ultra" },
+  { value: "18", label: "18 · High" },
+  { value: "23", label: "23 · Compact" },
+] as const
+
+function parseVideoFps(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const value = Number(trimmed)
+  return Number.isInteger(value) && value >= 1 && value <= 240 ? value : null
+}
+
+function parseVideoCrf(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const value = Number(trimmed)
+  return Number.isInteger(value) && value >= 0 && value <= 51 ? value : null
+}
+
+function validateVideoOptions(encode: boolean, fpsRaw: string, crfRaw: string): string | null {
+  if (!encode) return null
+  if (parseVideoFps(fpsRaw) === null) {
+    return "MP4 framerate must be a whole number between 1 and 240 fps."
+  }
+  if (parseVideoCrf(crfRaw) === null) {
+    return "MP4 CRF quality must be a whole number between 0 (lossless) and 51."
+  }
+  return null
+}
+
 function ToggleRow({
   id,
   checked,
@@ -345,6 +378,124 @@ function ToggleRow({
         <p className="text-xs text-muted-foreground">{description}</p>
       </div>
     </label>
+  )
+}
+
+function VideoEncodingSection({
+  idPrefix,
+  encode,
+  onEncodeChange,
+  fps,
+  onFpsChange,
+  crf,
+  onCrfChange,
+  disabled,
+}: {
+  idPrefix: string
+  encode: boolean
+  onEncodeChange: (next: boolean) => void
+  fps: string
+  onFpsChange: (next: string) => void
+  crf: string
+  onCrfChange: (next: string) => void
+  disabled?: boolean
+}) {
+  const fpsValid = !encode || parseVideoFps(fps) !== null
+  const crfValid = !encode || parseVideoCrf(crf) !== null
+
+  return (
+    <div className="flex flex-col gap-3">
+      <ToggleRow
+        id={`${idPrefix}-encode-video`}
+        checked={encode}
+        disabled={disabled}
+        onChange={onEncodeChange}
+        title="Encode MP4 video on completion"
+        description="When all frames finish, the coordinator invokes ffmpeg to assemble output.mp4 (H.264 / faststart) while also keeping every rendered frame file."
+      />
+
+      {encode && (
+        <div className="grid grid-cols-1 gap-4 border-l-2 border-brand/30 pl-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor={`${idPrefix}-video-fps`} className="text-xs font-medium text-muted-foreground">
+                Frame rate (FPS)
+              </label>
+              <span className="text-[11px] text-muted-foreground tabular">1–240</span>
+            </div>
+            <ToggleGroup
+              variant="outline"
+              size="sm"
+              spacing={0}
+              value={VIDEO_FPS_PRESETS.includes(fps.trim() as (typeof VIDEO_FPS_PRESETS)[number]) ? [fps.trim()] : []}
+              disabled={disabled}
+              onValueChange={(value: string[]) => {
+                if (value[0]) onFpsChange(value[0])
+              }}
+              aria-label="MP4 framerate presets"
+              className="w-fit"
+            >
+              {VIDEO_FPS_PRESETS.map((preset) => (
+                <ToggleGroupItem key={preset} value={preset} className="px-2.5 tabular">
+                  {preset}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+            <input
+              id={`${idPrefix}-video-fps`}
+              type="number"
+              min={1}
+              max={240}
+              step={1}
+              value={fps}
+              disabled={disabled}
+              aria-invalid={!fpsValid}
+              onChange={(event) => onFpsChange(event.target.value)}
+              className={cn(INPUT_CLASS, "tabular")}
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor={`${idPrefix}-video-crf`} className="text-xs font-medium text-muted-foreground">
+                MP4 quality (CRF)
+              </label>
+              <span className="text-[11px] text-muted-foreground tabular">0 lossless – 51</span>
+            </div>
+            <ToggleGroup
+              variant="outline"
+              size="sm"
+              spacing={0}
+              value={VIDEO_CRF_PRESETS.some((p) => p.value === crf.trim()) ? [crf.trim()] : []}
+              disabled={disabled}
+              onValueChange={(value: string[]) => {
+                if (value[0]) onCrfChange(value[0])
+              }}
+              aria-label="MP4 CRF quality presets"
+              className="flex flex-wrap"
+            >
+              {VIDEO_CRF_PRESETS.map((preset) => (
+                <ToggleGroupItem key={preset.value} value={preset.value} className="px-2.5">
+                  {preset.label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+            <input
+              id={`${idPrefix}-video-crf`}
+              type="number"
+              min={0}
+              max={51}
+              step={1}
+              value={crf}
+              disabled={disabled}
+              aria-invalid={!crfValid}
+              onChange={(event) => onCrfChange(event.target.value)}
+              className={cn(INPUT_CLASS, "tabular")}
+            />
+          </div>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -645,6 +796,8 @@ export function NewJobPage() {
   const [resWidthInput, setResWidthInput] = useState("")
   const [resHeightInput, setResHeightInput] = useState("")
   const [encodeVideo, setEncodeVideo] = useState(false)
+  const [blenderVideoFps, setBlenderVideoFps] = useState("24")
+  const [blenderVideoCrf, setBlenderVideoCrf] = useState("18")
 
   // Command / Script state
   const [script, setScript] = useState(SCRIPT_PRESETS[0].script)
@@ -672,6 +825,9 @@ export function NewJobPage() {
   const [ueVersion, setUeVersion] = useState("")
   const [ueFrames, setUeFrames] = useState("1-120")
   const [ueChunkInput, setUeChunkInput] = useState("10")
+  const [ueEncodeVideo, setUeEncodeVideo] = useState(false)
+  const [ueVideoFps, setUeVideoFps] = useState("24")
+  const [ueVideoCrf, setUeVideoCrf] = useState("18")
 
   // Unity state
   const [unityProjectDir, setUnityProjectDir] = useState(".")
@@ -679,6 +835,7 @@ export function NewJobPage() {
   const [unityBuildTarget, setUnityBuildTarget] = useState("StandaloneLinux64")
   const [unityVersion, setUnityVersion] = useState("")
   const [unityExtraArgs, setUnityExtraArgs] = useState("")
+  const [unityNoGraphics, setUnityNoGraphics] = useState(false)
 
   // Target host selection & submission state
   const [targetMode, setTargetMode] = useState<"any" | "specific">("any")
@@ -860,6 +1017,9 @@ export function NewJobPage() {
       resW >= 1 &&
       resH >= 1)
 
+  const blenderVideoError = validateVideoOptions(encodeVideo, blenderVideoFps, blenderVideoCrf)
+  const ueVideoError = validateVideoOptions(ueEncodeVideo, ueVideoFps, ueVideoCrf)
+
   const unsafeFile = files.find((f) => !isSafeRelPath(f.relPath))
   const nameError = name.trim().length === 0 ? "Enter a job name." : null
 
@@ -881,6 +1041,7 @@ export function NewJobPage() {
     else if (!samplesValid) engineError = "Samples override must be a positive whole number."
     else if (!resolutionValid) engineError = "Enter both width and height as positive integers, or leave both blank."
     else if (!blendFile) engineError = "Select a .blend file."
+    else if (blenderVideoError) engineError = blenderVideoError
   } else if (engine === "command") {
     if (!script.trim()) engineError = "Enter a shell script to execute."
     else if (!commandTasksValid) engineError = "Tasks must be a whole number between 1 and 1000."
@@ -901,6 +1062,7 @@ export function NewJobPage() {
     else if (!ueConfig.trim()) engineError = "Enter a MoviePipelineConfig path."
     else if (!parsedUeFrames.ok) engineError = parsedUeFrames.error
     else if (!ueChunkValid) engineError = "Chunk size must be a whole number of at least 1."
+    else if (ueVideoError) engineError = ueVideoError
   } else if (engine === "unity") {
     const dir = unityProjectDir.trim()
     if (!dir || (dir !== "." && !isSafeRelPath(dir))) {
@@ -974,6 +1136,8 @@ export function NewJobPage() {
           resolution: resBothEmpty ? null : [resW, resH],
           python_script: pythonScript || null,
           encode_video: encodeVideo,
+          video_fps: encodeVideo ? parseVideoFps(blenderVideoFps) : null,
+          video_crf: encodeVideo ? parseVideoCrf(blenderVideoCrf) : null,
         }
       case "command":
         return {
@@ -1007,6 +1171,9 @@ export function NewJobPage() {
           engine_version: ueVersion.trim() || null,
           frames: ueFrames.trim(),
           chunk_size: ueChunk,
+          encode_video: ueEncodeVideo,
+          video_fps: ueEncodeVideo ? parseVideoFps(ueVideoFps) : null,
+          video_crf: ueEncodeVideo ? parseVideoCrf(ueVideoCrf) : null,
         }
       case "unity":
         return {
@@ -1016,6 +1183,7 @@ export function NewJobPage() {
           build_target: unityBuildTarget.trim() || null,
           engine_version: unityVersion.trim() || null,
           extra_args: parseShellArgs(unityExtraArgs),
+          no_graphics: unityNoGraphics,
         }
     }
   }
@@ -1417,13 +1585,15 @@ export function NewJobPage() {
                   </ToggleGroup>
                 </div>
 
-                <ToggleRow
-                  id="encode-video"
-                  checked={encodeVideo}
+                <VideoEncodingSection
+                  idPrefix="blender"
+                  encode={encodeVideo}
+                  onEncodeChange={setEncodeVideo}
+                  fps={blenderVideoFps}
+                  onFpsChange={setBlenderVideoFps}
+                  crf={blenderVideoCrf}
+                  onCrfChange={setBlenderVideoCrf}
                   disabled={busy}
-                  onChange={setEncodeVideo}
-                  title="Encode MP4 video on completion"
-                  description="When all frames finish, the coordinator invokes ffmpeg to assemble output.mp4 (H.264 / faststart) for inline playback."
                 />
               </section>
             </>
@@ -1847,6 +2017,17 @@ export function NewJobPage() {
                     />
                   </div>
                 </div>
+
+                <VideoEncodingSection
+                  idPrefix="ue"
+                  encode={ueEncodeVideo}
+                  onEncodeChange={setUeEncodeVideo}
+                  fps={ueVideoFps}
+                  onFpsChange={setUeVideoFps}
+                  crf={ueVideoCrf}
+                  onCrfChange={setUeVideoCrf}
+                  disabled={busy}
+                />
               </section>
             </>
           )}
@@ -1944,6 +2125,15 @@ export function NewJobPage() {
                     />
                   </div>
                 </div>
+
+                <ToggleRow
+                  id="unity-no-graphics"
+                  checked={unityNoGraphics}
+                  disabled={busy}
+                  onChange={setUnityNoGraphics}
+                  title="Disable GPU (-nographics)"
+                  description="Pass -nographics to skip GPU initialization. Leave off (recommended) so Unity Recorder and GPU lightmap baking run on the worker GPU."
+                />
               </section>
             </>
           )}
@@ -2108,10 +2298,28 @@ export function NewJobPage() {
                   {encodeVideo && (
                     <div className="flex justify-between gap-3">
                       <dt className="text-muted-foreground">Post-process</dt>
-                      <dd className="font-medium">Encode MP4</dd>
+                      <dd className="font-medium tabular">
+                        Encode MP4 ({parseVideoFps(blenderVideoFps) ?? 24} fps · CRF {parseVideoCrf(blenderVideoCrf) ?? 18})
+                      </dd>
                     </div>
                   )}
                 </>
+              )}
+              {engine === "unreal" && ueEncodeVideo && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-muted-foreground">Post-process</dt>
+                  <dd className="font-medium tabular">
+                    Encode MP4 ({parseVideoFps(ueVideoFps) ?? 24} fps · CRF {parseVideoCrf(ueVideoCrf) ?? 18})
+                  </dd>
+                </div>
+              )}
+              {engine === "unity" && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-muted-foreground">Graphics</dt>
+                  <dd className="font-medium">
+                    {unityNoGraphics ? "Disabled (-nographics)" : "GPU enabled"}
+                  </dd>
+                </div>
               )}
               {engine === "container" && (
                 <>

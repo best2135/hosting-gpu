@@ -41,4 +41,28 @@ python_script: string | null,
 /**
  * If true, assemble rendered frames into `output.mp4` via ffmpeg on completion.
  */
-encode_video: boolean, } | { "engine": "container", image: string, command: Array<string>, env: Array<EnvVar>, tasks: number, use_gpu: boolean, min_vram_bytes: number, min_cuda: string | null, whole_host: boolean, } | { "engine": "command", script: string, env: Array<EnvVar>, tasks: number, min_vram_bytes: number, min_cuda: string | null, whole_host: boolean, } | { "engine": "unreal", project_file: string, map: string, sequence: string, config: string, engine_version: string | null, frames: string, chunk_size: number, } | { "engine": "unity", project_dir: string, execute_method: string, build_target: string | null, engine_version: string | null, extra_args: Array<string>, };
+encode_video: boolean, 
+/**
+ * Optional MP4 framerate (1-240). Defaults to 24 when omitted.
+ */
+video_fps: number | null, 
+/**
+ * Optional H.264 CRF quality (0 lossless - 51 worst). Defaults to 18 when omitted.
+ */
+video_crf: number | null, } | { "engine": "container", image: string, command: Array<string>, env: Array<EnvVar>, tasks: number, use_gpu: boolean, min_vram_bytes: number, min_cuda: string | null, whole_host: boolean, } | { "engine": "command", script: string, env: Array<EnvVar>, tasks: number, min_vram_bytes: number, min_cuda: string | null, whole_host: boolean, } | { "engine": "unreal", project_file: string, map: string, sequence: string, config: string, engine_version: string | null, frames: string, chunk_size: number, 
+/**
+ * If true, assemble rendered frames into `output.mp4` via ffmpeg on completion.
+ */
+encode_video: boolean, 
+/**
+ * Optional MP4 framerate (1-240). Defaults to 24 when omitted.
+ */
+video_fps: number | null, 
+/**
+ * Optional H.264 CRF quality (0 lossless - 51 worst). Defaults to 18 when omitted.
+ */
+video_crf: number | null, } | { "engine": "unity", project_dir: string, execute_method: string, build_target: string | null, engine_version: string | null, extra_args: Array<string>, 
+/**
+ * Pass `-nographics` (disables GPU; false by default so GPU lightmaps/renders work).
+ */
+no_graphics: boolean, };

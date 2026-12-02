@@ -37,6 +37,8 @@ pub(crate) fn entry(frames: &str, target_hosts: Vec<HostId>, now: UnixMs) -> Ren
                 resolution: None,
                 python_script: None,
                 encode_video: false,
+                video_fps: None,
+                video_crf: None,
             },
             inputs: vec![InputFile {
                 rel_path: "scene.blend".into(),

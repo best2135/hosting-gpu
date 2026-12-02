@@ -59,6 +59,8 @@ export type SubmitBlendInput = {
   resolution?: [number, number] | null
   pythonScript?: string | null
   encodeVideo?: boolean
+  videoFps?: number | null
+  videoCrf?: number | null
 }
 
 export type SubmitBlendResult = {
@@ -297,6 +299,8 @@ export async function submitBlendJob(
         resolution: input.resolution ?? null,
         python_script: input.pythonScript ?? null,
         encode_video: input.encodeVideo ?? false,
+        video_fps: input.videoFps ?? null,
+        video_crf: input.videoCrf ?? null,
       },
       files: [{ file: input.file, relPath }],
       targetHosts: input.targetHosts,

@@ -159,6 +159,13 @@ class HostingGpuSettings(PropertyGroup):
         description="Assemble finished frames into output.mp4 on the coordinator via ffmpeg",
         default=False,
     )
+    video_crf: IntProperty(
+        name="MP4 Quality (CRF)",
+        description="H.264 CRF quality (0 lossless - 51 worst) when Encode MP4 Video is enabled",
+        default=18,
+        min=0,
+        max=51,
+    )
     last_job_id: StringProperty(
         name="Last Job ID",
         default="",
@@ -231,6 +238,8 @@ class HOSTING_GPU_OT_submit(Operator):
 
             render_engine_override = None if settings.render_engine == "DEFAULT" else settings.render_engine
             samples_override = settings.samples if settings.samples > 0 else None
+            encode_video = bool(settings.encode_video)
+            scene_fps = max(1, min(240, int(round(scene.render.fps / (scene.render.fps_base or 1.0)))))
 
             create_job_payload = {
                 "name": job_name,
@@ -246,7 +255,9 @@ class HOSTING_GPU_OT_submit(Operator):
                     "samples": samples_override,
                     "resolution": None,
                     "python_script": None,
-                    "encode_video": bool(settings.encode_video),
+                    "encode_video": encode_video,
+                    "video_fps": scene_fps if encode_video else None,
+                    "video_crf": int(settings.video_crf) if encode_video else None,
                 },
                 "inputs": [
                     {
@@ -340,6 +351,8 @@ class HOSTING_GPU_PT_farm(Panel):
         col = layout.column(align=True)
         col.prop(settings, "pack_external_data")
         col.prop(settings, "encode_video")
+        if settings.encode_video:
+            col.prop(settings, "video_crf")
 
         layout.separator()
 
