@@ -1,5 +1,6 @@
-//! Agent binaries from `--agent-dir` and the install scripts that fetch them,
-//! so sharing a GPU needs neither the repo nor Rust.
+//! Agent and CLI binaries from `--agent-dir` and the install scripts that
+//! fetch them, so sharing a GPU or adding the MCP server to an AI agent needs
+//! neither the repo nor Rust.
 
 use std::{
     collections::HashMap,
@@ -47,14 +48,37 @@ const TARGETS: &[(&str, AgentOs, AgentArch)] = &[
 
 const INSTALL_SH: &str = include_str!("install/install.sh");
 const INSTALL_PS1: &str = include_str!("install/install.ps1");
+const INSTALL_MCP_SH: &str = include_str!("install/install-mcp.sh");
+const INSTALL_MCP_PS1: &str = include_str!("install/install-mcp.ps1");
+const SKILL: &str = include_str!("../../../skills/hosting-gpu/SKILL.md");
 const SCRIPT_MIME: &str = "text/plain; charset=utf-8";
 
-/// `<dir>/<target>/hosting-gpu-agent[.exe]`, rescanned on every request so a
+/// A program the coordinator hands out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tool {
+    /// `hosting-gpu-agent`, which shares a machine's GPUs.
+    Agent,
+    /// `hosting-gpu`, the CLI and stdio MCP server for submitting work.
+    Cli,
+}
+
+impl Tool {
+    fn binary_name(self, os: AgentOs) -> &'static str {
+        match (self, os) {
+            (Tool::Agent, AgentOs::Windows) => "hosting-gpu-agent.exe",
+            (Tool::Agent, _) => "hosting-gpu-agent",
+            (Tool::Cli, AgentOs::Windows) => "hosting-gpu.exe",
+            (Tool::Cli, _) => "hosting-gpu",
+        }
+    }
+}
+
+/// `<dir>/<target>/<binary>` for each `Tool`, rescanned on every request so a
 /// fresh build shows up without a restart. Hashes are kept until the file changes.
 #[derive(Clone)]
 pub struct AgentDist {
     dir: Arc<PathBuf>,
-    hashes: Arc<Mutex<HashMap<&'static str, (FileStamp, String)>>>,
+    hashes: Arc<Mutex<HashMap<(Tool, &'static str), (FileStamp, String)>>>,
 }
 
 type FileStamp = (u64, Option<SystemTime>);
@@ -68,10 +92,15 @@ struct DistState {
 
 pub fn routes(dist: AgentDist, tailnet: CoordinatorInfo, port: u16) -> Router {
     Router::new()
-        .route("/api/agent/builds", get(builds))
-        .route("/download/agent/{target}", get(download))
+        .route("/api/agent/builds", get(agent_builds))
+        .route("/api/cli/builds", get(cli_builds))
+        .route("/download/agent/{target}", get(download_agent))
+        .route("/download/cli/{target}", get(download_cli))
+        .route("/download/hosting-gpu-skill.md", get(skill))
         .route("/install.sh", get(install_sh))
         .route("/install.ps1", get(install_ps1))
+        .route("/install-mcp.sh", get(install_mcp_sh))
+        .route("/install-mcp.ps1", get(install_mcp_ps1))
         .with_state(DistState {
             dist,
             tailnet: Arc::new(tailnet),
@@ -87,16 +116,13 @@ impl AgentDist {
         }
     }
 
-    fn binary_path(&self, target: &str, os: AgentOs) -> PathBuf {
-        self.dir.join(target).join(binary_name(os))
-    }
-
     async fn open_build(
         &self,
+        tool: Tool,
         target: &str,
         os: AgentOs,
     ) -> io::Result<Option<(File, std::fs::Metadata)>> {
-        let path = self.binary_path(target, os);
+        let path = self.dir.join(target).join(tool.binary_name(os));
         // Check the type before opening so a FIFO in the directory can't block a request.
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_file() => {}
@@ -114,14 +140,14 @@ impl AgentDist {
         }
     }
 
-    async fn builds(&self) -> io::Result<Vec<AgentBuild>> {
+    async fn builds(&self, tool: Tool) -> io::Result<Vec<AgentBuild>> {
         let mut builds = Vec::new();
         for &(target, os, arch) in TARGETS {
-            let Some((file, meta)) = self.open_build(target, os).await? else {
+            let Some((file, meta)) = self.open_build(tool, target, os).await? else {
                 continue;
             };
             let stamp = (meta.len(), meta.modified().ok());
-            let cached = self.hashes.lock().unwrap().get(target).cloned();
+            let cached = self.hashes.lock().unwrap().get(&(tool, target)).cloned();
             let sha256 = match cached {
                 Some((at, sha256)) if at == stamp => sha256,
                 _ => {
@@ -129,7 +155,7 @@ impl AgentDist {
                     self.hashes
                         .lock()
                         .unwrap()
-                        .insert(target, (stamp, sha256.clone()));
+                        .insert((tool, target), (stamp, sha256.clone()));
                     sha256
                 }
             };
@@ -142,13 +168,6 @@ impl AgentDist {
             });
         }
         Ok(builds)
-    }
-}
-
-fn binary_name(os: AgentOs) -> &'static str {
-    match os {
-        AgentOs::Windows => "hosting-gpu-agent.exe",
-        AgentOs::Linux | AgentOs::Macos => "hosting-gpu-agent",
     }
 }
 
@@ -169,45 +188,125 @@ fn internal(e: io::Error) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-async fn builds(State(s): State<DistState>) -> Result<Json<Vec<AgentBuild>>, Response> {
-    Ok(Json(s.dist.builds().await.map_err(internal)?))
+async fn agent_builds(State(s): State<DistState>) -> Result<Json<Vec<AgentBuild>>, Response> {
+    Ok(Json(s.dist.builds(Tool::Agent).await.map_err(internal)?))
 }
 
-async fn download(
+async fn cli_builds(State(s): State<DistState>) -> Result<Json<Vec<AgentBuild>>, Response> {
+    Ok(Json(s.dist.builds(Tool::Cli).await.map_err(internal)?))
+}
+
+async fn download_agent(
     State(s): State<DistState>,
     Path(target): Path<String>,
 ) -> Result<Response, Response> {
-    let missing = || (StatusCode::NOT_FOUND, "no agent build for that target").into_response();
+    download(s, Tool::Agent, &target).await
+}
+
+async fn download_cli(
+    State(s): State<DistState>,
+    Path(target): Path<String>,
+) -> Result<Response, Response> {
+    download(s, Tool::Cli, &target).await
+}
+
+async fn download(s: DistState, tool: Tool, target: &str) -> Result<Response, Response> {
+    let missing = || (StatusCode::NOT_FOUND, "no build for that target").into_response();
     let &(target, os, _) = TARGETS
         .iter()
         .find(|(triple, _, _)| *triple == target)
         .ok_or_else(missing)?;
     let (file, _) = s
         .dist
-        .open_build(target, os)
+        .open_build(tool, target, os)
         .await
         .map_err(internal)?
         .ok_or_else(missing)?;
-    file_response(file, "application/octet-stream", Some(binary_name(os)))
+    file_response(file, "application/octet-stream", Some(tool.binary_name(os)))
         .await
         .map_err(IntoResponse::into_response)
 }
 
+/// The `hosting-gpu` skill that teaches AI agents to use the MCP tools.
+async fn skill() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, SCRIPT_MIME)], SKILL).into_response()
+}
+
 async fn install_sh(State(s): State<DistState>, headers: HeaderMap) -> Result<Response, Response> {
-    script(s, &headers, Script::Sh).await
+    script(s, &headers, Installer::AGENT_SH).await
 }
 
 async fn install_ps1(State(s): State<DistState>, headers: HeaderMap) -> Result<Response, Response> {
-    script(s, &headers, Script::Ps1).await
+    script(s, &headers, Installer::AGENT_PS1).await
 }
 
+async fn install_mcp_sh(
+    State(s): State<DistState>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    script(s, &headers, Installer::MCP_SH).await
+}
+
+async fn install_mcp_ps1(
+    State(s): State<DistState>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    script(s, &headers, Installer::MCP_PS1).await
+}
+
+/// An install script and the binaries whose hashes it carries.
 #[derive(Clone, Copy)]
-enum Script {
-    Sh,
-    Ps1,
+struct Installer {
+    template: &'static str,
+    tool: Tool,
+    windows: bool,
 }
 
-async fn script(s: DistState, headers: &HeaderMap, kind: Script) -> Result<Response, Response> {
+impl Installer {
+    const AGENT_SH: Self = Installer {
+        template: INSTALL_SH,
+        tool: Tool::Agent,
+        windows: false,
+    };
+    const AGENT_PS1: Self = Installer {
+        template: INSTALL_PS1,
+        tool: Tool::Agent,
+        windows: true,
+    };
+    const MCP_SH: Self = Installer {
+        template: INSTALL_MCP_SH,
+        tool: Tool::Cli,
+        windows: false,
+    };
+    const MCP_PS1: Self = Installer {
+        template: INSTALL_MCP_PS1,
+        tool: Tool::Cli,
+        windows: true,
+    };
+
+    /// `case "$target" in` arms that set `sha256`, or entries of a target to
+    /// SHA-256 hashtable, for this script's platforms.
+    fn render(self, base: &BaseUrl, builds: &[AgentBuild]) -> String {
+        let hashes = builds
+            .iter()
+            .filter(|b| (b.os == AgentOs::Windows) == self.windows)
+            .map(|b| match self.windows {
+                true => format!("    '{}' = '{}'\n", b.target, b.sha256),
+                false => format!("    {}) sha256={} ;;\n", b.target, b.sha256),
+            })
+            .collect::<String>();
+        self.template
+            .replace("__BUILDS__", &hashes)
+            .replace("__COORDINATOR_HTTP__", &base.http())
+            .replace("__AGENT_SOCKET__", &base.agent_socket())
+    }
+}
+
+async fn script(
+    s: DistState,
+    headers: &HeaderMap,
+    installer: Installer,
+) -> Result<Response, Response> {
     let base = BaseUrl::for_request(&s.tailnet, s.port, headers).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -215,11 +314,8 @@ async fn script(s: DistState, headers: &HeaderMap, kind: Script) -> Result<Respo
         )
             .into_response()
     })?;
-    let builds = s.dist.builds().await.map_err(internal)?;
-    let text = match kind {
-        Script::Sh => render_sh(&base, &builds),
-        Script::Ps1 => render_ps1(&base, &builds),
-    };
+    let builds = s.dist.builds(installer.tool).await.map_err(internal)?;
+    let text = installer.render(&base, &builds);
     Ok(([(axum::http::header::CONTENT_TYPE, SCRIPT_MIME)], text).into_response())
 }
 
@@ -277,33 +373,6 @@ impl BaseUrl {
         let scheme = if self.secure { "wss" } else { "ws" };
         format!("{scheme}://{}/api/agent", self.authority)
     }
-}
-
-fn render(template: &str, base: &BaseUrl, builds: String) -> String {
-    template
-        .replace("__BUILDS__", &builds)
-        .replace("__COORDINATOR_HTTP__", &base.http())
-        .replace("__AGENT_SOCKET__", &base.agent_socket())
-}
-
-/// Arms of a `case "$target" in` that set `sha256`.
-fn render_sh(base: &BaseUrl, builds: &[AgentBuild]) -> String {
-    let arms = builds
-        .iter()
-        .filter(|b| b.os != AgentOs::Windows)
-        .map(|b| format!("    {}) sha256={} ;;\n", b.target, b.sha256))
-        .collect();
-    render(INSTALL_SH, base, arms)
-}
-
-/// Entries of a target to SHA-256 hashtable.
-fn render_ps1(base: &BaseUrl, builds: &[AgentBuild]) -> String {
-    let entries = builds
-        .iter()
-        .filter(|b| b.os == AgentOs::Windows)
-        .map(|b| format!("    '{}' = '{}'\n", b.target, b.sha256))
-        .collect();
-    render(INSTALL_PS1, base, entries)
 }
 
 #[cfg(test)]
@@ -412,17 +481,94 @@ mod tests {
             build("x86_64-pc-windows-gnu", AgentOs::Windows, "bb"),
         ];
 
-        let sh = render_sh(&base, &builds);
+        let sh = Installer::AGENT_SH.render(&base, &builds);
         assert!(sh.contains("coordinator='http://renderbox.tail1234.ts.net:7420'"));
         assert!(sh.contains("agent_socket='ws://renderbox.tail1234.ts.net:7420/api/agent'"));
         assert!(sh.contains("    x86_64-unknown-linux-gnu) sha256=aa ;;\n"));
         assert!(!sh.contains("bb") && !sh.contains("__"));
 
-        let ps1 = render_ps1(&base, &builds);
+        let ps1 = Installer::AGENT_PS1.render(&base, &builds);
         assert!(ps1.contains("$Coordinator = 'http://renderbox.tail1234.ts.net:7420'"));
         assert!(ps1.contains("$AgentSocket = 'ws://renderbox.tail1234.ts.net:7420/api/agent'"));
         assert!(ps1.contains("    'x86_64-pc-windows-gnu' = 'bb'\n"));
         assert!(!ps1.contains("= 'aa'") && !ps1.contains("__"));
+    }
+
+    #[test]
+    fn mcp_installers_carry_cli_hashes_and_the_coordinator_url() {
+        let base = BaseUrl {
+            secure: false,
+            authority: "renderbox.tail1234.ts.net:7420".into(),
+        };
+        let builds = [
+            build("x86_64-unknown-linux-gnu", AgentOs::Linux, "c1c1"),
+            build("x86_64-pc-windows-gnu", AgentOs::Windows, "d2d2"),
+        ];
+
+        let sh = Installer::MCP_SH.render(&base, &builds);
+        assert!(sh.contains("coordinator='http://renderbox.tail1234.ts.net:7420'"));
+        assert!(sh.contains("    x86_64-unknown-linux-gnu) sha256=c1c1 ;;\n"));
+        assert!(sh.contains("$coordinator/download/cli/$target"));
+        assert!(!sh.contains("d2d2") && !sh.contains("__"));
+
+        let ps1 = Installer::MCP_PS1.render(&base, &builds);
+        assert!(ps1.contains("$Coordinator = 'http://renderbox.tail1234.ts.net:7420'"));
+        assert!(ps1.contains("    'x86_64-pc-windows-gnu' = 'd2d2'\n"));
+        assert!(ps1.contains("$Coordinator/download/cli/$target"));
+        assert!(!ps1.contains("c1c1") && !ps1.contains("__"));
+    }
+
+    #[tokio::test]
+    async fn agent_and_cli_builds_are_listed_and_served_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let linux = dir.path().join("x86_64-unknown-linux-gnu");
+        let windows = dir.path().join("x86_64-pc-windows-gnu");
+        std::fs::create_dir_all(&linux).unwrap();
+        std::fs::create_dir_all(&windows).unwrap();
+        std::fs::write(linux.join("hosting-gpu-agent"), b"agent").unwrap();
+        std::fs::write(linux.join("hosting-gpu"), b"cli").unwrap();
+        std::fs::write(windows.join("hosting-gpu.exe"), b"cli.exe").unwrap();
+        let state = DistState {
+            dist: AgentDist::new(dir.path().into()),
+            tailnet: Arc::default(),
+            port: 7491,
+        };
+
+        let targets = |builds: Vec<AgentBuild>| -> Vec<_> {
+            builds.into_iter().map(|b| (b.target, b.sha256)).collect()
+        };
+        assert_eq!(
+            targets(state.dist.builds(Tool::Agent).await.unwrap()),
+            [(
+                "x86_64-unknown-linux-gnu".to_string(),
+                hex::encode(Sha256::digest(b"agent"))
+            )]
+        );
+        assert_eq!(
+            targets(state.dist.builds(Tool::Cli).await.unwrap()),
+            [
+                (
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    hex::encode(Sha256::digest(b"cli"))
+                ),
+                (
+                    "x86_64-pc-windows-gnu".to_string(),
+                    hex::encode(Sha256::digest(b"cli.exe"))
+                ),
+            ]
+        );
+
+        let cli = download_cli(State(state.clone()), Path("x86_64-pc-windows-gnu".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            cli.headers()["content-disposition"],
+            "attachment; filename*=UTF-8''hosting%2Dgpu%2Eexe"
+        );
+        let body = axum::body::to_bytes(cli.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], b"cli.exe");
+        let missing = download_agent(State(state), Path("x86_64-pc-windows-gnu".into())).await;
+        assert_eq!(missing.unwrap_err().status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -441,7 +587,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("aarch64-apple-darwin/hosting-gpu-agent")).unwrap();
         let dist = AgentDist::new(dir.path().into());
 
-        let builds = dist.builds().await.unwrap();
+        let builds = dist.builds(Tool::Agent).await.unwrap();
         let listed: Vec<_> = builds.iter().map(|b| (b.target.as_str(), b.os)).collect();
         assert_eq!(
             listed,
@@ -455,7 +601,7 @@ mod tests {
         assert_eq!(builds[0].size_bytes, 5);
 
         write("x86_64-unknown-linux-gnu/hosting-gpu-agent", b"linux v2");
-        let rebuilt = dist.builds().await.unwrap();
+        let rebuilt = dist.builds(Tool::Agent).await.unwrap();
         assert_eq!(rebuilt[0].sha256, hex::encode(Sha256::digest(b"linux v2")));
     }
 
@@ -474,7 +620,7 @@ mod tests {
             tailnet: Arc::default(),
             port: 7491,
         };
-        let get = |target: &str| download(State(state.clone()), Path(target.into()));
+        let get = |target: &str| download_agent(State(state.clone()), Path(target.into()));
 
         let ok = get("x86_64-unknown-linux-gnu").await.unwrap();
         assert_eq!(

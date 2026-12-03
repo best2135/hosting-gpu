@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the hosting-gpu agent and copies it to agent-dist/<target>/, where the
-# coordinator serves it to /install.sh and /install.ps1.
+# Builds the hosting-gpu agent and CLI and copies them to agent-dist/<target>/,
+# where the coordinator serves them to /install.sh, /install.ps1,
+# /install-mcp.sh and /install-mcp.ps1.
 #
 #   scripts/build-agent.sh                                  # this machine's target
 #   scripts/build-agent.sh --target x86_64-pc-windows-gnu   # repeatable
@@ -19,7 +20,7 @@ out=${AGENT_DIST:-agent-dist}
 target_dir=${CARGO_TARGET_DIR:-target}
 glibc=2.28
 
-usage() { sed -n '2,12s/^# \{0,1\}//p' "$script"; }
+usage() { sed -n '2,13s/^# \{0,1\}//p' "$script"; }
 fail() {
   echo "error: $*" >&2
   exit 1
@@ -56,24 +57,27 @@ for target in "${targets[@]}"; do
   esac
   if [ -n "$have_zigbuild" ] && { [ "$target" != "$host" ] || [ "$zig_target" != "$target" ]; }; then
     if command -v rustup >/dev/null 2>&1; then rustup target add "$target" >/dev/null; fi
-    cargo zigbuild --release -p hosting-gpu-agent --target "$zig_target"
+    cargo zigbuild --release -p hosting-gpu-agent -p hosting-gpu-cli --target "$zig_target"
     built=$target_dir/$target/release
   elif [ "$target" = "$host" ]; then
     case $target in
       *-linux-gnu) echo "warning: cargo-zigbuild is not installed, so this build needs glibc $(ldd --version | sed -n '1s/.* //p') or newer" >&2 ;;
     esac
-    cargo build --release -p hosting-gpu-agent
+    cargo build --release -p hosting-gpu-agent -p hosting-gpu-cli
     built=$target_dir/release
   else
     fail "building for $target needs cargo-zigbuild: cargo install cargo-zigbuild (and install zig)"
   fi
 
-  exe=hosting-gpu-agent
-  case $target in *-windows-*) exe=hosting-gpu-agent.exe ;; esac
+  suffix=
+  case $target in *-windows-*) suffix=.exe ;; esac
   mkdir -p "$out/$target"
-  # Copy then rename, so a coordinator never serves a half-written file.
-  cp "$built/$exe" "$out/$target/.$exe.tmp"
-  chmod 755 "$out/$target/.$exe.tmp"
-  mv -f "$out/$target/.$exe.tmp" "$out/$target/$exe"
-  echo "$out/$target/$exe"
+  for name in hosting-gpu-agent hosting-gpu; do
+    exe=$name$suffix
+    # Copy then rename, so a coordinator never serves a half-written file.
+    cp "$built/$exe" "$out/$target/.$exe.tmp"
+    chmod 755 "$out/$target/.$exe.tmp"
+    mv -f "$out/$target/.$exe.tmp" "$out/$target/$exe"
+    echo "$out/$target/$exe"
+  done
 done

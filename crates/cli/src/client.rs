@@ -54,7 +54,10 @@ pub fn session_defaults(
 /// explicit argument > `HOSTING_GPU_URL` > `~/.config/hosting-gpu/coordinator-url` > loopback default.
 pub fn resolve_coordinator_url(explicit: Option<&str>) -> String {
     let env_url = std::env::var("HOSTING_GPU_URL").ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // Windows sets USERPROFILE, and only some shells add HOME.
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     resolve_coordinator_url_with(explicit, env_url.as_deref(), home.as_deref())
 }
 
