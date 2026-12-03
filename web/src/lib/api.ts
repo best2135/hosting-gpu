@@ -24,10 +24,15 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await response.json()) as T
 }
 
-/** GETs `url` whenever it changes, or stays loading while it is null. `retry` refetches the same url. */
-export function useJson<T>(url: string | null): { remote: Remote<T>; retry: () => void } {
+/**
+ * GETs `url` whenever it changes, or stays loading while it is null. `retry` refetches the same url and shows loading
+ * meanwhile. `refresh` refetches in the background: the last answer stays until a new one arrives, and good data
+ * survives a failed refresh.
+ */
+export function useJson<T>(url: string | null): { remote: Remote<T>; retry: () => void; refresh: () => void } {
   const [result, setResult] = useState<{ url: string; nonce: number; remote: Remote<T> }>()
   const [nonce, setNonce] = useState(0)
+  const [refreshes, setRefreshes] = useState(0)
 
   useEffect(() => {
     if (url === null) return
@@ -37,15 +42,20 @@ export function useJson<T>(url: string | null): { remote: Remote<T>; retry: () =
       (error: unknown) => {
         if (controller.signal.aborted) return
         const httpStatus = error instanceof HttpError ? error.status : undefined
-        setResult({ url, nonce, remote: { status: "error", message: String(error), httpStatus } })
+        setResult((previous) =>
+          previous?.url === url && previous.nonce === nonce && previous.remote.status === "ok"
+            ? previous
+            : { url, nonce, remote: { status: "error", message: String(error), httpStatus } },
+        )
       },
     )
     return () => controller.abort()
-  }, [url, nonce])
+  }, [url, nonce, refreshes])
 
   const retry = useCallback(() => setNonce((n) => n + 1), [])
+  const refresh = useCallback(() => setRefreshes((n) => n + 1), [])
   const current = result && result.url === url && result.nonce === nonce ? result.remote : undefined
-  return { remote: current ?? { status: "loading" }, retry }
+  return { remote: current ?? { status: "loading" }, retry, refresh }
 }
 
 const PAUSE_ERRORS: Record<number, string> = {

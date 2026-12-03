@@ -65,6 +65,14 @@ export function memberRows(
   return [...ordered.filter((row) => row.isMe), ...ordered.filter((row) => !row.isMe)]
 }
 
+/** Owners of `hosts` that `members` doesn't list yet, sorted, so a page can tell when its member list is behind. */
+export function missingOwners(members: readonly Member[], hosts: Iterable<Host>): UserLogin[] {
+  const known = new Set(members.map((member) => member.login))
+  const missing = new Set<UserLogin>()
+  for (const host of hosts) if (!known.has(host.owner)) missing.add(host.owner)
+  return [...missing].sort()
+}
+
 /** Up to two letters for an avatar: "Maya Chen" → "MC", "you@example" → "Y". */
 export function initials(name: string): string {
   const words = name.split("@")[0].split(/[\s._-]+/).filter(Boolean)

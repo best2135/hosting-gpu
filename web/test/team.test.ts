@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { Host } from "../src/gen/Host.ts"
 import type { Job } from "../src/gen/Job.ts"
 import type { Member } from "../src/gen/Member.ts"
-import { initials, isNewcomer, memberRows } from "../src/lib/team.ts"
+import { initials, isNewcomer, memberRows, missingOwners } from "../src/lib/team.ts"
 import { sampleJob } from "../src/lib/samples.ts"
 import { host } from "./fixtures.ts"
 
@@ -77,4 +77,16 @@ test("a newcomer owns no host and has submitted no job", () => {
   assert.equal(isNewcomer("me@dev", hosts, [job("1", "maya@github", "running")]), true)
   assert.equal(isNewcomer("maya@github", hosts, []), false)
   assert.equal(isNewcomer("me@dev", [], [job("1", "me@dev", "failed")]), false)
+})
+
+test("missingOwners lists each host owner the member list doesn't know yet, once and sorted", () => {
+  const members = [member("you@example", 0), member("maya@github", 0)]
+  const hosts = [
+    ownedHost("a", "you@example", "idle", []),
+    ownedHost("b", "zoe@github", "busy", []),
+    ownedHost("c", "ari@github", "offline", []),
+    ownedHost("d", "zoe@github", "idle", []),
+  ]
+  assert.deepEqual(missingOwners(members, hosts), ["ari@github", "zoe@github"])
+  assert.deepEqual(missingOwners([...members, member("ari@github", 0), member("zoe@github", 0)], hosts), [])
 })

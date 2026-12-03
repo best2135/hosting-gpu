@@ -1,5 +1,5 @@
 import { ArrowRight, Cpu, UsersRound } from "lucide-react"
-import { memo, useMemo } from "react"
+import { memo, useEffect, useMemo } from "react"
 import { Link } from "react-router"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
@@ -13,12 +13,13 @@ import type { Member } from "@/gen/Member"
 import { useJson } from "@/lib/api"
 import { formatAgo } from "@/lib/format"
 import { sampleHost } from "@/lib/samples"
-import { memberRows, type MemberRow } from "@/lib/team"
+import { memberRows, missingOwners, type MemberRow } from "@/lib/team"
 import { gpuSummary } from "@/lib/telemetry"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
 
 const ACTIVE_FOR_MS = 2 * 60_000
+const MEMBERS_REFRESH_MS = 30_000
 
 const DOT: Record<Host["status"], string> = {
   busy: "bg-status-busy",
@@ -148,15 +149,28 @@ function MemberGrid({ rows }: { rows: MemberRow[] }) {
 export function TeamPage() {
   const dashboard = useDashboard()
   const { hosts, jobs, me, retryNow } = dashboard
-  const { remote: members, retry } = useJson<Member[]>("/api/members")
+  const { remote: members, retry, refresh } = useJson<Member[]>("/api/members")
   const myLogin = me.status === "ok" ? me.data.login : null
+  const hostList = useMemo(() => (hosts ? [...hosts.values()].map((entry) => entry.host) : null), [hosts])
   const rows = useMemo(
     () =>
-      members.status === "ok" && hosts
-        ? memberRows(members.data, [...hosts.values()].map((entry) => entry.host), jobs.jobs?.values() ?? [], myLogin)
-        : null,
-    [members, hosts, jobs.jobs, myLogin],
+      members.status === "ok" && hostList ? memberRows(members.data, hostList, jobs.jobs?.values() ?? [], myLogin) : null,
+    [members, hostList, jobs.jobs, myLogin],
   )
+
+  // Someone who joins while this page is open shows up on the next refresh, on focus, or as soon as a host they own appears.
+  useEffect(() => {
+    const timer = setInterval(refresh, MEMBERS_REFRESH_MS)
+    window.addEventListener("focus", refresh)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener("focus", refresh)
+    }
+  }, [refresh])
+  const missing = members.status === "ok" && hostList ? missingOwners(members.data, hostList).join("\n") : ""
+  useEffect(() => {
+    if (missing) refresh()
+  }, [missing, refresh])
   const block = coordinatorBlock(dashboard)
   if (block) return <CoordinatorError block={block} onRetry={retryNow} />
 
