@@ -291,7 +291,7 @@ fn render_sh(base: &BaseUrl, builds: &[AgentBuild]) -> String {
     let arms = builds
         .iter()
         .filter(|b| b.os != AgentOs::Windows)
-        .map(|b| format!("  {}) sha256={} ;;\n", b.target, b.sha256))
+        .map(|b| format!("    {}) sha256={} ;;\n", b.target, b.sha256))
         .collect();
     render(INSTALL_SH, base, arms)
 }
@@ -415,7 +415,7 @@ mod tests {
         let sh = render_sh(&base, &builds);
         assert!(sh.contains("coordinator='http://renderbox.tail1234.ts.net:7420'"));
         assert!(sh.contains("agent_socket='ws://renderbox.tail1234.ts.net:7420/api/agent'"));
-        assert!(sh.contains("  x86_64-unknown-linux-gnu) sha256=aa ;;\n"));
+        assert!(sh.contains("    x86_64-unknown-linux-gnu) sha256=aa ;;\n"));
         assert!(!sh.contains("bb") && !sh.contains("__"));
 
         let ps1 = render_ps1(&base, &builds);

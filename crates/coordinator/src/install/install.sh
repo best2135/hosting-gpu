@@ -5,94 +5,95 @@
 #
 #   curl -fsSL __COORDINATOR_HTTP__/install.sh | sh
 #   curl -fsSL __COORDINATOR_HTTP__/install.sh | sh -s -- --no-service
-set -eu
+main() {
+  set -eu
 
-coordinator='__COORDINATOR_HTTP__'
-agent_socket='__AGENT_SOCKET__'
-service=1
+  coordinator='__COORDINATOR_HTTP__'
+  agent_socket='__AGENT_SOCKET__'
+  service=1
 
-for arg in "$@"; do
-  case $arg in
-    --no-service) service=0 ;;
-    *)
-      echo "unknown option: $arg (the only option is --no-service)" >&2
-      exit 2
-      ;;
+  for arg in "$@"; do
+    case $arg in
+      --no-service) service=0 ;;
+      *)
+        echo "unknown option: $arg (the only option is --no-service)" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  say() { printf '%s\n' "$*"; }
+  fail() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+  }
+
+  case $(uname -s) in
+    Linux) os=linux vendor=unknown-linux-gnu ;;
+    Darwin) os=macos vendor=apple-darwin ;;
+    *) fail "unsupported OS $(uname -s). On Windows, run in PowerShell: irm $coordinator/install.ps1 | iex" ;;
   esac
-done
+  case $(uname -m) in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) fail "unsupported CPU $(uname -m)" ;;
+  esac
+  target=$arch-$vendor
 
-say() { printf '%s\n' "$*"; }
-fail() {
-  printf 'error: %s\n' "$*" >&2
-  exit 1
-}
+  sha256=
+  case $target in
+__BUILDS__    *) ;;
+  esac
+  if [ -z "$sha256" ]; then
+    fail "this coordinator has no agent build for $target.
+  Ask the coordinator's owner to run: scripts/build-agent.sh --target $target
+  Or build it from a hosting-gpu checkout: cargo install --path crates/agent"
+  fi
 
-case $(uname -s) in
-  Linux) os=linux vendor=unknown-linux-gnu ;;
-  Darwin) os=macos vendor=apple-darwin ;;
-  *) fail "unsupported OS $(uname -s). On Windows, run in PowerShell: irm $coordinator/install.ps1 | iex" ;;
-esac
-case $(uname -m) in
-  x86_64 | amd64) arch=x86_64 ;;
-  aarch64 | arm64) arch=aarch64 ;;
-  *) fail "unsupported CPU $(uname -m)" ;;
-esac
-target=$arch-$vendor
+  bin_dir=$HOME/.local/bin
+  bin=$bin_dir/hosting-gpu-agent
+  mkdir -p "$bin_dir"
+  tmp=$(mktemp "$bin_dir/.hosting-gpu-agent.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
 
-sha256=
-case $target in
-__BUILDS__  *) ;;
-esac
-if [ -z "$sha256" ]; then
-  fail "this coordinator has no agent build for $target.
-Ask the coordinator's owner to run: scripts/build-agent.sh --target $target
-Or build it from a hosting-gpu checkout: cargo install --path crates/agent"
-fi
+  url=$coordinator/download/agent/$target
+  say "Downloading $url"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$tmp"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$tmp" "$url"
+  else
+    fail "install curl or wget first"
+  fi
 
-bin_dir=$HOME/.local/bin
-bin=$bin_dir/hosting-gpu-agent
-mkdir -p "$bin_dir"
-tmp=$(mktemp "$bin_dir/.hosting-gpu-agent.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmp" | cut -d' ' -f1)
+  else
+    actual=$(shasum -a 256 "$tmp" | cut -d' ' -f1)
+  fi
+  [ "$actual" = "$sha256" ] ||
+    fail "checksum mismatch for $url (expected $sha256, got $actual). The build may have just changed; run the installer again."
 
-url=$coordinator/download/agent/$target
-say "Downloading $url"
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$url" -o "$tmp"
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO "$tmp" "$url"
-else
-  fail "install curl or wget first"
-fi
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$bin"
+  trap - EXIT
+  say "Installed $bin"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  actual=$(sha256sum "$tmp" | cut -d' ' -f1)
-else
-  actual=$(shasum -a 256 "$tmp" | cut -d' ' -f1)
-fi
-[ "$actual" = "$sha256" ] ||
-  fail "checksum mismatch for $url (expected $sha256, got $actual). The build may have just changed; run the installer again."
+  case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) say "Add $bin_dir to your PATH to run hosting-gpu-agent pause and resume by name." ;;
+  esac
 
-chmod 755 "$tmp"
-mv -f "$tmp" "$bin"
-trap - EXIT
-say "Installed $bin"
+  run_command="\"\$HOME/.local/bin/hosting-gpu-agent\" run --coordinator $agent_socket"
 
-case ":$PATH:" in
-  *":$bin_dir:"*) ;;
-  *) say "Add $bin_dir to your PATH to run hosting-gpu-agent pause and resume by name." ;;
-esac
+  systemd_escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g'; }
+  xml_escape() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 
-run_command='"$HOME/.local/bin/hosting-gpu-agent" run --coordinator '$agent_socket
-
-systemd_escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g'; }
-xml_escape() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
-
-install_systemd() {
-  unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-  unit=$unit_dir/hosting-gpu-agent.service
-  mkdir -p "$unit_dir"
-  cat >"$unit" <<EOF
+  install_systemd() {
+    unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+    unit=$unit_dir/hosting-gpu-agent.service
+    mkdir -p "$unit_dir"
+    cat >"$unit" <<EOF
 [Unit]
 Description=hosting-gpu agent, sharing this machine with $coordinator
 
@@ -105,23 +106,23 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 EOF
-  systemctl --user daemon-reload
-  systemctl --user enable hosting-gpu-agent.service
-  systemctl --user restart hosting-gpu-agent.service
-  say "Started the hosting-gpu-agent user service ($unit)."
-  say "  Logs:   journalctl --user -u hosting-gpu-agent -f"
-  say "  Stop:   systemctl --user disable --now hosting-gpu-agent"
-  if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
-    say "To keep sharing while you're logged out, run: loginctl enable-linger $(id -un)"
-  fi
-}
+    systemctl --user daemon-reload
+    systemctl --user enable hosting-gpu-agent.service
+    systemctl --user restart hosting-gpu-agent.service
+    say "Started the hosting-gpu-agent user service ($unit)."
+    say "  Logs:   journalctl --user -u hosting-gpu-agent -f"
+    say "  Stop:   systemctl --user disable --now hosting-gpu-agent"
+    if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+      say "To keep sharing while you're logged out, run: loginctl enable-linger $(id -un)"
+    fi
+  }
 
-install_launchd() {
-  label=local.hosting-gpu.agent
-  plist=$HOME/Library/LaunchAgents/$label.plist
-  log=$HOME/Library/Logs/hosting-gpu-agent.log
-  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-  cat >"$plist" <<EOF
+  install_launchd() {
+    label=local.hosting-gpu.agent
+    plist=$HOME/Library/LaunchAgents/$label.plist
+    log=$HOME/Library/Logs/hosting-gpu-agent.log
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+    cat >"$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -143,24 +144,33 @@ install_launchd() {
 </dict>
 </plist>
 EOF
-  domain=gui/$(id -u)
-  launchctl bootout "$domain/$label" 2>/dev/null || true
-  launchctl bootstrap "$domain" "$plist"
-  say "Started the $label launch agent ($plist)."
-  say "  Logs:   tail -f $log"
-  say "  Stop:   launchctl bootout $domain/$label"
+    domain=gui/$(id -u)
+    launchctl bootout "$domain/$label" 2>/dev/null || true
+    remaining=10
+    while launchctl print "$domain/$label" >/dev/null 2>&1; do
+      [ "$remaining" -gt 0 ] || fail "timed out waiting for $label to unload"
+      sleep 1
+      remaining=$((remaining - 1))
+    done
+    launchctl bootstrap "$domain" "$plist"
+    say "Started the $label launch agent ($plist)."
+    say "  Logs:   tail -f $log"
+    say "  Stop:   launchctl bootout $domain/$label"
+  }
+
+  if [ "$service" = 0 ]; then
+    say "Start the agent with:"
+    say "  $run_command"
+  elif [ "$os" = linux ] && command -v systemctl >/dev/null 2>&1 &&
+    systemctl --user show-environment >/dev/null 2>&1; then
+    install_systemd
+  elif [ "$os" = macos ] && launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+    install_launchd
+  else
+    say "No user service session here, so start the agent yourself:"
+    say "  $run_command"
+  fi
+  say "This machine shows up at $coordinator within a few seconds of the agent starting."
 }
 
-if [ "$service" = 0 ]; then
-  say "Start the agent with:"
-  say "  $run_command"
-elif [ "$os" = linux ] && command -v systemctl >/dev/null 2>&1 &&
-  systemctl --user show-environment >/dev/null 2>&1; then
-  install_systemd
-elif [ "$os" = macos ]; then
-  install_launchd
-else
-  say "No systemd user session here, so start the agent yourself:"
-  say "  $run_command"
-fi
-say "This machine shows up at $coordinator within a few seconds of the agent starting."
+main "$@"
