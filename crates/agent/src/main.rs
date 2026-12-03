@@ -16,11 +16,11 @@ use crate::{blobs::BlobStore, state::StateDir};
 #[derive(Parser)]
 struct Args {
     /// Where the agent keeps `host_id`, the `paused` flag and task work dirs.
-    /// Defaults to ~/.local/state/hosting-gpu-agent.
+    /// Defaults to ~/.local/state/hosting-gpu-agent, or %LOCALAPPDATA%\hosting-gpu\state on Windows.
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     /// Where the agent caches downloaded input blobs.
-    /// Defaults to ~/.cache/hosting-gpu-agent.
+    /// Defaults to ~/.cache/hosting-gpu-agent, or %LOCALAPPDATA%\hosting-gpu\cache on Windows.
     #[arg(long, global = true)]
     cache_dir: Option<PathBuf>,
     #[command(subcommand)]

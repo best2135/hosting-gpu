@@ -39,8 +39,11 @@ impl BlobStore {
     }
 
     pub fn default_cache_dir() -> anyhow::Result<PathBuf> {
-        let home = std::env::var_os("HOME").context("HOME is not set; pass --cache-dir")?;
-        Ok(PathBuf::from(home).join(".cache/hosting-gpu-agent"))
+        crate::state::user_dir(
+            ".cache/hosting-gpu-agent",
+            r"hosting-gpu\cache",
+            "--cache-dir",
+        )
     }
 
     pub fn cache_dir(&self) -> &Path {

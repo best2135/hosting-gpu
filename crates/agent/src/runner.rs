@@ -1541,7 +1541,7 @@ async fn wait_cancel_beyond_reclaim(
 /// Terminates the workload process group and, for container workloads, forcefully
 /// removes the Docker container so no orphan container lingers after cancel or disconnect.
 async fn cleanup_process(child: &mut Child, label: &str, container_name: Option<&str>) {
-    signal_terminate(child);
+    signal_terminate(child).await;
     if let Some(name) = container_name {
         docker_rm_force(name, DOCKER_RM_TIMEOUT).await;
     }
@@ -1551,7 +1551,7 @@ async fn cleanup_process(child: &mut Child, label: &str, container_name: Option<
     }
 }
 
-fn signal_terminate(child: &mut Child) {
+async fn signal_terminate(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: signaling the process group created by `process_group(0)`.
@@ -1559,8 +1559,18 @@ fn signal_terminate(child: &mut Child) {
             libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
         }
     }
-    #[cfg(not(unix))]
+    // Windows has no SIGTERM, so the whole tree ends at once.
+    #[cfg(windows)]
     {
+        if let Some(pid) = child.id() {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         let _ = child.start_kill();
     }
 }

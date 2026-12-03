@@ -20,8 +20,11 @@ impl StateDir {
     }
 
     pub fn default_path() -> anyhow::Result<PathBuf> {
-        let home = std::env::var_os("HOME").context("HOME is not set; pass --state-dir")?;
-        Ok(PathBuf::from(home).join(".local/state/hosting-gpu-agent"))
+        user_dir(
+            ".local/state/hosting-gpu-agent",
+            r"hosting-gpu\state",
+            "--state-dir",
+        )
     }
 
     /// The id stored in `host_id`, created on first use. Agents that start
@@ -74,6 +77,17 @@ impl StateDir {
         };
         result.with_context(|| format!("updating {}", path.display()))
     }
+}
+
+/// `unix` under `$HOME`, or `windows` under `%LOCALAPPDATA%` on Windows.
+pub fn user_dir(unix: &str, windows: &str, flag: &str) -> anyhow::Result<PathBuf> {
+    let (var, rel) = if cfg!(windows) {
+        ("LOCALAPPDATA", windows)
+    } else {
+        ("HOME", unix)
+    };
+    let base = std::env::var_os(var).with_context(|| format!("{var} is not set; pass {flag}"))?;
+    Ok(PathBuf::from(base).join(rel))
 }
 
 /// A single path component made of `[A-Za-z0-9._-]`. Never empty, `.` or `..`.
