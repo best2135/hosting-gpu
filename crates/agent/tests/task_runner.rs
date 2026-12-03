@@ -860,7 +860,7 @@ async fn telemetry_keeps_arriving_at_1hz_during_a_render() {
     let (_, hello) = coord.recv(Duration::from_secs(10)).await;
     assert!(matches!(hello, AgentMessage::Hello { .. }));
 
-    // 5 frames of 512 samples runs for ~5 seconds on RTX 4070 Ti SUPER.
+    // 15 frames of 512 samples runs for ~5 seconds on RTX 4070 Ti SUPER, denoising on the GPU.
     let assignment = make_assignment(
         "slow.blend",
         vec![InputFile {
@@ -868,7 +868,7 @@ async fn telemetry_keeps_arriving_at_1hz_during_a_render() {
             hash: blend_hash,
             size_bytes: blend_size,
         }],
-        vec![1, 2, 3, 4, 5],
+        (1..=15).collect(),
     );
     let task_id = assignment.task_id;
     coord.send(CoordinatorMessage::AssignTask { assignment });
@@ -894,7 +894,7 @@ async fn telemetry_keeps_arriving_at_1hz_during_a_render() {
                 attempt: 1,
                 outcome: TaskOutcome::Succeeded { outputs },
             } if id == task_id => {
-                assert_eq!(outputs.len(), 5);
+                assert_eq!(outputs.len(), 15);
                 break at;
             }
             AgentMessage::TaskFinished { outcome, .. } => {

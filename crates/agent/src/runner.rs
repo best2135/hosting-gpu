@@ -1773,7 +1773,8 @@ pub fn blender_args(
 }
 
 /// Python expression passed to `--python-expr` to configure Cycles device selection
-/// and optional Phase 3 render overrides.
+/// and optional Phase 3 render overrides. On a GPU it also denoises there and keeps the
+/// scene loaded between frames, since Blender's defaults do both on the CPU while the GPU waits.
 pub fn blender_setup_script(
     device: CyclesDevice,
     render_engine: Option<&str>,
@@ -1819,7 +1820,11 @@ pub fn blender_setup_script(
          \x20   if chosen is None:\n\
          \x20       sys.stderr.write(f'no cycles device available for {{order}}\\n')\n\
          \x20       sys.exit(1)\n\
-         \x20   scene.cycles.device = 'CPU' if chosen == 'CPU' else 'GPU'\n"
+         \x20   scene.cycles.device = 'CPU' if chosen == 'CPU' else 'GPU'\n\
+         \x20   if chosen != 'CPU':\n\
+         \x20       if hasattr(scene.cycles, 'denoising_use_gpu'):\n\
+         \x20           scene.cycles.denoising_use_gpu = True\n\
+         \x20       scene.render.use_persistent_data = True\n"
     ));
 
     if let Some(s) = samples {
@@ -2275,6 +2280,8 @@ mod tests {
         assert!(strings[10].contains("scene.render.resolution_x = 1280"));
         assert!(strings[10].contains("scene.render.resolution_y = 720"));
         assert!(strings[10].contains("scene.render.resolution_percentage = 100"));
+        assert!(strings[10].contains("scene.cycles.denoising_use_gpu = True"));
+        assert!(strings[10].contains("scene.render.use_persistent_data = True"));
         assert_eq!(strings[11], "--python");
         assert_eq!(strings[12], "/work/t1-1/scripts/setup.py");
         assert_eq!(strings[13], "-f");
