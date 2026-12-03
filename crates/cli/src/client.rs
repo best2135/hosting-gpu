@@ -54,17 +54,20 @@ pub fn session_defaults(
 /// explicit argument > `HOSTING_GPU_URL` > `~/.config/hosting-gpu/coordinator-url` > loopback default.
 pub fn resolve_coordinator_url(explicit: Option<&str>) -> String {
     let env_url = std::env::var("HOSTING_GPU_URL").ok();
-    // Windows sets USERPROFILE, and only some shells add HOME.
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    resolve_coordinator_url_with(explicit, env_url.as_deref(), home.as_deref())
+    // Windows sets USERPROFILE, where the PowerShell installer saves the config, and shells
+    // such as Git Bash add a HOME that can point somewhere else.
+    let home_dirs: Vec<PathBuf> = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    resolve_coordinator_url_with(explicit, env_url.as_deref(), &home_dirs)
 }
 
 pub(crate) fn resolve_coordinator_url_with(
     explicit: Option<&str>,
     env_url: Option<&str>,
-    home_dir: Option<&Path>,
+    home_dirs: &[PathBuf],
 ) -> String {
     if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return url.trim_end_matches('/').to_string();
@@ -72,7 +75,7 @@ pub(crate) fn resolve_coordinator_url_with(
     if let Some(url) = env_url.map(str::trim).filter(|s| !s.is_empty()) {
         return url.trim_end_matches('/').to_string();
     }
-    if let Some(home) = home_dir {
+    for home in home_dirs {
         let cfg = home.join(".config/hosting-gpu/coordinator-url");
         if let Ok(contents) = std::fs::read_to_string(cfg)
             && let Some(line) = contents.lines().map(str::trim).find(|s| !s.is_empty())
@@ -653,21 +656,58 @@ mod tests {
             resolve_coordinator_url_with(
                 Some("http://custom:9000/"),
                 Some("http://env:8080"),
-                Some(tmp.path())
+                &[tmp.path().to_path_buf()]
             ),
             "http://custom:9000"
         );
         assert_eq!(
-            resolve_coordinator_url_with(None, Some("http://env:8080/"), Some(tmp.path())),
+            resolve_coordinator_url_with(
+                None,
+                Some("http://env:8080/"),
+                &[tmp.path().to_path_buf()]
+            ),
             "http://env:8080"
         );
         assert_eq!(
-            resolve_coordinator_url_with(None, None, Some(tmp.path())),
+            resolve_coordinator_url_with(None, None, &[tmp.path().to_path_buf()]),
             "http://100.64.0.9:7420"
         );
         assert_eq!(
-            resolve_coordinator_url_with(None, None, None),
+            resolve_coordinator_url_with(None, None, &[]),
             DEFAULT_COORDINATOR_URL
+        );
+    }
+
+    #[test]
+    fn reads_the_coordinator_url_from_home_then_userprofile() {
+        let write_config = |url: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(url) = url {
+                let cfg_dir = dir.path().join(".config/hosting-gpu");
+                std::fs::create_dir_all(&cfg_dir).unwrap();
+                std::fs::write(cfg_dir.join("coordinator-url"), url).unwrap();
+            }
+            dir
+        };
+        let git_bash_home = write_config(None);
+        let user_profile = write_config(Some("http://100.64.0.9:7420\n"));
+        let other_home = write_config(Some("http://100.64.0.1:7420\n"));
+
+        assert_eq!(
+            resolve_coordinator_url_with(
+                None,
+                None,
+                &[git_bash_home.path().into(), user_profile.path().into()]
+            ),
+            "http://100.64.0.9:7420"
+        );
+        assert_eq!(
+            resolve_coordinator_url_with(
+                None,
+                None,
+                &[other_home.path().into(), user_profile.path().into()]
+            ),
+            "http://100.64.0.1:7420"
         );
     }
 
@@ -853,7 +893,10 @@ mod tests {
         };
 
         let out_dir = tempfile::tempdir().unwrap();
-        let saved = client.download_outputs(&detail, out_dir.path()).await.unwrap();
+        let saved = client
+            .download_outputs(&detail, out_dir.path())
+            .await
+            .unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(
             std::fs::read(&saved[0].local_path).unwrap(),
