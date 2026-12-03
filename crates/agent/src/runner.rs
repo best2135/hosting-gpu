@@ -1563,13 +1563,19 @@ async fn signal_terminate(child: &mut Child) {
     #[cfg(windows)]
     {
         if let Some(pid) = child.id() {
-            let _ = Command::new("taskkill")
+            let mut taskkill = Command::new("taskkill");
+            taskkill
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .await;
+                .kill_on_drop(true);
+            if tokio::time::timeout(Duration::from_secs(2), taskkill.status())
+                .await
+                .is_err()
+            {
+                warn!(pid, "taskkill timed out");
+            }
         }
         let _ = child.start_kill();
     }
