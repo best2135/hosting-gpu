@@ -117,7 +117,7 @@ each OS it has a build for. The installer checks the download's SHA-256, then:
   `loginctl enable-linger $USER` to keep sharing while logged out.
 - **macOS:** installs `~/.local/bin/hosting-gpu-agent` and runs it as a launchd agent.
 - **Windows:** installs `%LOCALAPPDATA%\hosting-gpu\hosting-gpu-agent.exe`, adds that folder to the user PATH, and
-  registers a Task Scheduler task that starts the agent at every sign-in.
+  adds a per-user startup entry (no admin rights needed) that starts the agent at every sign-in.
 
 Run the same line again to update. To install the binary without a service, use `sh -s -- --no-service`, then start it
 yourself:

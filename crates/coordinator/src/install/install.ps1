@@ -32,8 +32,7 @@ __BUILDS__    }
     $dir = Join-Path $env:LOCALAPPDATA 'hosting-gpu'
     $exe = Join-Path $dir 'hosting-gpu-agent.exe'
     $log = Join-Path $dir 'agent.log'
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $taskName = "hosting-gpu-agent-$($user.User.Value)"
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
     $url = "$Coordinator/download/agent/$target"
@@ -47,10 +46,9 @@ __BUILDS__    }
     }
 
     # A running agent holds its .exe open, so stop it before replacing it.
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     $running = @(Get-Process -Name 'hosting-gpu-agent' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
     if ($running) {
-        $running | Stop-Process -Force
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
     }
     Move-Item -Force -LiteralPath $download -Destination $exe
@@ -64,24 +62,18 @@ __BUILDS__    }
 
     $quote = { param($s) "'" + ($s -replace "'", "''") + "'" }
     $runCommand = "& $(& $quote $exe) run --coordinator $AgentSocket"
+    # A per-user Run entry needs no elevation, unlike a Task Scheduler logon trigger.
+    $command = "$runCommand *>> $(& $quote $log); exit `$LASTEXITCODE"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $launch = "-NoProfile -WindowStyle Hidden -EncodedCommand $encoded"
     try {
-        $command = "$runCommand *>> $(& $quote $log); exit `$LASTEXITCODE"
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -EncodedCommand $encoded"
-        $me = $user.Name
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
-        $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-            -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
-            -MultipleInstances IgnoreNew
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
-            -Settings $settings -Force | Out-Null
-        Start-ScheduledTask -TaskName $taskName
-        Write-Host "The agent is running and starts at every logon (Task Scheduler: $taskName)."
+        New-ItemProperty -Path $runKey -Name 'hosting-gpu-agent' -Value "powershell.exe $launch" -PropertyType String -Force | Out-Null
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $launch -WindowStyle Hidden
+        Write-Host 'The agent is running and starts at every sign-in.'
         Write-Host "  Log:   Get-Content -Wait '$log'"
-        Write-Host "  Stop:  Unregister-ScheduledTask -TaskName $taskName -Confirm:`$false; Stop-Process -Name hosting-gpu-agent"
+        Write-Host "  Stop:  Remove-ItemProperty -Path '$runKey' -Name hosting-gpu-agent; Stop-Process -Name hosting-gpu-agent"
     } catch {
-        Write-Warning "Couldn't register a logon task: $_"
+        Write-Warning "Couldn't set the agent to start at sign-in: $_"
         Write-Host 'Start the agent yourself with:'
         Write-Host "  $runCommand"
     }
