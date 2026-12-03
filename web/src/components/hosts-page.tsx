@@ -1,14 +1,16 @@
-import { Check, Copy, PlugZap } from "lucide-react"
-import { useMemo, useRef, useState } from "react"
+import { PlugZap } from "lucide-react"
+import { useMemo } from "react"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { ActiveSessionsSection } from "@/components/active-sessions"
 import { CoordinatorError } from "@/components/coordinator-error"
+import { CopyCommand } from "@/components/copy-command"
 import { FleetSummary } from "@/components/fleet-summary"
 import { HostCard } from "@/components/host-card"
-import { Button } from "@/components/ui/button"
+import { WelcomeBanner } from "@/components/team/welcome-banner"
 import { EmptyState, Section } from "@/components/ui/section-card"
 import type { HostStatus } from "@/gen/HostStatus"
+import { agentSocketUrl } from "@/lib/coordinator-url"
 import { fleetStats } from "@/lib/fleet"
 import type { HostEntry } from "@/lib/hosts-store"
 import { activeJobsForHost, activeSessions } from "@/lib/jobs-store"
@@ -52,77 +54,33 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
   )
 }
 
-const COPY_SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘C" : "Ctrl+C"
-
-export function JoinCommand() {
-  const command = `hosting-gpu-agent run --coordinator ws://${location.hostname}:7420/api/agent`
-  const commandRef = useRef<HTMLSpanElement>(null)
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle")
-
-  // The Clipboard API exists only in secure contexts. Over plain HTTP on the tailnet,
-  // select the command so the shortcut copies it.
-  const selectCommand = () => {
-    const node = commandRef.current
-    const selection = window.getSelection()
-    if (!node || !selection) return
-    selection.selectAllChildren(node)
-    setCopyState("manual")
-  }
-  const copy = () => {
-    if (!navigator.clipboard) return selectCommand()
-    navigator.clipboard.writeText(command).then(() => {
-      setCopyState("copied")
-      setTimeout(() => setCopyState("idle"), 1500)
-    }, selectCommand)
-  }
-  return (
-    <div className="flex w-full flex-col gap-1.5">
-      <div className="flex w-full items-start gap-2 rounded-lg bg-terminal py-1.5 pr-1.5 pl-3 text-left text-terminal-foreground ring-1 ring-border">
-        <code className="min-w-0 flex-1 py-1 font-mono text-xs leading-relaxed [overflow-wrap:anywhere] sm:text-sm">
-          <span className="text-terminal-foreground/50 select-none">$ </span>
-          <span ref={commandRef}>{command}</span>
-        </code>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          onClick={copy}
-          aria-label={copyState === "copied" ? "Copied" : "Copy command"}
-          className="text-terminal-foreground/75 hover:bg-white/10 hover:text-terminal-foreground"
-        >
-          {copyState === "copied" ? <Check className="text-status-idle" /> : <Copy />}
-        </Button>
-      </div>
-      <p role="status" className="text-xs text-muted-foreground empty:hidden">
-        {copyState === "manual" && `Press ${COPY_SHORTCUT} to copy`}
-      </p>
-    </div>
-  )
-}
-
 export function HostsPage() {
   const dashboard = useDashboard()
-  const { hosts, retryNow } = dashboard
+  const { hosts, coordinator, retryNow } = dashboard
   const entries = useMemo(() => (hosts ? sortEntries(hosts.values()) : null), [hosts])
   const block = coordinatorBlock(dashboard)
 
   if (block) return <CoordinatorError block={block} onRetry={retryNow} />
 
   return (
-    <Skeleton data={entries} sample={sampleEntries} label="Loading hosts">
-      {(entries) =>
-        entries.length === 0 ? (
-          <EmptyState
-            size="page"
-            tone="brand"
-            icon={<PlugZap />}
-            title="No hosts yet"
-            description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run this once and it shows up here within a second."
-            action={<JoinCommand />}
-          />
-        ) : (
-          <HostGrid entries={entries} />
-        )
-      }
-    </Skeleton>
+    <div className="flex flex-col gap-6">
+      <WelcomeBanner />
+      <Skeleton data={entries} sample={sampleEntries} label="Loading hosts">
+        {(entries) =>
+          entries.length === 0 ? (
+            <EmptyState
+              size="page"
+              tone="brand"
+              icon={<PlugZap />}
+              title="No hosts yet"
+              description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run this once and it shows up here within a second."
+              action={<CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />}
+            />
+          ) : (
+            <HostGrid entries={entries} />
+          )
+        }
+      </Skeleton>
+    </div>
   )
 }

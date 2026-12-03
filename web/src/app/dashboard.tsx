@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, type ReactNode } from "react"
+import type { CoordinatorInfo } from "@/gen/CoordinatorInfo"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { JobId } from "@/gen/JobId"
 import type { Me } from "@/gen/Me"
@@ -15,6 +16,8 @@ const ME_RETRY_MAX_MS = 30_000
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(dashboardReducer, initialDashboardState)
   const { remote: me, retry: retryMe } = useJson<Me>("/api/me")
+  const { remote: coordinatorInfo } = useJson<CoordinatorInfo>("/api/coordinator")
+  const coordinator = coordinatorInfo.status === "ok" ? coordinatorInfo.data : null
   const socket = useRef<EventsSocket | null>(null)
   const taskLogsRef = useRef(state.jobs.taskLogs)
   useEffect(() => {
@@ -104,6 +107,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       ...state,
       silent,
       me,
+      coordinator,
       retryNow: () => {
         socket.current?.retryNow()
         if (me.status === "error") retryMe()
@@ -111,7 +115,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       hydrateJobDetail,
       ensureTaskLog,
     }),
-    [state, silent, me, retryMe, hydrateJobDetail, ensureTaskLog],
+    [state, silent, me, coordinator, retryMe, hydrateJobDetail, ensureTaskLog],
   )
   return <DashboardContext value={value}>{children}</DashboardContext>
 }

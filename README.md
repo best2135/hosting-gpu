@@ -115,6 +115,27 @@ The agent keeps its host ID and pause flag in `~/.local/state/hosting-gpu-agent`
 host. GPU data comes from NVML, so NVIDIA cards report full telemetry. A machine without NVML reports CPU, RAM and
 disks only.
 
+## Invite friends
+
+There are no passwords or accounts to create. Tailscale is the sign-in: the coordinator asks Tailscale who each
+connection belongs to, and that login is the person's identity on the dashboard.
+
+To invite someone, open the Team page and press Invite a friend. It shows the dashboard link and the steps. How you give
+them access in the Tailscale admin console depends on what they will do:
+
+- **Only use GPUs:** share the coordinator's machine with them from Machines. They stay on their own tailnet and see
+  only that one machine.
+- **Also host a GPU:** invite them to your tailnet from Users. Tailscale quarantines a shared machine's users, so the
+  coordinator cannot open connections back to their machine. Their host would take batch jobs, but its interactive
+  sessions (JupyterLab, ComfyUI, vLLM) would fail with 502.
+
+They install Tailscale, sign in with their own account, and open the link. The coordinator records them the first time it sees them, so they appear on the Team page
+with any hosts they add and jobs they run.
+
+A device Tailscale cannot tie to a person sees a "Join the tailnet" screen with the same steps instead of the
+dashboard. First-time visitors get a short welcome page at `/welcome` that shows the agent commands for this
+coordinator and turns green as soon as their machine connects.
+
 ## Develop the dashboard
 
 ```bash

@@ -2,6 +2,13 @@
 
 The contract between `coordinator`, `hosting-gpu-agent` and `web` for render jobs. Wire types are in `crates/protocol/src/lib.rs` and `web/src/gen/`. Identity is the same as phase 1: Tailscale `whois`, with `--dev-user` for loopback.
 
+## People
+
+| Method and path | Body | Response |
+|---|---|---|
+| `GET /api/me` | | `Me`, the caller as Tailscale names them, with `profile_pic_url` when their identity provider has one |
+| `GET /api/members` | | `Member[]`, everyone the coordinator has identified, most recently seen first. A caller is recorded the first time `whois` names them and refreshed at most once a minute |
+
 ## Engines run natively
 
 The agent runs the host's own Blender binary (found on `PATH` or given with `--engine blender=<version>=<path>`). Docker is not used for Blender. It comes back with container jobs for AI work.

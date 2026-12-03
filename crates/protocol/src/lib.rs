@@ -282,6 +282,33 @@ pub struct GpuRollup {
 pub struct Me {
     pub login: UserLogin,
     pub display_name: String,
+    /// The Tailscale account's avatar, when its identity provider has one.
+    #[serde(default)]
+    pub profile_pic_url: Option<String>,
+}
+
+/// `GET /api/members`: a person the coordinator has identified at least once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Member {
+    pub login: UserLogin,
+    pub display_name: String,
+    pub profile_pic_url: Option<String>,
+    #[ts(type = "number")]
+    pub first_seen_ms: UnixMs,
+    #[ts(type = "number")]
+    pub last_seen_ms: UnixMs,
+}
+
+/// `GET /api/coordinator`: how people outside the browser's own tailnet reach
+/// this coordinator. Both are `None` when Tailscale is unavailable or the
+/// coordinator listens on loopback.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CoordinatorInfo {
+    /// Full MagicDNS name, such as `renderbox.tail1234.ts.net`, without the trailing dot.
+    pub dns_name: Option<String>,
+    pub tailscale_ipv4: Option<String>,
 }
 
 #[cfg(test)]

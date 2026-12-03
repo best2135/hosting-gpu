@@ -7,6 +7,7 @@ mod registry;
 mod rollup;
 mod session_proxy;
 mod store;
+mod tailnet;
 
 #[cfg(test)]
 mod phase4_tests;
@@ -16,13 +17,13 @@ use std::{net::SocketAddr, path::PathBuf};
 use anyhow::Context;
 use axum::{Router, middleware};
 use clap::Parser;
-use protocol::UserLogin;
+use protocol::{CoordinatorInfo, UserLogin};
 use tokio::signal::unix::{SignalKind, signal};
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{hub::Hub, identity::Identity, store::Store};
 
@@ -61,18 +62,33 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    let listen = match args.listen {
-        Some(addr) => addr,
-        None => SocketAddr::new(tailscale_ipv4().await?, DEFAULT_PORT),
+    let (listen, tailnet) = match args.listen {
+        Some(addr) if addr.ip().is_loopback() => (addr, CoordinatorInfo::default()),
+        Some(addr) => {
+            let tailnet = tailnet::self_info().await.unwrap_or_else(|e| {
+                warn!("{e:#}; invite links will use the browser's address");
+                CoordinatorInfo::default()
+            });
+            (addr, tailnet)
+        }
+        None => {
+            let tailnet = tailnet::self_info().await?;
+            let ip = tailnet
+                .tailscale_ipv4
+                .as_deref()
+                .context("Tailscale has no IPv4 for this machine; pass --listen")?
+                .parse()?;
+            (SocketAddr::new(ip, DEFAULT_PORT), tailnet)
+        }
     };
 
     let store = Store::open(&args.db).await?;
     let files = files::Files::new(args.data_dir);
+    let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
     let hub = Hub::start(store, files.clone()).await?;
-    let identity = Identity::new(args.dev_user.map(UserLogin));
 
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let mut app = authenticated_routes(hub.clone(), origins, files, identity)?;
+    let mut app = authenticated_routes(hub.clone(), origins, files, tailnet, identity)?;
     if args.web_dir.is_dir() {
         let index = args.web_dir.join("index.html");
         app = app.fallback_service(ServeDir::new(&args.web_dir).fallback(ServeFile::new(index)));
@@ -108,35 +124,14 @@ fn authenticated_routes(
     hub: Hub,
     origins: api::AllowedOrigins,
     files: files::Files,
+    tailnet: CoordinatorInfo,
     identity: Identity,
 ) -> reqwest::Result<Router> {
     Ok(Router::new()
-        .nest("/api", api::routes(hub.clone(), origins, files))
+        .nest("/api", api::routes(hub.clone(), origins, files, tailnet))
         .merge(session_proxy::routes(hub)?)
         .layer(middleware::from_fn_with_state(
             identity,
             identity::require_caller,
         )))
-}
-
-async fn tailscale_ipv4() -> anyhow::Result<std::net::IpAddr> {
-    let out = tokio::process::Command::new("tailscale")
-        .args(["ip", "-4"])
-        .output()
-        .await
-        .context("running `tailscale ip -4`; pass --listen to skip it")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "`tailscale ip -4` failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let text = String::from_utf8(out.stdout)?;
-    let first = text
-        .lines()
-        .next()
-        .context("`tailscale ip -4` printed nothing")?;
-    first
-        .trim()
-        .parse()
-        .with_context(|| format!("parsing tailscale IP {first:?}"))
 }

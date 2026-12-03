@@ -20,8 +20,8 @@ use axum::{
     routing::{get, post, put},
 };
 use protocol::{
-    AgentMessage, BrowserEvent, CreateJob, HostId, Job, JobDetail, JobId, MAX_MESSAGE_BYTES, Me,
-    TaskId, TelemetryRollup,
+    AgentMessage, BrowserEvent, CoordinatorInfo, CreateJob, HostId, Job, JobDetail, JobId,
+    MAX_MESSAGE_BYTES, Me, Member, TaskId, TelemetryRollup,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
@@ -47,11 +47,14 @@ struct ApiState {
     hub: Hub,
     origins: AllowedOrigins,
     files: Files,
+    tailnet: Arc<CoordinatorInfo>,
 }
 
-pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files) -> Router {
+pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files, tailnet: CoordinatorInfo) -> Router {
     Router::new()
+        .route("/coordinator", get(coordinator))
         .route("/me", get(me))
+        .route("/members", get(members))
         .route("/hosts", get(hosts))
         .route("/hosts/{id}/history", get(history))
         .route("/hosts/{id}/pause", post(pause))
@@ -69,11 +72,20 @@ pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files) -> Router {
             hub,
             origins,
             files,
+            tailnet: Arc::new(tailnet),
         })
+}
+
+async fn coordinator(State(tailnet): State<Arc<CoordinatorInfo>>) -> Json<CoordinatorInfo> {
+    Json(CoordinatorInfo::clone(&tailnet))
 }
 
 async fn me(Extension(me): Extension<Me>) -> Json<Me> {
     Json(me)
+}
+
+async fn members(State(hub): State<Hub>) -> Result<Json<Vec<Member>>, Response> {
+    Ok(Json(hub.store.members().await.map_err(internal)?))
 }
 
 async fn hosts(State(hub): State<Hub>) -> impl IntoResponse {
@@ -442,8 +454,13 @@ mod tests {
         let me = Me {
             login: UserLogin("alice@github".into()),
             display_name: "Alice".into(),
+            profile_pic_url: None,
         };
-        let app = Router::new().nest("/api", routes(hub, origins, files).layer(Extension(me)));
+        let tailnet = CoordinatorInfo::default();
+        let app = Router::new().nest(
+            "/api",
+            routes(hub, origins, files, tailnet).layer(Extension(me)),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -493,6 +510,7 @@ mod tests {
             Extension(Me {
                 login: UserLogin("alice".into()),
                 display_name: "Alice".into(),
+                profile_pic_url: None,
             }),
             Json(request),
         )

@@ -4,4 +4,8 @@ import type { UserLogin } from "./UserLogin";
 /**
  * `GET /api/me`.
  */
-export type Me = { login: UserLogin, display_name: string, };
+export type Me = { login: UserLogin, display_name: string, 
+/**
+ * The Tailscale account's avatar, when its identity provider has one.
+ */
+profile_pic_url: string | null, };

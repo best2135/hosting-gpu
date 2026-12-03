@@ -1,4 +1,5 @@
 import { createContext, use } from "react"
+import type { CoordinatorInfo } from "@/gen/CoordinatorInfo"
 import type { HostId } from "@/gen/HostId"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { Me } from "@/gen/Me"
@@ -10,6 +11,8 @@ export type DashboardContextValue = DashboardState & {
   /** Online hosts whose readings are stale. See `silentHosts`. */
   silent: ReadonlySet<HostId>
   me: Remote<Me>
+  /** Null until `/api/coordinator` answers; links then fall back to the browser's own host. */
+  coordinator: CoordinatorInfo | null
   retryNow: () => void
   /** Hydrates a fetched JobDetail into the shared store without regressing newer live events. */
   hydrateJobDetail: (detail: JobDetail) => void
@@ -25,12 +28,16 @@ export function useDashboard(): DashboardContextValue {
   return value
 }
 
-/** Why the dashboard has nothing to show, if the coordinator is the reason. */
-export type CoordinatorBlock = { reason: "unauthorized" } | { reason: "unreachable"; retryAt: number }
+/** The coordinator is unreachable and the dashboard has nothing to show yet. */
+export type CoordinatorBlock = { retryAt: number }
 
-export function coordinatorBlock({ hosts, connection, me }: DashboardContextValue): CoordinatorBlock | null {
+export function coordinatorBlock({ hosts, connection }: DashboardContextValue): CoordinatorBlock | null {
   if (hosts) return null
-  if (me.status === "error" && me.httpStatus === 401) return { reason: "unauthorized" }
-  if (connection.state === "reconnecting") return { reason: "unreachable", retryAt: connection.retryAt }
+  if (connection.state === "reconnecting") return { retryAt: connection.retryAt }
   return null
+}
+
+/** The coordinator answered but Tailscale couldn't name this device's user. */
+export function isUnauthorized(me: Remote<Me>): boolean {
+  return me.status === "error" && me.httpStatus === 401
 }
