@@ -33,7 +33,7 @@ export function ConnectionPill({ connection, stale }: { connection: Connection; 
         <LoaderCircle aria-hidden className="size-3 animate-spin motion-reduce:animate-none" />
       )}
       {warn && <span aria-hidden className="size-1.5 rounded-full bg-status-paused" />}
-      <span className={cn(live && "sr-only sm:not-sr-only")}>
+      <span className="sr-only sm:not-sr-only">
         {stale && "Stale"}
         {stale && connection.state !== "live" && " · "}
         {live && "Live"}
