@@ -1772,9 +1772,12 @@ pub fn blender_args(
     args
 }
 
+const MAX_GPU_DENOISE_PIXELS: u64 = 8192 * 8192;
+
 /// Python expression passed to `--python-expr` to configure Cycles device selection
 /// and optional Phase 3 render overrides. On a GPU it also denoises there and keeps the
 /// scene loaded between frames, since Blender's defaults do both on the CPU while the GPU waits.
+/// Frames above `MAX_GPU_DENOISE_PIXELS` keep Blender's own denoise device.
 pub fn blender_setup_script(
     device: CyclesDevice,
     render_engine: Option<&str>,
@@ -1820,11 +1823,7 @@ pub fn blender_setup_script(
          \x20   if chosen is None:\n\
          \x20       sys.stderr.write(f'no cycles device available for {{order}}\\n')\n\
          \x20       sys.exit(1)\n\
-         \x20   scene.cycles.device = 'CPU' if chosen == 'CPU' else 'GPU'\n\
-         \x20   if chosen != 'CPU':\n\
-         \x20       if hasattr(scene.cycles, 'denoising_use_gpu'):\n\
-         \x20           scene.cycles.denoising_use_gpu = True\n\
-         \x20       scene.render.use_persistent_data = True\n"
+         \x20   scene.cycles.device = 'CPU' if chosen == 'CPU' else 'GPU'\n"
     ));
 
     if let Some(s) = samples {
@@ -1837,6 +1836,16 @@ pub fn blender_setup_script(
              scene.render.resolution_percentage = 100\n"
         ));
     }
+    // GPU denoising breaks very large frames (Blender issue #120686), so it runs only up to
+    // MAX_GPU_DENOISE_PIXELS, measured after the resolution override above.
+    script.push_str(&format!(
+        "if scene.render.engine == 'CYCLES' and scene.cycles.device == 'GPU':\n\
+         \x20   scale = scene.render.resolution_percentage / 100\n\
+         \x20   pixels = scene.render.resolution_x * scale * scene.render.resolution_y * scale\n\
+         \x20   if pixels <= {MAX_GPU_DENOISE_PIXELS} and hasattr(scene.cycles, 'denoising_use_gpu'):\n\
+         \x20       scene.cycles.denoising_use_gpu = True\n\
+         \x20   scene.render.use_persistent_data = True\n"
+    ));
     script.push_str("scene.render.use_overwrite = True\n");
     script
 }
@@ -2286,6 +2295,17 @@ mod tests {
         assert_eq!(strings[12], "/work/t1-1/scripts/setup.py");
         assert_eq!(strings[13], "-f");
         assert_eq!(strings[14], "1,2,3,4");
+    }
+
+    #[test]
+    fn gpu_denoise_is_bounded_by_final_frame_size_after_resolution_override() {
+        let script = blender_setup_script(CyclesDevice::Auto, None, None, Some([15000, 10800]));
+        let resolution = script.find("scene.render.resolution_percentage = 100").unwrap();
+        let guard = script
+            .find("pixels <= 67108864 and hasattr(scene.cycles, 'denoising_use_gpu')")
+            .unwrap();
+        assert!(resolution < guard, "{script}");
+        assert!(script.contains("scene.render.use_persistent_data = True"));
     }
 
     #[test]
