@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     io::Read,
     net::Ipv4Addr,
     path::PathBuf,
@@ -20,7 +21,7 @@ use protocol::{
 use sysinfo::{Disk, Disks, Networks, System};
 use tracing::warn;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_OUTPUT_LIMIT: u64 = 256 * 1024;
 
 pub struct Hardware {
@@ -297,8 +298,8 @@ fn detect_capabilities() -> HostCapabilities {
     })
 }
 
-fn run_command_with_timeout(
-    program: &str,
+pub(crate) fn run_command_with_timeout(
+    program: impl AsRef<OsStr>,
     args: &[&str],
     timeout: Duration,
 ) -> Option<(ExitStatus, String, String)> {
@@ -346,11 +347,18 @@ fn run_command_with_timeout(
                 break None;
             }
         }
-    };
+    }?;
+
+    // A wrapper can exit while a descendant still holds its output pipes open.
+    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
-    let status = status?;
     Some((
         status,
         String::from_utf8_lossy(&stdout).into_owned(),
@@ -450,10 +458,24 @@ Server:
         assert_eq!(parse_tailscale_ipv4(""), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_timeout_kills_hanging_command() {
         let start = Instant::now();
-        let res = run_command_with_timeout("sh", &["-c", "sleep 10"], Duration::from_millis(150));
+        let res = run_command_with_timeout("sleep", &["10"], Duration::from_millis(150));
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_covers_inherited_output_pipes() {
+        let start = Instant::now();
+        let res = run_command_with_timeout(
+            "sh",
+            &["-c", "sleep 3 & exit 0"],
+            Duration::from_millis(150),
+        );
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
     }
