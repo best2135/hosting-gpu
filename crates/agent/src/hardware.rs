@@ -15,8 +15,8 @@ use nvml_wrapper::{
     enum_wrappers::device::{Clock, TemperatureSensor},
 };
 use protocol::{
-    CpuSpec, DiskSpec, Engine, EngineInstall, GpuSpec, GpuTelemetry, GpuVendor, HostCapabilities,
-    HostSpec, Telemetry,
+    CpuSpec, DiskSpec, EngineInstall, GpuSpec, GpuTelemetry, GpuVendor, HostCapabilities, HostSpec,
+    Telemetry,
 };
 use sysinfo::{Disk, Disks, Networks, System};
 use tracing::warn;
@@ -60,7 +60,7 @@ impl Hardware {
         })
     }
 
-    pub fn spec(&mut self, engines: &[EngineInstall]) -> HostSpec {
+    pub fn spec(&mut self, engines: Vec<EngineInstall>) -> HostSpec {
         self.disks.refresh(true);
         let cpus = self.system.cpus();
         HostSpec {
@@ -87,10 +87,7 @@ impl Hardware {
                 })
                 .collect(),
             gpus: self.gpu_specs(),
-            engines: detect_blender()
-                .into_iter()
-                .chain(engines.iter().cloned())
-                .collect(),
+            engines,
             capabilities: detect_capabilities(),
         }
     }
@@ -215,26 +212,6 @@ fn max_cpu_mhz() -> Option<u32> {
     let khz =
         std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").ok()?;
     Some(khz.trim().parse::<u32>().ok()? / 1000)
-}
-
-fn detect_blender() -> Option<EngineInstall> {
-    let path = find_on_path("blender")?;
-    let out = Command::new(&path).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let version = text
-        .lines()
-        .find_map(|l| l.strip_prefix("Blender "))?
-        .split_whitespace()
-        .next()?
-        .to_string();
-    Some(EngineInstall {
-        engine: Engine::Blender,
-        version,
-        path: path.display().to_string(),
-    })
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {

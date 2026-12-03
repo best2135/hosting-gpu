@@ -119,13 +119,16 @@ each OS it has a build for. The installer checks the download's SHA-256, then:
 - **Windows:** installs `%LOCALAPPDATA%\hosting-gpu\hosting-gpu-agent.exe`, adds that folder to the user PATH, and
   adds a per-user startup entry (no admin rights needed) that starts the agent at every sign-in.
 
-Run the same line again to update. To install the binary without a service, use `sh -s -- --no-service`, then start it
-yourself:
+Run the same line again to update. The agent detects Blender, Unreal Engine, and Unity in their standard install
+locations when it connects. On Linux, use `--engine` for Unreal Engine. You can also use `--engine` for custom
+install locations on any platform.
+
+To install the binary without a service, use `sh -s -- --no-service`, then start it yourself:
 
 ```bash
 hosting-gpu-agent run --coordinator ws://<coordinator>:7420/api/agent
 
-# Optional: declare engines that are not on PATH
+# Optional: declare engines in custom locations
 hosting-gpu-agent run --coordinator ws://<coordinator>:7420/api/agent \
   --engine unreal=5.5=/opt/UnrealEngine --engine unity=6000.0.1f1=/opt/Unity
 

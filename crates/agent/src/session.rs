@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     blobs::BlobStore,
+    engines,
     hardware::Hardware,
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
     state::StateDir,
@@ -209,6 +210,8 @@ async fn connect(
     backoff: &mut Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
+    // Discovery can run several version probes before the coordinator's hello timer starts.
+    let installs = engines::detect(engines);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -218,9 +221,9 @@ async fn connect(
     )
     .await
     .context("timed out connecting")??;
-    let spec = hardware.spec(engines);
+    let spec = hardware.spec(installs);
     let runner_env = RunnerEnv {
-        engines: ordered_engines(&spec.engines, engines),
+        engines: spec.engines.clone(),
         gpu_count: spec.gpus.len(),
         capabilities: spec.capabilities.clone(),
         reclaim_grace: runner::DEFAULT_RECLAIM_GRACE,
@@ -476,19 +479,6 @@ async fn shutdown_tasks(active: &mut ActiveTasks) {
     for (_, task) in active.drain() {
         let _ = task.handle.await;
     }
-}
-
-fn ordered_engines(
-    spec_engines: &[EngineInstall],
-    cli_engines: &[EngineInstall],
-) -> Vec<EngineInstall> {
-    let mut out = cli_engines.to_vec();
-    for engine in spec_engines {
-        if !out.contains(engine) {
-            out.push(engine.clone());
-        }
-    }
-    out
 }
 
 type Socket =

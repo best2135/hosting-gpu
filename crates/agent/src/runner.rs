@@ -467,7 +467,7 @@ fn prepare_run(
                 !assignment.inputs.is_empty(),
             )
             .map_err(|e| format!("invalid project_file path: {e:#}"))?;
-            let program = resolve_unreal_executable(Path::new(&install.path));
+            let program = crate::engines::executable(Engine::Unreal, Path::new(&install.path));
             let args = unreal_args(&project_path, work_dir, map, sequence, config, frames);
 
             let mut envs = vec![
@@ -524,7 +524,7 @@ fn prepare_run(
 
             let project_path = resolve_unity_project_path(work_dir, project_dir)
                 .map_err(|e| format!("invalid project_dir path: {e:#}"))?;
-            let program = resolve_unity_executable(Path::new(&install.path));
+            let program = crate::engines::executable(Engine::Unity, Path::new(&install.path));
             let args = unity_args(
                 &project_path,
                 execute_method,
@@ -1004,41 +1004,11 @@ fn resolve_unreal_project_path(
     Ok(work_dir.join(validate_rel_path(project_file)?))
 }
 
-fn resolve_unreal_executable(install_path: &Path) -> PathBuf {
-    if install_path.is_dir() {
-        let nested = install_path.join("Engine/Binaries/Linux/UnrealEditor-Cmd");
-        if nested.is_file() {
-            return nested;
-        }
-        let direct = install_path.join("UnrealEditor-Cmd");
-        if direct.is_file() {
-            return direct;
-        }
-        return nested;
-    }
-    install_path.to_path_buf()
-}
-
 fn resolve_unity_project_path(work_dir: &Path, project_dir: &str) -> anyhow::Result<PathBuf> {
     if project_dir == "." {
         return Ok(work_dir.to_path_buf());
     }
     Ok(work_dir.join(validate_rel_path(project_dir)?))
-}
-
-fn resolve_unity_executable(install_path: &Path) -> PathBuf {
-    if install_path.is_dir() {
-        let nested = install_path.join("Editor/Unity");
-        if nested.is_file() {
-            return nested;
-        }
-        let direct = install_path.join("Unity");
-        if direct.is_file() {
-            return direct;
-        }
-        return nested;
-    }
-    install_path.to_path_buf()
 }
 
 fn outcome_for_cancel(reason: CancelReason) -> Option<TaskOutcome> {
