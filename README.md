@@ -15,7 +15,7 @@
 
   <p>
     <a href="#run-it-locally">Run locally</a> ·
-    <a href="#add-a-host">Add a host</a> ·
+    <a href="#share-a-gpu">Share a GPU</a> ·
     <a href="#develop-the-dashboard">Dashboard dev</a> ·
     <a href="#check-a-change">Checks</a> ·
     <a href="#documentation">Docs</a>
@@ -93,13 +93,36 @@ cargo run -p coordinator -- --listen 127.0.0.1:7420 --dev-user you@example
 cargo run -p hosting-gpu-agent -- run --coordinator ws://127.0.0.1:7420/api/agent
 ```
 
-## Add a host
+## Share a GPU
 
-A friend joins from a machine signed in to the tailnet as themselves. Do not tag host machines. Tailscale reports
-every tagged device under one shared identity, so the coordinator refuses tagged devices.
+A friend shares a machine by running one line on it. The coordinator serves the installer and the agent, so they need
+neither this repo nor Rust. The machine must be signed in to the tailnet as the friend: invite them to your tailnet
+rather than sharing the coordinator's machine with them (see [Invite friends](#invite-friends)), and don't tag it.
+Tailscale reports every tagged device under one shared identity, so the coordinator refuses tagged devices.
 
 ```bash
-cargo install --path crates/agent
+# Linux and macOS
+curl -fsSL http://<coordinator>:7420/install.sh | sh
+```
+
+```powershell
+# Windows, in PowerShell
+irm http://<coordinator>:7420/install.ps1 | iex
+```
+
+The dashboard's welcome page and empty Hosts page show these lines with the coordinator's address filled in, on a tab for
+each OS it has a build for. The installer checks the download's SHA-256, then:
+
+- **Linux:** installs `~/.local/bin/hosting-gpu-agent` and runs it as a systemd user service. Run
+  `loginctl enable-linger $USER` to keep sharing while logged out.
+- **macOS:** installs `~/.local/bin/hosting-gpu-agent` and runs it as a launchd agent.
+- **Windows:** installs `%LOCALAPPDATA%\hosting-gpu\hosting-gpu-agent.exe`, adds that folder to the user PATH, and
+  registers a Task Scheduler task that starts the agent at every sign-in.
+
+Run the same line again to update. To install the binary without a service, use `sh -s -- --no-service`, then start it
+yourself:
+
+```bash
 hosting-gpu-agent run --coordinator ws://<coordinator>:7420/api/agent
 
 # Optional: declare engines that are not on PATH
@@ -111,9 +134,25 @@ hosting-gpu-agent pause
 hosting-gpu-agent resume
 ```
 
-The agent keeps its host ID and pause flag in `~/.local/state/hosting-gpu-agent`, so a restart rejoins as the same
-host. GPU data comes from NVML, so NVIDIA cards report full telemetry. A machine without NVML reports CPU, RAM and
-disks only.
+The agent keeps its host ID and pause flag in `~/.local/state/hosting-gpu-agent` (`%LOCALAPPDATA%\hosting-gpu\state` on
+Windows), so a restart rejoins as the same host. GPU data comes from NVML, so NVIDIA cards report full telemetry. A
+machine without NVML, such as a Mac, reports CPU, RAM and disks only. Anyone with a checkout and Rust can still build
+the agent with `cargo install --path crates/agent`.
+
+### Offer agent builds from the coordinator
+
+The coordinator serves agents from `--agent-dir` (default `./agent-dist`), laid out as
+`<target-triple>/hosting-gpu-agent[.exe]`. It lists them at `/api/agent/builds` and picks up new files without a
+restart. Fill it in one of these ways:
+
+- **Build locally:** `scripts/build-agent.sh` builds for this machine. Add `--target <triple>` (repeatable) for others,
+  such as `x86_64-pc-windows-gnu`. With [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and zig
+  installed, cross targets work, and Linux builds link against glibc 2.28 so they run on older distros. macOS targets
+  need the macOS SDK, so build those on a Mac or in CI.
+- **Build in CI:** the `agent builds` workflow builds Linux, Windows and macOS agents on pull requests that touch the
+  agent, on manual runs, and on `agent-v*` tags, which also publish a GitHub release.
+- **Fetch from CI:** `scripts/fetch-agent-builds.sh` copies the newest `agent-v*` release into `agent-dist/`. Pass
+  `--tag <tag>` for another release or `--run <run-id>` for a workflow run's artifacts. It needs `gh`.
 
 ## Invite friends
 
@@ -133,7 +172,7 @@ They install Tailscale, sign in with their own account, and open the link. The c
 with any hosts they add and jobs they run.
 
 A device Tailscale cannot tie to a person sees a "Join the tailnet" screen with the same steps instead of the
-dashboard. First-time visitors get a short welcome page at `/welcome` that shows the agent commands for this
+dashboard. First-time visitors get a short welcome page at `/welcome` that shows the agent installer for this
 coordinator and turns green as soon as their machine connects.
 
 ## Develop the dashboard
