@@ -589,6 +589,11 @@ fn is_unity_version(name: &str) -> bool {
     let Some((numeric, build)) = name.split_once(['a', 'b', 'f', 'p']) else {
         return false;
     };
+    // China editions add a suffix such as "2022.3.60f1c1".
+    let build = match build.split_once('c') {
+        Some((build, china)) if digits(china) => build,
+        _ => build,
+    };
     digits(build) && numeric.split('.').count() == 3 && numeric.split('.').all(digits)
 }
 
@@ -598,15 +603,11 @@ fn unity_bundle_version(exe: &Path) -> Option<String> {
         .find(|dir| dir.file_name().is_some_and(|name| name == "Unity.app"))?;
     let plist = plist::Value::from_file(bundle.join("Contents").join("Info.plist")).ok()?;
     let info = plist.as_dictionary()?;
-    let mut versions = ["CFBundleVersion", "CFBundleShortVersionString"]
+    ["CFBundleVersion", "CFBundleShortVersionString"]
         .into_iter()
         .filter_map(|key| info.get(key)?.as_string())
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    versions
-        .clone()
         .find(|value| is_unity_version(value))
-        .or_else(|| versions.next())
         .map(str::to_owned)
 }
 
@@ -782,6 +783,11 @@ mod tests {
         let fixture = Fixture::new();
         let unity = unity_editor(&fixture, "01.Tools/2.0tb");
         assert_eq!(editor_version(Engine::Unity, &unity), None);
+        let unity = unity_editor(&fixture, "2022.3.60f1c1");
+        assert_eq!(
+            editor_version(Engine::Unity, &unity).as_deref(),
+            Some("2022.3.60f1c1")
+        );
         let unity = unity_editor(&fixture, "6000.0.1f1/Share/2022.3.60p2");
         assert_eq!(
             editor_version(Engine::Unity, &unity).as_deref(),
@@ -809,13 +815,20 @@ mod tests {
             "CFBundleVersion".into(),
             plist::Value::String("6000.2.15f2".into()),
         );
-        plist::Value::Dictionary(info)
+        plist::Value::Dictionary(info.clone())
             .to_file_xml(&plist_path)
             .unwrap();
         assert_eq!(
             editor_version(Engine::Unity, &unity).as_deref(),
             Some("6000.2.15f2")
         );
+
+        // A bundle with no Unity-looking version falls through rather than reporting "7".
+        info.insert("CFBundleVersion".into(), plist::Value::String("7".into()));
+        plist::Value::Dictionary(info)
+            .to_file_xml(&plist_path)
+            .unwrap();
+        assert_ne!(editor_version(Engine::Unity, &unity).as_deref(), Some("7"));
     }
 
     #[test]
