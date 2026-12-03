@@ -13,7 +13,7 @@ mod tailnet;
 #[cfg(test)]
 mod phase4_tests;
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use axum::{Router, middleware};
@@ -58,8 +58,15 @@ struct Args {
     agent_dir: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Blocking filesystem work can outlive the server and the registry.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -128,7 +135,9 @@ async fn main() -> anyhow::Result<()> {
         _ = hub.stopped() => anyhow::bail!("registry stopped unexpectedly"),
     }
     anyhow::ensure!(
-        hub.shutdown().await,
+        tokio::time::timeout(Duration::from_secs(3), hub.shutdown())
+            .await
+            .context("timed out persisting coordinator state on shutdown")?,
         "could not persist coordinator state on shutdown"
     );
     info!("coordinator state written");
