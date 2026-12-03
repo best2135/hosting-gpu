@@ -6,6 +6,7 @@ import path from "node:path"
 import { parseArgs } from "node:util"
 import { deflateSync } from "node:zlib"
 import { WebSocket, WebSocketServer } from "ws"
+import type { AgentBuild } from "../src/gen/AgentBuild.ts"
 import type { Artifact } from "../src/gen/Artifact.ts"
 import type { BlobHash } from "../src/gen/BlobHash.ts"
 import type { BlobList } from "../src/gen/BlobList.ts"
@@ -60,6 +61,8 @@ const { values: options } = parseArgs({
     "web-dir": { type: "string" },
     /** Answer every /api route with 401, as the real coordinator does for a caller Tailscale can't name. */
     anonymous: { type: "boolean" },
+    /** Which OSes have an agent build, comma-separated, or "none" to show the build-from-source fallback. */
+    "agent-builds": { type: "string", default: "linux,macos,windows" },
   },
 })
 
@@ -78,6 +81,15 @@ const seedJobs = options.jobs !== "empty" && hostCount > 0
 const login = options.login
 const loginName = login.split("@")[0] || login
 const coordinatorInfo: CoordinatorInfo = { dns_name: "renderbox.tail4f2a9c.ts.net", tailscale_ipv4: "100.101.12.7" }
+const agentBuilds: AgentBuild[] = (
+  [
+    { target: "x86_64-unknown-linux-gnu", os: "linux", arch: "x86_64", size_bytes: 6_810_264 },
+    { target: "aarch64-apple-darwin", os: "macos", arch: "aarch64", size_bytes: 7_402_112 },
+    { target: "x86_64-pc-windows-msvc", os: "windows", arch: "x86_64", size_bytes: 8_115_200 },
+  ] satisfies Omit<AgentBuild, "sha256">[]
+)
+  .filter((build) => options["agent-builds"].split(",").includes(build.os))
+  .map((build) => ({ ...build, sha256: createHash("sha256").update(build.target).digest("hex") }))
 const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1), profile_pic_url: null }
 
 type GpuModel = Omit<GpuSpec, "index" | "uuid">
@@ -2075,6 +2087,10 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === "GET" && pathname === "/api/coordinator") return json(response, 200, coordinatorInfo)
+  if (request.method === "GET" && pathname === "/api/agent/builds") return json(response, 200, agentBuilds)
+  if (request.method === "GET" && (pathname === "/install.sh" || pathname === "/install.ps1")) {
+    return text(response, 200, `# Stub ${pathname.slice(1)} from the fake coordinator; the real one installs the agent.\n`)
+  }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())

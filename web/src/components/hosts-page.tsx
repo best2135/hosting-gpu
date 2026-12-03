@@ -4,13 +4,12 @@ import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { ActiveSessionsSection } from "@/components/active-sessions"
 import { CoordinatorError } from "@/components/coordinator-error"
-import { CopyCommand } from "@/components/copy-command"
 import { FleetSummary } from "@/components/fleet-summary"
 import { HostCard } from "@/components/host-card"
+import { AgentInstall } from "@/components/team/agent-install"
 import { WelcomeBanner } from "@/components/team/welcome-banner"
 import { EmptyState, Section } from "@/components/ui/section-card"
 import type { HostStatus } from "@/gen/HostStatus"
-import { agentSocketUrl } from "@/lib/coordinator-url"
 import { fleetStats } from "@/lib/fleet"
 import type { HostEntry } from "@/lib/hosts-store"
 import { activeJobsForHost, activeSessions } from "@/lib/jobs-store"
@@ -56,7 +55,7 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
 
 export function HostsPage() {
   const dashboard = useDashboard()
-  const { hosts, coordinator, retryNow } = dashboard
+  const { hosts, retryNow } = dashboard
   const entries = useMemo(() => (hosts ? sortEntries(hosts.values()) : null), [hosts])
   const block = coordinatorBlock(dashboard)
 
@@ -73,8 +72,8 @@ export function HostsPage() {
               tone="brand"
               icon={<PlugZap />}
               title="No hosts yet"
-              description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run this once and it shows up here within a second."
-              action={<CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />}
+              description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run the installer once. It shows up here within seconds and comes back after every reboot."
+              action={<AgentInstall className="w-full" />}
             />
           ) : (
             <HostGrid entries={entries} />
