@@ -21,22 +21,6 @@ use crate::{
 /// waiting on this one probe rather than a whole startup scan.
 const ADD_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-const UNREAL_BINARY: &str = if cfg!(target_os = "windows") {
-    "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
-} else if cfg!(target_os = "macos") {
-    "Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor"
-} else {
-    "Engine/Binaries/Linux/UnrealEditor-Cmd"
-};
-
-const UNITY_BINARY: &str = if cfg!(target_os = "windows") {
-    "Editor/Unity.exe"
-} else if cfg!(target_os = "macos") {
-    "Unity.app/Contents/MacOS/Unity"
-} else {
-    "Editor/Unity"
-};
-
 /// Engines in standard install locations and Blender on `PATH`.
 pub(crate) fn detect() -> Vec<EngineInstall> {
     let (standard_blender, editors) = standard_installs();
@@ -61,51 +45,59 @@ fn standard_installs() -> (Vec<PathBuf>, Vec<EngineInstall>) {
                         .into_iter()
                         .map(|dir| dir.join("blender.exe")),
                 );
-                editors.extend(unreal_installs(&root.join("Epic Games"), UNREAL_BINARY));
-                editors.extend(unity_installs(&root.join("Unity/Hub/Editor"), UNITY_BINARY));
+                editors.extend(unreal_installs(&root.join("Epic Games"), "windows"));
+                editors.extend(unity_installs(
+                    &root.join("Unity").join("Hub").join("Editor"),
+                ));
             }
             if let Some(root) = env::var_os("ProgramFiles(x86)").map(PathBuf::from) {
-                blender.push(root.join("Steam/steamapps/common/Blender/blender.exe"));
+                blender.push(
+                    root.join("Steam")
+                        .join("steamapps")
+                        .join("common")
+                        .join("Blender")
+                        .join("blender.exe"),
+                );
             }
             if let Some(root) = env::var_os("ProgramData").map(PathBuf::from)
-                && let Ok(contents) =
-                    fs::read_to_string(root.join("Epic/UnrealEngineLauncher/LauncherInstalled.dat"))
+                && let Ok(contents) = fs::read_to_string(
+                    root.join("Epic")
+                        .join("UnrealEngineLauncher")
+                        .join("LauncherInstalled.dat"),
+                )
             {
                 editors.extend(
                     launcher_entries(&contents)
                         .into_iter()
-                        .filter_map(|(dir, app)| {
-                            unreal_install(&dir, UNREAL_BINARY, app.as_deref())
-                        }),
+                        .filter_map(|(dir, app)| unreal_install(&dir, "windows", app.as_deref())),
                 );
             }
             if let Some(root) = env::var_os("APPDATA").map(PathBuf::from)
                 && let Ok(contents) =
-                    fs::read_to_string(root.join("UnityHub/secondaryInstallPath.json"))
+                    fs::read_to_string(root.join("UnityHub").join("secondaryInstallPath.json"))
                 && let Some(dir) = unity_hub_path(&contents)
             {
-                editors.extend(unity_installs(&dir, UNITY_BINARY));
+                editors.extend(unity_installs(&dir));
             }
         }
         "macos" => {
-            let bundle = "Applications/Blender.app/Contents/MacOS/Blender";
-            blender.push(Path::new("/").join(bundle));
+            let bundle = Path::new("Applications").join("Blender.app");
+            blender.push(bundle_binary(&Path::new("/").join(&bundle), "Blender"));
             if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-                blender.push(home.join(bundle));
+                blender.push(bundle_binary(&home.join(&bundle), "Blender"));
             }
             editors.extend(unreal_installs(
                 Path::new("/Users/Shared/Epic Games"),
-                UNREAL_BINARY,
+                "macos",
             ));
-            editors.extend(unity_installs(
-                Path::new("/Applications/Unity/Hub/Editor"),
-                UNITY_BINARY,
-            ));
+            editors.extend(unity_installs(Path::new("/Applications/Unity/Hub/Editor")));
         }
         "linux" => {
             blender.push(PathBuf::from("/snap/bin/blender"));
             if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-                editors.extend(unity_installs(&home.join("Unity/Hub/Editor"), UNITY_BINARY));
+                editors.extend(unity_installs(
+                    &home.join("Unity").join("Hub").join("Editor"),
+                ));
             }
         }
         _ => {}
@@ -157,7 +149,10 @@ fn build_version(contents: &str) -> Option<String> {
     let json = parse_json(contents)?;
     let major = json["MajorVersion"].as_u64()?;
     let minor = json["MinorVersion"].as_u64()?;
-    Some(format!("{major}.{minor}"))
+    Some(match json["PatchVersion"].as_u64() {
+        Some(patch) => format!("{major}.{minor}.{patch}"),
+        None => format!("{major}.{minor}"),
+    })
 }
 
 fn major_minor(version: &str) -> Option<String> {
@@ -167,18 +162,9 @@ fn major_minor(version: &str) -> Option<String> {
     Some(format!("{major}.{minor}"))
 }
 
-fn unreal_install(
-    root: &Path,
-    binary: &str,
-    launcher_version: Option<&str>,
-) -> Option<EngineInstall> {
-    let path = root.join(binary);
-    if !path.is_file() {
-        return None;
-    }
-    let version = fs::read_to_string(root.join("Engine/Build/Build.version"))
-        .ok()
-        .and_then(|contents| build_version(&contents))
+fn unreal_install(root: &Path, os: &str, launcher_version: Option<&str>) -> Option<EngineInstall> {
+    let path = executable_path(Engine::Unreal, root, os)?;
+    let version = unreal_build_version(root)
         .or_else(|| major_minor(root.file_name()?.to_str()?.strip_prefix("UE_")?))
         .or_else(|| launcher_version.map(str::to_owned))?;
     Some(EngineInstall {
@@ -189,21 +175,24 @@ fn unreal_install(
     })
 }
 
-fn unreal_installs(root: &Path, binary: &str) -> impl Iterator<Item = EngineInstall> {
-    child_dirs(root, "UE_")
-        .into_iter()
-        .filter_map(move |dir| unreal_install(&dir, binary, None))
+fn unreal_build_version(root: &Path) -> Option<String> {
+    let contents =
+        fs::read_to_string(root.join("Engine").join("Build").join("Build.version")).ok()?;
+    build_version(&contents)
 }
 
-fn unity_installs(root: &Path, binary: &str) -> impl Iterator<Item = EngineInstall> {
-    child_dirs(root, "").into_iter().filter_map(move |dir| {
-        let path = dir.join(binary);
-        if !path.is_file() {
-            return None;
-        }
+fn unreal_installs<'a>(root: &Path, os: &'a str) -> impl Iterator<Item = EngineInstall> + 'a {
+    child_dirs(root, "UE_")
+        .into_iter()
+        .filter_map(move |dir| unreal_install(&dir, os, None))
+}
+
+fn unity_installs(root: &Path) -> impl Iterator<Item = EngineInstall> {
+    child_dirs(root, "").into_iter().filter_map(|dir| {
+        let path = executable_path(Engine::Unity, &dir, env::consts::OS)?;
         Some(EngineInstall {
             engine: Engine::Unity,
-            version: dir.file_name()?.to_str()?.into(),
+            version: editor_version(Engine::Unity, &path).unwrap_or_else(|| "unknown".into()),
             path: path.to_str()?.into(),
             source: EngineSource::Detected,
         })
@@ -211,20 +200,130 @@ fn unity_installs(root: &Path, binary: &str) -> impl Iterator<Item = EngineInsta
 }
 
 pub(crate) fn executable(engine: Engine, path: &Path) -> PathBuf {
-    let binary = match engine {
-        Engine::Unreal => UNREAL_BINARY,
-        Engine::Unity => UNITY_BINARY,
-        Engine::Blender => return path.to_owned(),
-    };
+    executable_path(engine, path, env::consts::OS).unwrap_or_else(|| path.to_owned())
+}
+
+fn bundle_binary(bundle: &Path, name: &str) -> PathBuf {
+    bundle.join("Contents").join("MacOS").join(name)
+}
+
+fn is_app_bundle(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+fn executable_name(name: &str, os: &str) -> String {
+    if os == "windows" {
+        format!("{name}.exe")
+    } else {
+        name.into()
+    }
+}
+
+fn unreal_in(dir: &Path, editor: &str, os: &str) -> Option<PathBuf> {
+    let cmd = format!("{editor}-Cmd");
+    let bundle = dir.join(format!("{editor}.app"));
+    let mut candidates = vec![dir.join(executable_name(&cmd, os))];
+    if os == "macos" {
+        candidates.extend([
+            bundle_binary(&dir.join(format!("{cmd}.app")), &cmd),
+            bundle_binary(&bundle, &cmd),
+        ]);
+    }
+    candidates.push(dir.join(executable_name(editor, os)));
+    if os == "macos" {
+        candidates.push(bundle_binary(&bundle, editor));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn executable_path(engine: Engine, path: &Path, os: &str) -> Option<PathBuf> {
+    // Rebuild with native path separators, including paths pasted with forward slashes.
+    let path: PathBuf = path.components().collect();
+    if path.is_file() {
+        let name = path.file_name()?.to_str()?;
+        return match engine {
+            Engine::Unreal => ["UnrealEditor", "UE4Editor"]
+                .into_iter()
+                .find_map(|editor| {
+                    let cmd = executable_name(&format!("{editor}-Cmd"), os);
+                    if !name.eq_ignore_ascii_case(&cmd)
+                        && !name.eq_ignore_ascii_case(&executable_name(editor, os))
+                    {
+                        return None;
+                    }
+                    let dir = path.parent()?;
+                    let bundle_parent = dir
+                        .parent()
+                        .filter(|contents| contents.ends_with("Contents"))
+                        .and_then(Path::parent)
+                        .filter(|bundle| is_app_bundle(bundle))
+                        .filter(|_| os == "macos")
+                        .and_then(Path::parent);
+                    unreal_in(bundle_parent.unwrap_or(dir), editor, os)
+                        .or_else(|| {
+                            let sibling = dir.join(cmd);
+                            sibling.is_file().then_some(sibling)
+                        })
+                        .or_else(|| Some(path.clone()))
+                }),
+            Engine::Unity => name
+                .eq_ignore_ascii_case(&executable_name("Unity", os))
+                .then_some(path),
+            Engine::Blender => Some(path),
+        };
+    }
     if !path.is_dir() {
-        return path.to_owned();
+        return None;
     }
-    let nested = path.join(binary);
-    let direct = path.join(binary.rsplit('/').next().unwrap());
-    if !nested.is_file() && direct.is_file() {
-        return direct;
+    if os == "macos" && is_app_bundle(&path) {
+        return match engine {
+            Engine::Blender => Some(bundle_binary(&path, "Blender")).filter(|exe| exe.is_file()),
+            Engine::Unity => Some(bundle_binary(&path, "Unity")).filter(|exe| exe.is_file()),
+            Engine::Unreal => ["UnrealEditor", "UE4Editor"]
+                .into_iter()
+                .find_map(|editor| {
+                    let cmd = bundle_binary(&path, &format!("{editor}-Cmd"));
+                    let gui = bundle_binary(&path, editor);
+                    [cmd, gui]
+                        .into_iter()
+                        .find(|exe| exe.is_file())
+                        .and_then(|exe| executable_path(engine, &exe, os))
+                }),
+        };
     }
-    nested
+    match engine {
+        Engine::Unreal => {
+            let platform = match os {
+                "windows" => "Win64",
+                "macos" => "Mac",
+                _ => "Linux",
+            };
+            let binaries = Path::new("Binaries").join(platform);
+            [
+                path.join("Engine").join(&binaries),
+                path.join(&binaries),
+                path,
+            ]
+            .into_iter()
+            .find_map(|dir| {
+                ["UnrealEditor", "UE4Editor"]
+                    .into_iter()
+                    .find_map(|editor| unreal_in(&dir, editor, os))
+            })
+        }
+        Engine::Unity => [path.join("Editor"), path].into_iter().find_map(|dir| {
+            let direct = dir.join(executable_name("Unity", os));
+            let bundle = bundle_binary(&dir.join("Unity.app"), "Unity");
+            [direct, bundle].into_iter().find(|exe| exe.is_file())
+        }),
+        Engine::Blender => [
+            path.join(executable_name("blender", os)),
+            bundle_binary(&path.join("Blender.app"), "Blender"),
+        ]
+        .into_iter()
+        .find(|exe| exe.is_file()),
+    }
 }
 
 fn path_key(path: &Path) -> PathBuf {
@@ -233,8 +332,12 @@ fn path_key(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+fn install_path_key(engine: Engine, path: &str) -> PathBuf {
+    path_key(&executable(engine, Path::new(clean_path(path))))
+}
+
 fn install_key(install: &EngineInstall) -> PathBuf {
-    path_key(&executable(install.engine, Path::new(&install.path)))
+    install_path_key(install.engine, &install.path)
 }
 
 /// The first install of each executable, so earlier entries win.
@@ -336,7 +439,7 @@ impl EngineSet {
             return Err(already_listed(&existing));
         }
         let mut saved = state.saved_engines().map_err(|e| format!("{e:#}"))?;
-        saved.retain(|s| path_key(Path::new(&s.path)) != key);
+        saved.retain(|s| install_path_key(s.engine, &s.path) != key);
         saved.push(SavedEngine {
             engine: install.engine,
             path: install.path.clone(),
@@ -349,20 +452,25 @@ impl EngineSet {
 
     /// Forgets a custom engine. Flags and detected installs stay.
     pub(crate) fn remove(&mut self, state: &StateDir, path: &str) -> Result<EngineInstall, String> {
-        let key = path_key(Path::new(clean_path(path)));
+        let key = |engine| install_path_key(engine, path);
         let mut saved = state.saved_engines().map_err(|e| format!("{e:#}"))?;
         let Some(index) = saved
             .iter()
-            .position(|s| path_key(Path::new(&s.path)) == key)
+            .position(|s| install_path_key(s.engine, &s.path) == key(s.engine))
         else {
             return Err(
-                match self.list().into_iter().find(|e| install_key(e) == key) {
+                match self
+                    .list()
+                    .into_iter()
+                    .find(|e| install_key(e) == key(e.engine))
+                {
                     Some(existing) => already_listed(&existing),
                     None => "No engine was added from the dashboard at this path.".into(),
                 },
             );
         };
         let removed = saved.remove(index);
+        let key = key(removed.engine);
         state.save_engines(&saved).map_err(|e| format!("{e:#}"))?;
         let install = match self.custom.iter().position(|e| install_key(e) == key) {
             Some(i) => self.custom.remove(i),
@@ -383,7 +491,7 @@ fn already_listed(install: &EngineInstall) -> String {
         EngineSource::Flag => {
             format!("{name} at this path comes from the agent's --engine flag.")
         }
-        _ => format!("{name} at this path was found automatically."),
+        _ => format!("{name} at this path is already listed (found automatically)."),
     }
 }
 
@@ -413,14 +521,15 @@ pub(crate) fn resolve(engine: Engine, raw: &str) -> Result<EngineInstall, String
     if !given.is_absolute() {
         return Err("Use the full path, starting from the drive or /.".into());
     }
-    let exe = if given.is_dir() {
-        executable_in(engine, given)
-            .ok_or_else(|| format!("That folder doesn't hold the {name} executable."))?
-    } else if given.is_file() {
-        given.to_owned()
-    } else {
-        return Err("Nothing exists at that path on this host.".into());
-    };
+    let exe = executable_path(engine, given, env::consts::OS).ok_or_else(|| {
+        if given.is_dir() {
+            format!("That folder doesn't hold the {name} executable.")
+        } else if given.is_file() {
+            format!("That file is not the {name} editor.")
+        } else {
+            "Nothing exists at that path on this host.".into()
+        }
+    })?;
     let path = exe
         .to_str()
         .ok_or_else(|| "That path is not valid Unicode.".to_string())?
@@ -429,9 +538,6 @@ pub(crate) fn resolve(engine: Engine, raw: &str) -> Result<EngineInstall, String
         Engine::Blender => blender_version(&exe, ADD_PROBE_TIMEOUT)
             .ok_or("That file didn't answer --version like Blender does.")?,
         Engine::Unreal | Engine::Unity => {
-            if !looks_like(engine, &exe) {
-                return Err(format!("That file is not the {name} editor."));
-            }
             editor_version(engine, &exe).unwrap_or_else(|| "unknown".into())
         }
     };
@@ -443,52 +549,48 @@ pub(crate) fn resolve(engine: Engine, raw: &str) -> Result<EngineInstall, String
     })
 }
 
-/// The engine's executable inside `dir`: an install folder, an editor
-/// folder, or the folder that holds the binary.
-fn executable_in(engine: Engine, dir: &Path) -> Option<PathBuf> {
-    let candidates = match engine {
-        Engine::Blender => vec![
-            dir.join(format!("blender{}", env::consts::EXE_SUFFIX)),
-            dir.join("Contents/MacOS/Blender"),
-            dir.join("Blender.app/Contents/MacOS/Blender"),
-        ],
-        Engine::Unreal | Engine::Unity => vec![executable(engine, dir)],
-    };
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-fn looks_like(engine: Engine, exe: &Path) -> bool {
-    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let stem = stem.to_ascii_lowercase();
-    match engine {
-        Engine::Unreal => stem.starts_with("unrealeditor") || stem.starts_with("ue4editor"),
-        Engine::Unity => stem == "unity",
-        Engine::Blender => true,
-    }
-}
-
 /// Unreal's `Engine/Build/Build.version` or a `UE_5.4` folder, and Unity's
 /// Hub folder named for its version, searched upward from the executable.
 fn editor_version(engine: Engine, exe: &Path) -> Option<String> {
     let dirs = || exe.ancestors().skip(1);
     match engine {
-        Engine::Unreal => dirs()
-            .find_map(|dir| {
-                let contents = fs::read_to_string(dir.join("Engine/Build/Build.version")).ok()?;
-                build_version(&contents)
+        Engine::Unreal => dirs().find_map(unreal_build_version).or_else(|| {
+            dirs().find_map(|dir| major_minor(dir.file_name()?.to_str()?.strip_prefix("UE_")?))
+        }),
+        Engine::Unity => unity_bundle_version(exe).or_else(|| {
+            dirs().find_map(|dir| {
+                let name = dir.file_name()?.to_str()?;
+                is_unity_version(name).then(|| name.to_owned())
             })
-            .or_else(|| {
-                dirs().find_map(|dir| major_minor(dir.file_name()?.to_str()?.strip_prefix("UE_")?))
-            }),
-        Engine::Unity => dirs().find_map(|dir| {
-            let name = dir.file_name()?.to_str()?;
-            (name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('.'))
-                .then(|| name.to_owned())
         }),
         Engine::Blender => None,
     }
+}
+
+fn is_unity_version(name: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let Some((numeric, build)) = name.split_once(['a', 'b', 'f', 'p']) else {
+        return false;
+    };
+    digits(build) && numeric.split('.').count() == 3 && numeric.split('.').all(digits)
+}
+
+fn unity_bundle_version(exe: &Path) -> Option<String> {
+    let bundle = exe
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "Unity.app"))?;
+    let plist = plist::Value::from_file(bundle.join("Contents").join("Info.plist")).ok()?;
+    let info = plist.as_dictionary()?;
+    let mut versions = ["CFBundleVersion", "CFBundleShortVersionString"]
+        .into_iter()
+        .filter_map(|key| info.get(key)?.as_string())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    versions
+        .clone()
+        .find(|value| is_unity_version(value))
+        .or_else(|| versions.next())
+        .map(str::to_owned)
 }
 
 fn blender_version(path: &Path, timeout: Duration) -> Option<String> {
@@ -509,6 +611,22 @@ fn blender_version(path: &Path, timeout: Duration) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const UNITY_BINARY: &str = if cfg!(target_os = "windows") {
+        "Editor/Unity.exe"
+    } else if cfg!(target_os = "macos") {
+        "Unity.app/Contents/MacOS/Unity"
+    } else {
+        "Editor/Unity"
+    };
+
+    const UNREAL_BINARY: &str = if cfg!(target_os = "windows") {
+        "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+    } else if cfg!(target_os = "macos") {
+        "Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor"
+    } else {
+        "Engine/Binaries/Linux/UnrealEditor-Cmd"
+    };
 
     struct Fixture(PathBuf);
 
@@ -557,10 +675,10 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(launcher_entries("invalid JSON").is_empty());
         let default = fixture.0.join("Epic Games");
-        let editors = unreal_installs(&default, binary).chain(
+        let editors = unreal_installs(&default, "windows").chain(
             entries
                 .iter()
-                .filter_map(|(dir, version)| unreal_install(dir, binary, version.as_deref())),
+                .filter_map(|(dir, version)| unreal_install(dir, "windows", version.as_deref())),
         );
         let installs = collect_installs(editors, []);
         let found: Vec<_> = installs
@@ -570,11 +688,135 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("5.4", built.as_path()),
+                ("5.4.3", built.as_path()),
                 ("5.5", fallback.as_path()),
                 ("5.7", custom.as_path()),
             ]
         );
+    }
+
+    #[test]
+    fn unreal_files_and_folders_use_the_same_headless_executable() {
+        let fixture = Fixture::new();
+        for (os, platform, suffix) in [("windows", "Win64", ".exe"), ("linux", "Linux", "")] {
+            let root = fixture.0.join(platform);
+            let binaries = root.join("Engine").join("Binaries").join(platform);
+            let gui = fixture.write(binaries.join(format!("UnrealEditor{suffix}")), "");
+            let resolve = |path: &Path| executable_path(Engine::Unreal, path, os);
+            assert_eq!(resolve(&root), Some(gui.clone()), "{os} source build");
+            let cmd = fixture.write(binaries.join(format!("UnrealEditor-Cmd{suffix}")), "");
+            for input in [&root, &binaries, &gui, &cmd] {
+                assert_eq!(resolve(input), Some(cmd.clone()), "{input:?}");
+            }
+            for name in [
+                "UnrealEditor-Core.dll",
+                "UnrealEditor.target",
+                "UnrealEditor-Cmd.dll",
+            ] {
+                assert!(resolve(&fixture.write(binaries.join(name), "")).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn dot_app_bundles_resolve_from_the_bundle_and_its_parent() {
+        let fixture = Fixture::new();
+        for (engine, name) in [
+            (Engine::Blender, "Blender"),
+            (Engine::Unity, "Unity"),
+            (Engine::Unreal, "UnrealEditor"),
+        ] {
+            let bundle = fixture.0.join(format!("{name}.app"));
+            let mut exe = fixture.write(bundle_binary(&bundle, name), "");
+            let assert_paths = |exe: &Path| {
+                for input in [fixture.0.as_path(), bundle.as_path(), exe] {
+                    assert_eq!(
+                        executable_path(engine, input, "macos").as_deref(),
+                        Some(exe)
+                    );
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(executable(engine, input), exe);
+                }
+            };
+            assert_paths(&exe);
+            if engine == Engine::Unreal {
+                let gui = exe;
+                exe = fixture.write(bundle_binary(&bundle, "UnrealEditor-Cmd"), "");
+                assert_paths(&exe);
+                assert_eq!(executable_path(engine, &gui, "macos"), Some(exe));
+            }
+        }
+    }
+
+    #[test]
+    fn unity_version_uses_the_nearest_version_folder_or_bundle_metadata() {
+        let fixture = Fixture::new();
+        let unity = unity_editor(&fixture, "01.Tools/2.0tb");
+        assert_eq!(editor_version(Engine::Unity, &unity), None);
+        let unity = unity_editor(&fixture, "6000.0.1f1/Share/2022.3.60p2");
+        assert_eq!(
+            editor_version(Engine::Unity, &unity).as_deref(),
+            Some("2022.3.60p2")
+        );
+
+        let unity = fixture.write("Unity.app/Contents/MacOS/Unity", "");
+        let plist_path = unity.parent().unwrap().parent().unwrap().join("Info.plist");
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleVersion".into(), plist::Value::String("7".into()));
+        info.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String("6000.2.15f1".into()),
+        );
+        plist::Value::Dictionary(info.clone())
+            .to_file_binary(&plist_path)
+            .unwrap();
+        assert_eq!(
+            editor_version(Engine::Unity, &unity).as_deref(),
+            Some("6000.2.15f1")
+        );
+
+        info.remove("CFBundleShortVersionString");
+        info.insert(
+            "CFBundleVersion".into(),
+            plist::Value::String("6000.2.15f2".into()),
+        );
+        plist::Value::Dictionary(info)
+            .to_file_xml(&plist_path)
+            .unwrap();
+        assert_eq!(
+            editor_version(Engine::Unity, &unity).as_deref(),
+            Some("6000.2.15f2")
+        );
+    }
+
+    #[test]
+    fn unreal_gui_and_headless_paths_dedupe_and_remove_by_folder() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("UE_5.4");
+        let binaries = root.join(UNREAL_BINARY);
+        let cmd = fixture.write(
+            binaries.with_file_name(executable_name("UnrealEditor-Cmd", env::consts::OS)),
+            "",
+        );
+        let gui = fixture.write(
+            binaries.with_file_name(executable_name("UnrealEditor", env::consts::OS)),
+            "",
+        );
+        let install = resolve(Engine::Unreal, gui.to_str().unwrap()).unwrap();
+        assert_eq!(Path::new(&install.path), cmd);
+
+        let state = state(&fixture);
+        let detected = unreal_install(&root, env::consts::OS, None).unwrap();
+        let mut set = EngineSet::load(vec![], &state, vec![detected]);
+        assert!(
+            set.add(&state, install.clone())
+                .unwrap_err()
+                .contains("already listed")
+        );
+        let mut set = EngineSet::load(vec![], &state, vec![]);
+        set.add(&state, install.clone()).unwrap();
+        assert_eq!(set.remove(&state, root.to_str().unwrap()).unwrap(), install);
+        assert!(set.list().is_empty());
     }
 
     #[test]
@@ -598,10 +840,8 @@ mod tests {
             path: override_path.to_str().unwrap().into(),
             source: EngineSource::Flag,
         };
-        let detected = collect_installs(
-            unity_installs(&default, UNITY_BINARY).chain(unity_installs(&custom, UNITY_BINARY)),
-            [],
-        );
+        let detected =
+            collect_installs(unity_installs(&default).chain(unity_installs(&custom)), []);
         let set = EngineSet {
             flags: vec![cli.clone()],
             custom: vec![],
@@ -669,7 +909,7 @@ mod tests {
         let mut set = EngineSet::load(
             vec![flag.clone()],
             &state,
-            unity_installs(&fixture.0.join("Editors"), UNITY_BINARY).collect(),
+            unity_installs(&fixture.0.join("Editors")).collect(),
         );
         let sources = |set: &EngineSet| -> Vec<_> {
             set.list()
@@ -705,14 +945,17 @@ mod tests {
         let reloaded = EngineSet::load(
             vec![flag],
             &state,
-            unity_installs(&fixture.0.join("Editors"), UNITY_BINARY).collect(),
+            unity_installs(&fixture.0.join("Editors")).collect(),
         );
         assert_eq!(sources(&reloaded), after_add, "custom engines persist");
 
         assert!(set.remove(&state, flagged.to_str().unwrap()).is_err());
         assert!(set.remove(&state, detected.to_str().unwrap()).is_err());
         let removed = set
-            .remove(&state, &format!("\"{}\"", added.display()))
+            .remove(
+                &state,
+                &format!("\"{}\"", fixture.0.join("Other/6000.1.0f1").display()),
+            )
             .unwrap();
         assert_eq!(removed.version, "6000.1.0f1");
         assert_eq!(

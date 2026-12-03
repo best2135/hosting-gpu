@@ -342,7 +342,7 @@ fn prepare_run(
             }
             Ok(PreparedRun {
                 label: "blender",
-                program: PathBuf::from(&install.path),
+                program: crate::engines::executable(Engine::Blender, Path::new(&install.path)),
                 args,
                 envs,
                 current_dir: None,
