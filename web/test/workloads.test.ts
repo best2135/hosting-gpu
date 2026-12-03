@@ -57,15 +57,15 @@ test("hostMatchesWorkload matches engines, Docker GPU, VRAM, CUDA, whole_host, a
       { index: 1, uuid: "g1", name: "RTX 3080", vendor: "nvidia", vram_bytes: 10 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 320 },
     ],
     engines: [
-      { engine: "blender", version: "4.5.1", path: "/opt/blender" },
-      { engine: "unreal", version: "5.5.4", path: "/opt/ue5" },
+      { engine: "blender", version: "4.5.1", path: "/opt/blender", source: "detected" },
+      { engine: "unreal", version: "5.5.4", path: "/opt/ue5", source: "detected" },
     ],
     capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: null },
   })
 
   const cpuOnlyHost = makeHost({
     gpus: [],
-    engines: [{ engine: "unity", version: "6000.0.42f1", path: "/opt/unity" }],
+    engines: [{ engine: "unity", version: "6000.0.42f1", path: "/opt/unity", source: "detected" }],
     capabilities: { docker: true, docker_gpu: false, ffmpeg: false, python: "3.11.8", tailscale_ip: null },
   })
 

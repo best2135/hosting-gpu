@@ -35,7 +35,7 @@ function codes(host: Host, query: HostMatchQuery): string[] {
 }
 
 test("hostMismatchReasons explains engine and version misses", () => {
-  const ue = makeHost("ue", { engines: [{ engine: "unreal", version: "5.4.2", path: "/ue" }] })
+  const ue = makeHost("ue", { engines: [{ engine: "unreal", version: "5.4.2", path: "/ue", source: "detected" }] })
   assert.deepEqual(codes(ue, { engine: "blender" }), ["engine_missing"])
   assert.deepEqual(codes(ue, { engine: "unreal", engineVersion: "5.5" }), ["engine_version"])
   assert.equal(hostMismatchReasons(ue, { engine: "unreal", engineVersion: "5.5" })[0].label, "No Unreal Engine 5.5 install")
