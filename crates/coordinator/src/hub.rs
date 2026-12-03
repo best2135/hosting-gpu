@@ -677,6 +677,7 @@ mod tests {
         let add = EngineChange::Add {
             engine: Engine::Unity,
             path: "/opt/unity/6000.0.1f1".into(),
+            version: Some("6000.0.1f2".into()),
         };
         let change = |caller: UserLogin, change: EngineChange| {
             let hub = hub.clone();
@@ -693,12 +694,13 @@ mod tests {
         );
 
         let added = change(alice(), add.clone());
-        let Some(CoordinatorMessage::AddEngine { request_id, .. }) = agent.recv().await else {
+        let Some(CoordinatorMessage::AddEngine { request_id, version, .. }) = agent.recv().await else {
             panic!("expected AddEngine");
         };
+        assert_eq!(version.as_deref(), Some("6000.0.1f2"));
         let install = EngineInstall {
             engine: Engine::Unity,
-            version: "6000.0.1f1".into(),
+            version: "6000.0.1f2".into(),
             path: "/opt/unity/6000.0.1f1/Editor/Unity".into(),
             source: EngineSource::Custom,
         };

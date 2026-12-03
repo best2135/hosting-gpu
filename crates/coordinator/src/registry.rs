@@ -196,7 +196,11 @@ pub enum HostRequestError {
 /// An owner's change to a host's engine list, for its agent to check and apply.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineChange {
-    Add { engine: Engine, path: String },
+    Add {
+        engine: Engine,
+        path: String,
+        version: Option<String>,
+    },
     Remove { path: String },
 }
 
@@ -468,10 +472,15 @@ impl Registry {
     ) -> Result<oneshot::Receiver<EngineResult>, HostRequestError> {
         let request_id = Uuid::new_v4();
         let message = match change {
-            EngineChange::Add { engine, path } => CoordinatorMessage::AddEngine {
+            EngineChange::Add {
+                engine,
+                path,
+                version,
+            } => CoordinatorMessage::AddEngine {
                 request_id,
                 engine,
                 path,
+                version,
             },
             EngineChange::Remove { path } => CoordinatorMessage::RemoveEngine { request_id, path },
         };

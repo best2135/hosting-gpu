@@ -258,7 +258,14 @@ pub enum CoordinatorMessage {
     CancelTask { task_id: TaskId, attempt: u32 },
     /// The owner added an engine from the dashboard. `path` is the executable
     /// or a folder that holds it, as typed on the host's OS.
-    AddEngine { request_id: Uuid, engine: Engine, path: String },
+    AddEngine {
+        request_id: Uuid,
+        engine: Engine,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        version: Option<String>,
+    },
     /// The owner removed an engine they added from the dashboard.
     RemoveEngine { request_id: Uuid, path: String },
 }
@@ -425,9 +432,17 @@ mod tests {
             request_id,
             engine: Engine::Unity,
             path: r"D:\Unity\6000.0.1f1".into(),
+            version: Some("6000.0.1f2".into()),
         };
         let json = serde_json::to_value(&add).unwrap();
         assert_eq!(json["type"], "add_engine");
+        assert_eq!(json["version"], "6000.0.1f2");
+        let mut old_add = json.clone();
+        old_add.as_object_mut().unwrap().remove("version");
+        assert!(matches!(
+            serde_json::from_value::<CoordinatorMessage>(old_add).unwrap(),
+            CoordinatorMessage::AddEngine { version: None, .. }
+        ));
         assert_eq!(serde_json::from_value::<CoordinatorMessage>(json).unwrap(), add);
 
         let install = EngineInstall {

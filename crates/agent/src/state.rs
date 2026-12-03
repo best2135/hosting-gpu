@@ -11,12 +11,13 @@ use protocol::{Engine, HostId, TaskId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// An engine the owner added from the dashboard. Its version is probed again
-/// on each start.
+/// An engine the owner added from the dashboard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedEngine {
     pub engine: Engine,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -199,6 +200,7 @@ mod tests {
         let engines = vec![SavedEngine {
             engine: Engine::Unity,
             path: r"D:\Unity\6000.0.1f1\Editor\Unity.exe".into(),
+            version: Some("6000.0.1f2".into()),
         }];
         state.save_engines(&engines).unwrap();
 
@@ -209,6 +211,13 @@ mod tests {
             ["engines.json"],
             "no temp file left behind"
         );
+
+        fs::write(
+            dir.join("engines.json"),
+            r#"[{"engine":"unity","path":"/opt/unity/Editor/Unity"}]"#,
+        )
+        .unwrap();
+        assert_eq!(reopened.saved_engines().unwrap()[0].version, None);
 
         fs::write(dir.join("engines.json"), "not json").unwrap();
         assert!(reopened.saved_engines().is_err());

@@ -140,6 +140,7 @@ async fn pause(
 struct AddEngineBody {
     engine: Engine,
     path: String,
+    version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +158,7 @@ async fn add_engine(
     let change = EngineChange::Add {
         engine: body.engine,
         path: body.path,
+        version: body.version,
     };
     hub.change_engines(id, me.login, change)
         .await
@@ -638,6 +640,7 @@ mod tests {
                 Json(AddEngineBody {
                     engine: Engine::Blender,
                     path: "/opt/blender".into(),
+                    version: None,
                 }),
             )
         };

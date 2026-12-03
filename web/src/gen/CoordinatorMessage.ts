@@ -7,4 +7,4 @@ import type { UserLogin } from "./UserLogin";
 /**
  * Coordinator to agent.
  */
-export type CoordinatorMessage = { "type": "welcome", owner: UserLogin, } | { "type": "set_paused", paused: boolean, } | { "type": "assign_task", assignment: TaskAssignment, } | { "type": "cancel_task", task_id: TaskId, attempt: number, } | { "type": "add_engine", request_id: string, engine: Engine, path: string, } | { "type": "remove_engine", request_id: string, path: string, };
+export type CoordinatorMessage = { "type": "welcome", owner: UserLogin, } | { "type": "set_paused", paused: boolean, } | { "type": "assign_task", assignment: TaskAssignment, } | { "type": "cancel_task", task_id: TaskId, attempt: number, } | { "type": "add_engine", request_id: string, engine: Engine, path: string, version?: string, } | { "type": "remove_engine", request_id: string, path: string, };

@@ -1,5 +1,5 @@
 import { LoaderCircle, Plus, Trash2, TriangleAlert } from "lucide-react"
-import { useState, type FormEvent } from "react"
+import { useRef, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Field } from "@/components/ui/field"
@@ -124,40 +124,53 @@ export function AddEngineDialog({ host }: { host: Host }) {
   const [open, setOpen] = useState(false)
   const [engine, setEngine] = useState<Engine>("blender")
   const [path, setPath] = useState("")
+  const [version, setVersion] = useState("")
+  const latestRequest = useRef(0)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const platform = hostPlatform(host.spec.os)
   const offline = host.status === "offline"
   const hostname = host.spec.hostname
 
+  const changeOpen = (next: boolean) => {
+    if (!next) {
+      latestRequest.current += 1
+      setPending(false)
+    }
+    setError(null)
+    setOpen(next)
+  }
+
   const submit = async (event: FormEvent) => {
     event.preventDefault()
+    if (pending || offline) return
     const cleaned = cleanEnginePath(path)
     setPath(cleaned)
     if (!cleaned) {
       setError(`Paste the path to ${ENGINE_LABEL[engine]} or the folder it's installed in.`)
       return
     }
+    const request = ++latestRequest.current
     setPending(true)
     setError(null)
     try {
-      await addEngine(host.id, engine, cleaned)
-      setOpen(false)
+      await addEngine(host.id, engine, cleaned, version.trim() || undefined)
+      if (request !== latestRequest.current) return
+      changeOpen(false)
       setPath("")
+      setVersion("")
     } catch (e) {
-      setError(message(e))
-    } finally {
-      setPending(false)
+      if (request === latestRequest.current) {
+        setError(message(e))
+        setPending(false)
+      }
     }
   }
 
   return (
     <Dialog
       open={open}
-      onOpenChange={(next: boolean) => {
-        setOpen(next)
-        if (next) setError(null)
-      }}
+      onOpenChange={changeOpen}
     >
       <DialogTrigger
         render={
@@ -218,10 +231,8 @@ export function AddEngineDialog({ host }: { host: Host }) {
             <Input
               id="engine-path"
               value={path}
-              onChange={(e) => setPath(e.target.value)}
-              onPaste={(e) => {
-                e.preventDefault()
-                setPath(cleanEnginePath(e.clipboardData.getData("text")))
+              onChange={(e) => {
+                setPath(e.target.value)
                 setError(null)
               }}
               placeholder={enginePathPlaceholder(engine, platform)}
@@ -231,9 +242,18 @@ export function AddEngineDialog({ host }: { host: Host }) {
               className="font-mono text-xs"
             />
           </Field>
+          <Field label="Version (if not detected)" htmlFor="engine-version">
+            <Input
+              id="engine-version"
+              value={version}
+              onChange={(e) => setVersion(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </Field>
           {offline && <p className="text-xs text-muted-foreground">The host is offline. Engines can be added once it's back.</p>}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={pending || offline}>

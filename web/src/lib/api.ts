@@ -85,11 +85,16 @@ async function failure(response: Response): Promise<HttpError> {
 }
 
 /** Resolves once the host's agent has checked and saved the path. */
-export async function addEngine(id: HostId, engine: Engine, path: string): Promise<EngineInstall> {
+export async function addEngine(
+  id: HostId,
+  engine: Engine,
+  path: string,
+  version?: string,
+): Promise<EngineInstall> {
   const response = await fetch(`/api/hosts/${encodeURIComponent(id)}/engines`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ engine, path }),
+    body: JSON.stringify({ engine, path, version }),
   })
   if (!response.ok) throw await failure(response)
   return (await response.json()) as EngineInstall

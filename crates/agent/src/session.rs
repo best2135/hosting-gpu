@@ -338,13 +338,13 @@ async fn session_loop(
                     Some(CoordinatorMessage::CancelTask { task_id, attempt }) => {
                         handle_cancel(task_id, attempt, active);
                     }
-                    Some(CoordinatorMessage::AddEngine { request_id, engine, path }) => {
+                    Some(CoordinatorMessage::AddEngine { request_id, engine, path, version }) => {
                         info!(?engine, path, "owner asked to add an engine");
                         engine_checks.push(async move {
                             let checked = tokio::task::spawn_blocking(move || engines::resolve(engine, &path))
                                 .await
                                 .unwrap_or_else(|e| Err(format!("checking the engine failed: {e}")));
-                            (request_id, checked)
+                            (request_id, checked, version)
                         });
                     }
                     Some(CoordinatorMessage::RemoveEngine { request_id, path }) => {
@@ -356,8 +356,8 @@ async fn session_loop(
                     None => {}
                 }
             }
-            Some((request_id, checked)) = engine_checks.next() => {
-                let result = checked.and_then(|install| engine_set.add(state, install));
+            Some((request_id, checked, version)) = engine_checks.next() => {
+                let result = checked.and_then(|install| engine_set.add(state, install, version));
                 engine_changed(socket, engine_set, &mut runner_env, request_id, result).await?;
             }
             Some(event) = task_events_rx.recv() => {

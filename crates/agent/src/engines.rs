@@ -410,6 +410,12 @@ impl EngineSet {
                 resolve(saved.engine, &saved.path)
                     .inspect_err(|e| warn!(path = saved.path, "skipping saved engine: {e}"))
                     .ok()
+                    .map(|mut install| {
+                        if let Some(version) = saved.version {
+                            install.version = version;
+                        }
+                        install
+                    })
             })
             .collect();
         EngineSet {
@@ -428,7 +434,8 @@ impl EngineSet {
     pub(crate) fn add(
         &mut self,
         state: &StateDir,
-        install: EngineInstall,
+        mut install: EngineInstall,
+        version: Option<String>,
     ) -> Result<EngineInstall, String> {
         let key = install_key(&install);
         if let Some(existing) = self
@@ -440,9 +447,16 @@ impl EngineSet {
         }
         let mut saved = state.saved_engines().map_err(|e| format!("{e:#}"))?;
         saved.retain(|s| install_path_key(s.engine, &s.path) != key);
+        let version = version
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        if let Some(version) = &version {
+            install.version.clone_from(version);
+        }
         saved.push(SavedEngine {
             engine: install.engine,
             path: install.path.clone(),
+            version,
         });
         state.save_engines(&saved).map_err(|e| format!("{e:#}"))?;
         self.custom.retain(|e| install_key(e) != key);
@@ -809,12 +823,12 @@ mod tests {
         let detected = unreal_install(&root, env::consts::OS, None).unwrap();
         let mut set = EngineSet::load(vec![], &state, vec![detected]);
         assert!(
-            set.add(&state, install.clone())
+            set.add(&state, install.clone(), None)
                 .unwrap_err()
                 .contains("already listed")
         );
         let mut set = EngineSet::load(vec![], &state, vec![]);
-        set.add(&state, install.clone()).unwrap();
+        set.add(&state, install.clone(), None).unwrap();
         assert_eq!(set.remove(&state, root.to_str().unwrap()).unwrap(), install);
         assert!(set.list().is_empty());
     }
@@ -927,11 +941,11 @@ mod tests {
 
         for taken in [&flagged, &detected] {
             let install = resolve(Engine::Unity, taken.to_str().unwrap()).unwrap();
-            assert!(set.add(&state, install).is_err());
+            assert!(set.add(&state, install, None).is_err());
         }
         let install = resolve(Engine::Unity, added.to_str().unwrap()).unwrap();
-        set.add(&state, install.clone()).unwrap();
-        set.add(&state, install).unwrap();
+        set.add(&state, install.clone(), None).unwrap();
+        set.add(&state, install, None).unwrap();
         let after_add = sources(&set);
         assert_eq!(
             after_add,
@@ -1007,6 +1021,29 @@ mod tests {
                 .version,
             "unknown"
         );
+    }
+
+    #[test]
+    fn a_version_override_is_persisted_and_can_be_cleared() {
+        let fixture = Fixture::new();
+        let unity = unity_editor(&fixture, "01.Tools");
+        let state = state(&fixture);
+        let mut set = EngineSet::load(vec![], &state, vec![]);
+        let install = resolve(Engine::Unity, unity.to_str().unwrap()).unwrap();
+        assert_eq!(install.version, "unknown");
+        let added = set
+            .add(&state, install.clone(), Some(" 6000.2.15f1 ".into()))
+            .unwrap();
+        assert_eq!(added.version, "6000.2.15f1");
+        assert_eq!(
+            state.saved_engines().unwrap()[0].version.as_deref(),
+            Some("6000.2.15f1")
+        );
+        assert_eq!(EngineSet::load(vec![], &state, vec![]).list(), [added]);
+
+        set.add(&state, install.clone(), Some(" ".into())).unwrap();
+        assert_eq!(state.saved_engines().unwrap()[0].version, None);
+        assert_eq!(EngineSet::load(vec![], &state, vec![]).list(), [install]);
     }
 
     #[test]
