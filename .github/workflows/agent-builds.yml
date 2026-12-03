@@ -1,0 +1,70 @@
+# Builds the agent for each platform the coordinator's install scripts serve.
+# Artifacts are named by target triple; a tag like agent-v0.1.0 also publishes
+# them to a release. scripts/fetch-agent-builds.sh copies either into agent-dist/.
+name: agent builds
+
+on:
+  pull_request:
+    paths:
+      - crates/agent/**
+      - crates/protocol/**
+      - Cargo.lock
+      - .github/workflows/agent-builds.yml
+  push:
+    tags: ["agent-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04's glibc 2.35 keeps the Linux build working on older distros.
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: hosting-gpu-agent }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, exe: hosting-gpu-agent.exe }
+          - { runner: macos-latest, target: aarch64-apple-darwin, exe: hosting-gpu-agent }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked -p hosting-gpu-agent --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/agent-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      # Release assets share one namespace, so each gets its triple in the name.
+      - name: Name assets by target
+        run: |
+          mkdir release
+          for dir in artifacts/*/; do
+            target=$(basename "$dir")
+            for file in "$dir"*; do
+              name=$(basename "$file")
+              cp "$file" "release/${name%.exe}-$target${name#hosting-gpu-agent}"
+            done
+          done
+          ls -l release
+      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "Agent $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Copies agent builds from GitHub into agent-dist/<target>/ for the coordinator
+# to serve, using the gh CLI.
+#
+#   scripts/fetch-agent-builds.sh                  # the newest agent-v* release
+#   scripts/fetch-agent-builds.sh --tag agent-v0.2.0
+#   scripts/fetch-agent-builds.sh --run 1234567890 # artifacts of an "agent builds" run
+#
+# Builds already in agent-dist for other targets are kept. A running
+# coordinator picks up the new files on its next request.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+out=${AGENT_DIST:-agent-dist}
+
+usage() { sed -n '2,10s/^# \{0,1\}//p' "$0"; }
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+tag='' run=''
+case ${1:-} in
+  --tag) tag=${2:?--tag needs a value} ;;
+  --run) run=${2:?--run needs a value} ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  "") ;;
+  *) fail "unknown argument $1 (see --help)" ;;
+esac
+command -v gh >/dev/null 2>&1 || fail "install the GitHub CLI (gh) and run gh auth login"
+
+downloads=$(mktemp -d)
+trap 'rm -rf "$downloads"' EXIT
+
+# Installs one binary as agent-dist/<target>/<name>, replacing it atomically.
+place() {
+  local file=$1 target=$2 name=$3
+  mkdir -p "$out/$target"
+  cp "$file" "$out/$target/.$name.tmp"
+  chmod 755 "$out/$target/.$name.tmp"
+  mv -f "$out/$target/.$name.tmp" "$out/$target/$name"
+  echo "$out/$target/$name"
+}
+
+if [ -n "$run" ]; then
+  # One artifact per target, each holding the bare binary.
+  gh run download "$run" --dir "$downloads"
+  for dir in "$downloads"/*/; do
+    target=$(basename "$dir")
+    for file in "$dir"*; do place "$file" "$target" "$(basename "$file")"; done
+  done
+else
+  if [ -z "$tag" ]; then
+    tag=$(gh release list --limit 100 --json tagName --jq '[.[].tagName | select(startswith("agent-v"))][0] // empty')
+    [ -n "$tag" ] || fail "no agent-v* release yet; push a tag like agent-v0.1.0, or pass --run"
+  fi
+  echo "Fetching release $tag"
+  gh release download "$tag" --pattern 'hosting-gpu-agent-*' --dir "$downloads"
+  # Assets are named hosting-gpu-agent-<target>[.exe].
+  for file in "$downloads"/hosting-gpu-agent-*; do
+    asset=$(basename "$file")
+    target=${asset#hosting-gpu-agent-}
+    case $target in
+      *.exe) place "$file" "${target%.exe}" hosting-gpu-agent.exe ;;
+      *) place "$file" "$target" hosting-gpu-agent ;;
+    esac
+  done
+fi
