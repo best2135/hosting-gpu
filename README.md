@@ -120,8 +120,10 @@ each OS it has a build for. The installer checks the download's SHA-256, then:
   adds a per-user startup entry (no admin rights needed) that starts the agent at every sign-in.
 
 Run the same line again to update. The agent detects Blender, Unreal Engine, and Unity in their standard install
-locations when it connects. On Linux, use `--engine` for Unreal Engine. You can also use `--engine` for custom
-install locations on any platform.
+locations when it connects. For an install it misses, open the host's page in the dashboard, choose **Add engine**,
+and paste the path to the executable or its install folder. The agent on that machine checks the path, reads the
+version, and keeps it across restarts. Only the host's owner can add or remove engines this way. The `--engine` flag
+below still works too.
 
 To install the binary without a service, use `sh -s -- --no-service`, then start it yourself:
 
@@ -137,7 +139,7 @@ hosting-gpu-agent pause
 hosting-gpu-agent resume
 ```
 
-The agent keeps its host ID and pause flag in `~/.local/state/hosting-gpu-agent` (`%LOCALAPPDATA%\hosting-gpu\state` on
+The agent keeps its host ID, pause flag and added engines in `~/.local/state/hosting-gpu-agent` (`%LOCALAPPDATA%\hosting-gpu\state` on
 Windows), so a restart rejoins as the same host. GPU data comes from NVML, so NVIDIA cards report full telemetry. A
 machine without NVML, such as a Mac, reports CPU, RAM and disks only. Anyone with a checkout and Rust can still build
 the agent with `cargo install --path crates/agent`.
