@@ -12,11 +12,14 @@
 # build those on a Mac or take them from CI (scripts/fetch-agent-builds.sh).
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+script_dir=$(cd "$(dirname "$0")" && pwd)
+script=$script_dir/${0##*/}
+cd "$script_dir/.."
 out=${AGENT_DIST:-agent-dist}
+target_dir=${CARGO_TARGET_DIR:-target}
 glibc=2.28
 
-usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '2,12s/^# \{0,1\}//p' "$script"; }
 fail() {
   echo "error: $*" >&2
   exit 1
@@ -54,13 +57,13 @@ for target in "${targets[@]}"; do
   if [ -n "$have_zigbuild" ] && { [ "$target" != "$host" ] || [ "$zig_target" != "$target" ]; }; then
     if command -v rustup >/dev/null 2>&1; then rustup target add "$target" >/dev/null; fi
     cargo zigbuild --release -p hosting-gpu-agent --target "$zig_target"
-    built=target/$target/release
+    built=$target_dir/$target/release
   elif [ "$target" = "$host" ]; then
     case $target in
       *-linux-gnu) echo "warning: cargo-zigbuild is not installed, so this build needs glibc $(ldd --version | sed -n '1s/.* //p') or newer" >&2 ;;
     esac
     cargo build --release -p hosting-gpu-agent
-    built=target/release
+    built=$target_dir/release
   else
     fail "building for $target needs cargo-zigbuild: cargo install cargo-zigbuild (and install zig)"
   fi

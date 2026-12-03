@@ -10,10 +10,12 @@
 # coordinator picks up the new files on its next request.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+script_dir=$(cd "$(dirname "$0")" && pwd)
+script=$script_dir/${0##*/}
+cd "$script_dir/.."
 out=${AGENT_DIST:-agent-dist}
 
-usage() { sed -n '2,10s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '2,10s/^# \{0,1\}//p' "$script"; }
 fail() {
   echo "error: $*" >&2
   exit 1
