@@ -12,7 +12,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header::HOST},
+    http::{HeaderMap, StatusCode, header::HOST, uri::Authority},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -36,6 +36,7 @@ const TARGETS: &[(&str, AgentOs, AgentArch)] = &[
         AgentArch::Aarch64,
     ),
     ("aarch64-apple-darwin", AgentOs::Macos, AgentArch::Aarch64),
+    ("x86_64-apple-darwin", AgentOs::Macos, AgentArch::X86_64),
     (
         "x86_64-pc-windows-msvc",
         AgentOs::Windows,
@@ -231,23 +232,38 @@ struct BaseUrl {
 }
 
 impl BaseUrl {
-    /// The full MagicDNS name on the listening port, since a short name the
-    /// friend typed may only resolve on their own tailnet. Without one (a
-    /// loopback listener, or no Tailscale), the Host the request came in on.
+    /// Use the full MagicDNS name when available, with the port from Host.
+    /// Fall back to the listening port only when Host is absent.
     /// `X-Forwarded-Proto: https` marks a TLS proxy such as `tailscale serve`.
     fn for_request(tailnet: &CoordinatorInfo, port: u16, headers: &HeaderMap) -> Option<Self> {
         let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
-        let authority = match &tailnet.dns_name {
-            Some(name) => format!("{name}:{port}"),
-            None => header(HOST.as_str())?.to_owned(),
+        let valid_chars = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
         };
-        if !authority
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b))
-        {
+        let host = match headers.get(HOST) {
+            Some(value) => {
+                let host = value.to_str().ok()?;
+                if !valid_chars(host) {
+                    return None;
+                }
+                Some(host.parse::<Authority>().ok()?)
+            }
+            None => None,
+        };
+        let authority = match (&tailnet.dns_name, host) {
+            (Some(name), Some(host)) => match host.port() {
+                Some(port) => format!("{name}:{}", port.as_str()),
+                None => name.clone(),
+            },
+            (Some(name), None) => format!("{name}:{port}"),
+            (None, Some(host)) => host.to_string(),
+            (None, None) => return None,
+        };
+        if !valid_chars(&authority) {
             return None;
         }
-        authority.parse::<axum::http::uri::Authority>().ok()?;
+        authority.parse::<Authority>().ok()?;
         let secure = header("x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https"));
         Some(BaseUrl { secure, authority })
     }
@@ -265,9 +281,9 @@ impl BaseUrl {
 
 fn render(template: &str, base: &BaseUrl, builds: String) -> String {
     template
+        .replace("__BUILDS__", &builds)
         .replace("__COORDINATOR_HTTP__", &base.http())
         .replace("__AGENT_SOCKET__", &base.agent_socket())
-        .replace("__BUILDS__", &builds)
 }
 
 /// Arms of a `case "$target" in` that set `sha256`.
@@ -315,17 +331,44 @@ mod tests {
     }
 
     #[test]
-    fn the_magicdns_name_and_listening_port_win_over_the_host_header() {
+    fn magicdns_replaces_the_hostname_and_preserves_the_host_port() {
         let tailnet = CoordinatorInfo {
             dns_name: Some("renderbox.tail1234.ts.net".into()),
             tailscale_ipv4: Some("100.64.0.7".into()),
         };
-        let base = BaseUrl::for_request(&tailnet, 7420, &headers(&[("host", "renderbox:7420")]));
+        let base = BaseUrl::for_request(&tailnet, 7420, &headers(&[("host", "[::1]:8443")]));
         let base = base.unwrap();
-        assert_eq!(base.http(), "http://renderbox.tail1234.ts.net:7420");
+        assert_eq!(base.http(), "http://renderbox.tail1234.ts.net:8443");
         assert_eq!(
             base.agent_socket(),
-            "ws://renderbox.tail1234.ts.net:7420/api/agent"
+            "ws://renderbox.tail1234.ts.net:8443/api/agent"
+        );
+
+        let without_host = BaseUrl::for_request(&tailnet, 7420, &HeaderMap::new()).unwrap();
+        assert_eq!(without_host.http(), "http://renderbox.tail1234.ts.net:7420");
+    }
+
+    #[test]
+    fn magicdns_uses_default_https_port_when_host_has_no_port() {
+        let tailnet = CoordinatorInfo {
+            dns_name: Some("renderbox.tail1234.ts.net".into()),
+            ..CoordinatorInfo::default()
+        };
+        let headers = headers(&[("host", "renderbox"), ("x-forwarded-proto", "https")]);
+        let base = BaseUrl::for_request(&tailnet, 7420, &headers).unwrap();
+        assert_eq!(base.http(), "https://renderbox.tail1234.ts.net");
+        assert_eq!(
+            base.agent_socket(),
+            "wss://renderbox.tail1234.ts.net/api/agent"
+        );
+    }
+
+    #[test]
+    fn host_cannot_supply_a_template_placeholder() {
+        let host = headers(&[("host", "__BUILDS__:7420")]);
+        assert_eq!(
+            BaseUrl::for_request(&CoordinatorInfo::default(), 7420, &host),
+            None
         );
     }
 
@@ -391,6 +434,7 @@ mod tests {
             std::fs::write(path, bytes).unwrap();
         };
         write("x86_64-unknown-linux-gnu/hosting-gpu-agent", b"linux");
+        write("x86_64-apple-darwin/hosting-gpu-agent", b"intel mac");
         write("x86_64-pc-windows-gnu/hosting-gpu-agent.exe", b"windows");
         write("x86_64-pc-windows-msvc/hosting-gpu-agent", b"wrong name");
         write("riscv64gc-unknown-linux-gnu/hosting-gpu-agent", b"unknown");
@@ -403,6 +447,7 @@ mod tests {
             listed,
             [
                 ("x86_64-unknown-linux-gnu", AgentOs::Linux),
+                ("x86_64-apple-darwin", AgentOs::Macos),
                 ("x86_64-pc-windows-gnu", AgentOs::Windows),
             ]
         );
