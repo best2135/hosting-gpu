@@ -117,6 +117,22 @@ pub struct EngineInstall {
     pub engine: Engine,
     pub version: String,
     pub path: String,
+    #[serde(default)]
+    pub source: EngineSource,
+}
+
+/// Where the agent learned of an engine install.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum EngineSource {
+    /// Found in a standard install location or on `PATH`.
+    #[default]
+    Detected,
+    /// Added by the owner from the dashboard. Only these can be removed there.
+    Custom,
+    /// Passed to the agent with `--engine`.
+    Flag,
 }
 
 /// One sample, taken by the agent once per second.
@@ -207,6 +223,12 @@ pub enum AgentMessage {
         #[ts(type = "number")]
         deadline_at: UnixMs,
     },
+    /// The engine list after an owner added or removed one. Sent before the
+    /// `EngineChangeResult` it belongs to.
+    EnginesChanged { engines: Vec<EngineInstall> },
+    /// Answers the `AddEngine` or `RemoveEngine` with the same `request_id`,
+    /// with the install added or removed, or why the agent refused.
+    EngineChangeResult { request_id: Uuid, result: Result<EngineInstall, String> },
 }
 
 /// Coordinator to agent.
@@ -222,6 +244,11 @@ pub enum CoordinatorMessage {
     AssignTask { assignment: TaskAssignment },
     /// Kill the engine for this attempt and send `TaskFinished` with `Cancelled`.
     CancelTask { task_id: TaskId, attempt: u32 },
+    /// The owner added an engine from the dashboard. `path` is the executable
+    /// or a folder that holds it, as typed on the host's OS.
+    AddEngine { request_id: Uuid, engine: Engine, path: String },
+    /// The owner removed an engine they added from the dashboard.
+    RemoveEngine { request_id: Uuid, path: String },
 }
 
 /// Coordinator to browser, over `/api/events`.
@@ -353,6 +380,46 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"paused_changed","paused":true}"#);
         assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn engine_changes_round_trip_and_old_installs_read_as_detected() {
+        let old: EngineInstall = serde_json::from_str(
+            r#"{"engine":"blender","version":"4.5","path":"/usr/bin/blender"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.source, EngineSource::Detected);
+
+        let request_id = Uuid::from_u128(7);
+        let add = CoordinatorMessage::AddEngine {
+            request_id,
+            engine: Engine::Unity,
+            path: r"D:\Unity\6000.0.1f1".into(),
+        };
+        let json = serde_json::to_value(&add).unwrap();
+        assert_eq!(json["type"], "add_engine");
+        assert_eq!(serde_json::from_value::<CoordinatorMessage>(json).unwrap(), add);
+
+        let install = EngineInstall {
+            source: EngineSource::Custom,
+            ..old
+        };
+        for msg in [
+            AgentMessage::EngineChangeResult {
+                request_id,
+                result: Ok(install.clone()),
+            },
+            AgentMessage::EngineChangeResult {
+                request_id,
+                result: Err("no such file".into()),
+            },
+            AgentMessage::EnginesChanged {
+                engines: vec![install],
+            },
+        ] {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
+        }
     }
 
     #[test]

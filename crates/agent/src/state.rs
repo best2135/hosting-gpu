@@ -1,5 +1,5 @@
-//! Files the agent keeps between runs: its `host_id`, the `paused` flag, and
-//! per-user session workspaces.
+//! Files the agent keeps between runs: its `host_id`, the `paused` flag, the
+//! engines its owner added, and per-user session workspaces.
 
 use std::{
     fs, io,
@@ -7,8 +7,17 @@ use std::{
 };
 
 use anyhow::Context;
-use protocol::{HostId, TaskId};
+use protocol::{Engine, HostId, TaskId};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// An engine the owner added from the dashboard. Its version is probed again
+/// on each start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedEngine {
+    pub engine: Engine,
+    pub path: String,
+}
 
 #[derive(Clone)]
 pub struct StateDir(PathBuf);
@@ -76,6 +85,29 @@ impl StateDir {
             }
         };
         result.with_context(|| format!("updating {}", path.display()))
+    }
+
+    fn engines_path(&self) -> PathBuf {
+        self.0.join("engines.json")
+    }
+
+    pub fn saved_engines(&self) -> anyhow::Result<Vec<SavedEngine>> {
+        let path = self.engines_path();
+        match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            read => serde_json::from_slice(&read?)
+                .with_context(|| format!("{} is not an engine list", path.display())),
+        }
+        .with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// Replaces `engines.json` whole, so a crash leaves the old list or the new one.
+    pub fn save_engines(&self, engines: &[SavedEngine]) -> anyhow::Result<()> {
+        let path = self.engines_path();
+        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp, serde_json::to_vec_pretty(engines)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))
     }
 }
 
@@ -157,6 +189,29 @@ mod tests {
         state.set_paused(false).unwrap();
         state.set_paused(false).unwrap();
         assert!(!state.is_paused());
+    }
+
+    #[test]
+    fn saved_engines_survive_a_new_state_dir_handle() {
+        let dir = temp_dir("engines");
+        let state = StateDir::new(dir.clone()).unwrap();
+        assert_eq!(state.saved_engines().unwrap(), []);
+        let engines = vec![SavedEngine {
+            engine: Engine::Unity,
+            path: r"D:\Unity\6000.0.1f1\Editor\Unity.exe".into(),
+        }];
+        state.save_engines(&engines).unwrap();
+
+        let reopened = StateDir::new(dir.clone()).unwrap();
+        assert_eq!(reopened.saved_engines().unwrap(), engines);
+        assert_eq!(
+            state_files(&dir),
+            ["engines.json"],
+            "no temp file left behind"
+        );
+
+        fs::write(dir.join("engines.json"), "not json").unwrap();
+        assert!(reopened.saved_engines().is_err());
     }
 
     #[test]

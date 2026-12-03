@@ -7,12 +7,16 @@ use std::{
 };
 
 use protocol::{
-    BrowserEvent, CoordinatorMessage, Engine, GpuSpec, Host, HostId, HostSpec, HostStatus,
-    HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, SessionRuntime, TaskAssignment,
-    TaskId, TaskOutcome, TaskPayload, TaskStatus, Telemetry, UnixMs, UserLogin,
+    BrowserEvent, CoordinatorMessage, Engine, EngineInstall, GpuSpec, Host, HostId, HostSpec,
+    HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, SessionRuntime,
+    TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, Telemetry, UnixMs, UserLogin,
 };
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot,
+};
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::{
     jobs::{
@@ -60,6 +64,9 @@ struct Online {
     paused: bool,
     last_report: MonoMs,
     pending_cancels: VecDeque<(TaskId, u32)>,
+    /// Engine changes sent to this agent and not yet answered. Dropping one
+    /// tells its caller the host went offline.
+    engine_requests: HashMap<Uuid, EngineAnswer>,
 }
 
 impl Online {
@@ -176,14 +183,26 @@ pub enum HelloError {
     NotStored,
 }
 
+/// Why a request only a host's owner may make did not reach its agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PauseError {
+pub enum HostRequestError {
     UnknownHost,
     NotOwner,
     Offline,
     /// The agent is not reading its queue, so the request was not sent.
     AgentBusy,
 }
+
+/// An owner's change to a host's engine list, for its agent to check and apply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineChange {
+    Add { engine: Engine, path: String },
+    Remove { path: String },
+}
+
+/// The agent's answer to an engine change: the install, or why it refused.
+pub type EngineResult = Result<EngineInstall, String>;
+pub type EngineAnswer = oneshot::Sender<EngineResult>;
 
 #[derive(Debug, Default)]
 pub struct Registry {
@@ -289,6 +308,7 @@ impl Registry {
             paused: host.status == HostStatus::Paused,
             last_report: now.mono,
             pending_cancels: VecDeque::new(),
+            engine_requests: HashMap::new(),
         };
         let entry = self.hosts.entry(host.id).or_insert_with(|| Entry {
             owner: host.owner.clone(),
@@ -358,6 +378,27 @@ impl Registry {
         effects
     }
 
+    /// The engine list the agent reports after an owner changed it.
+    pub fn engines_changed(&mut self, conn: ConnId, engines: Vec<EngineInstall>) -> Effects {
+        let Some((id, entry)) = self.connected(conn) else {
+            return Effects::default();
+        };
+        entry.spec.engines = engines;
+        let mut effects = upserted(self.hosts[&id].host(id, self.busy(id)));
+        effects.reschedule = true;
+        effects
+    }
+
+    /// Hands the agent's answer to whoever is waiting on `request_id`.
+    pub fn engine_result(&mut self, conn: ConnId, request_id: Uuid, result: EngineResult) {
+        if let Some((_, entry)) = self.connected(conn)
+            && let Presence::Online(online) = &mut entry.presence
+            && let Some(answer) = online.engine_requests.remove(&request_id)
+        {
+            let _ = answer.send(result);
+        }
+    }
+
     pub fn disconnected(&mut self, conn: ConnId) -> Effects {
         let mut effects = Effects::default();
         if let Some(&id) = self.conns.get(&conn) {
@@ -369,6 +410,14 @@ impl Registry {
     /// Takes offline every host whose agent has not reported for `OFFLINE_AFTER_MS`.
     pub fn tick(&mut self, now: Now) -> Effects {
         let mut effects = self.go_offline_where(|online| online.silent_at(now));
+        // An agent too old to answer engine changes leaves requests whose callers gave up.
+        for entry in self.hosts.values_mut() {
+            if let Presence::Online(online) = &mut entry.presence {
+                online
+                    .engine_requests
+                    .retain(|_, answer| !answer.is_closed());
+            }
+        }
         effects.events.extend(
             std::mem::take(&mut self.log_batches)
                 .into_iter()
@@ -400,28 +449,62 @@ impl Registry {
     /// Asks the host's agent to pause or resume. Status changes only when the
     /// agent confirms with `PausedChanged`.
     pub fn request_pause(
-        &self,
+        &mut self,
         id: HostId,
         caller: &UserLogin,
         paused: bool,
-    ) -> Result<(), PauseError> {
-        let entry = self.hosts.get(&id).ok_or(PauseError::UnknownHost)?;
-        if &entry.owner != caller {
-            return Err(PauseError::NotOwner);
-        }
-        match &entry.presence {
-            Presence::Offline => Err(PauseError::Offline),
-            Presence::Online(online) => match online
-                .agent
-                .try_send(CoordinatorMessage::SetPaused { paused })
-            {
-                Ok(()) => Ok(()),
-                Err(TrySendError::Full(_)) => {
-                    warn!(host = %id.0, "agent is not reading; refused a pause request");
-                    Err(PauseError::AgentBusy)
-                }
-                Err(TrySendError::Closed(_)) => Err(PauseError::Offline),
+    ) -> Result<(), HostRequestError> {
+        self.send_for_owner(id, caller, CoordinatorMessage::SetPaused { paused })
+            .map(drop)
+    }
+
+    /// Asks the host's agent to add or remove an engine. The receiver gets
+    /// the agent's answer, or closes if the host goes offline first.
+    pub fn request_engine_change(
+        &mut self,
+        id: HostId,
+        caller: &UserLogin,
+        change: EngineChange,
+    ) -> Result<oneshot::Receiver<EngineResult>, HostRequestError> {
+        let request_id = Uuid::new_v4();
+        let message = match change {
+            EngineChange::Add { engine, path } => CoordinatorMessage::AddEngine {
+                request_id,
+                engine,
+                path,
             },
+            EngineChange::Remove { path } => CoordinatorMessage::RemoveEngine { request_id, path },
+        };
+        let online = self.send_for_owner(id, caller, message)?;
+        let (answer, receiver) = oneshot::channel();
+        online.engine_requests.insert(request_id, answer);
+        Ok(receiver)
+    }
+
+    /// Sends `message` to the agent of a host that `caller` owns.
+    fn send_for_owner(
+        &mut self,
+        id: HostId,
+        caller: &UserLogin,
+        message: CoordinatorMessage,
+    ) -> Result<&mut Online, HostRequestError> {
+        let entry = self
+            .hosts
+            .get_mut(&id)
+            .ok_or(HostRequestError::UnknownHost)?;
+        if &entry.owner != caller {
+            return Err(HostRequestError::NotOwner);
+        }
+        let Presence::Online(online) = &mut entry.presence else {
+            return Err(HostRequestError::Offline);
+        };
+        match online.agent.try_send(message) {
+            Ok(()) => Ok(online),
+            Err(TrySendError::Full(_)) => {
+                warn!(host = %id.0, "agent is not reading; refused an owner request");
+                Err(HostRequestError::AgentBusy)
+            }
+            Err(TrySendError::Closed(_)) => Err(HostRequestError::Offline),
         }
     }
 
@@ -1374,7 +1457,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             reg.request_pause(host_id(1), &bob(), true),
-            Err(PauseError::NotOwner)
+            Err(HostRequestError::NotOwner)
         );
         assert_eq!(agent.received(), vec![]);
 
@@ -1390,6 +1473,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn engine_lists_from_the_agent_update_and_store_the_host() {
+        let mut reg = Registry::default();
+        let (agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
+        let engines = vec![protocol::EngineInstall {
+            engine: Engine::Blender,
+            version: "4.5.3".into(),
+            path: "/opt/blender/blender".into(),
+            source: protocol::EngineSource::Custom,
+        }];
+
+        let effects = reg.engines_changed(agent.conn, engines.clone());
+        let host = reg.hosts()[0].host.clone();
+        assert_eq!(host.spec.engines, engines);
+        assert_eq!(
+            effects.events,
+            [BrowserEvent::HostUpserted { host: host.clone() }]
+        );
+        assert_eq!(effects.writes, [Write::Host(host)]);
+        assert!(effects.reschedule);
+    }
+
+    #[test]
     fn pausing_an_unknown_or_offline_host_fails() {
         let mut reg = Registry::default();
         let (agent, _) = connect(&mut reg, 1, alice(), host_id(1), false, T0);
@@ -1397,11 +1502,11 @@ pub(crate) mod tests {
 
         assert_eq!(
             reg.request_pause(host_id(1), &alice(), true),
-            Err(PauseError::Offline)
+            Err(HostRequestError::Offline)
         );
         assert_eq!(
             reg.request_pause(host_id(2), &alice(), true),
-            Err(PauseError::UnknownHost)
+            Err(HostRequestError::UnknownHost)
         );
     }
 
@@ -1493,7 +1598,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             reg.request_pause(host_id(1), &alice(), true),
-            Err(PauseError::AgentBusy)
+            Err(HostRequestError::AgentBusy)
         );
 
         assert_eq!(agent.received().len(), AGENT_QUEUE);

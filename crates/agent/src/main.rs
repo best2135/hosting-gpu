@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use protocol::{Engine, EngineInstall};
+use protocol::{Engine, EngineInstall, EngineSource};
 
 use crate::{blobs::BlobStore, state::StateDir};
 
@@ -68,6 +68,7 @@ fn parse_engine(arg: &str) -> Result<EngineInstall, String> {
         engine,
         version: version.into(),
         path: path.into(),
+        source: EngineSource::Flag,
     })
 }
 
@@ -112,6 +113,7 @@ mod tests {
                 engine: Engine::Unreal,
                 version: "5.4".into(),
                 path: "/opt/ue5".into(),
+                source: EngineSource::Flag,
             }
         );
         assert!(parse_engine("godot=4.3=/usr/bin/godot").is_err());

@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::Context;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
     AgentMessage, CoordinatorMessage, EngineInstall, HostId, MAX_MESSAGE_BYTES, TaskAssignment,
@@ -23,10 +24,11 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, protocol::WebSocketConfig},
 };
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::{
     blobs::BlobStore,
-    engines,
+    engines::{self, EngineSet},
     hardware::Hardware,
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
     state::StateDir,
@@ -211,7 +213,7 @@ async fn connect(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
     // Discovery can run several version probes before the coordinator's hello timer starts.
-    let installs = engines::detect(engines);
+    let mut engine_set = EngineSet::load(engines.to_vec(), state, engines::detect());
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -221,7 +223,7 @@ async fn connect(
     )
     .await
     .context("timed out connecting")??;
-    let spec = hardware.spec(installs);
+    let spec = hardware.spec(engine_set.list());
     let runner_env = RunnerEnv {
         engines: spec.engines.clone(),
         gpu_count: spec.gpus.len(),
@@ -250,6 +252,7 @@ async fn connect(
         state,
         blobs,
         runner_env,
+        &mut engine_set,
         hardware,
         &mut reported_paused,
         &mut active,
@@ -265,13 +268,16 @@ async fn session_loop(
     socket: &mut Socket,
     state: &StateDir,
     blobs: &BlobStore,
-    runner_env: RunnerEnv,
+    mut runner_env: RunnerEnv,
+    engine_set: &mut EngineSet,
     hardware: &mut Hardware,
     reported_paused: &mut bool,
     active: &mut ActiveTasks,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
     let (task_events_tx, mut task_events_rx) = mpsc::unbounded_channel::<TaskEvent>();
+    // Checking an added engine can take seconds, so it runs off this loop.
+    let mut engine_checks = FuturesUnordered::new();
     let mut last_heard = Instant::now();
     let mut tick = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(1),
@@ -332,9 +338,27 @@ async fn session_loop(
                     Some(CoordinatorMessage::CancelTask { task_id, attempt }) => {
                         handle_cancel(task_id, attempt, active);
                     }
+                    Some(CoordinatorMessage::AddEngine { request_id, engine, path }) => {
+                        info!(?engine, path, "owner asked to add an engine");
+                        engine_checks.push(async move {
+                            let checked = tokio::task::spawn_blocking(move || engines::resolve(engine, &path))
+                                .await
+                                .unwrap_or_else(|e| Err(format!("checking the engine failed: {e}")));
+                            (request_id, checked)
+                        });
+                    }
+                    Some(CoordinatorMessage::RemoveEngine { request_id, path }) => {
+                        info!(path, "owner asked to remove an engine");
+                        let result = engine_set.remove(state, &path);
+                        engine_changed(socket, engine_set, &mut runner_env, request_id, result).await?;
+                    }
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
                     None => {}
                 }
+            }
+            Some((request_id, checked)) = engine_checks.next() => {
+                let result = checked.and_then(|install| engine_set.add(state, install));
+                engine_changed(socket, engine_set, &mut runner_env, request_id, result).await?;
             }
             Some(event) = task_events_rx.recv() => {
                 match event {
@@ -435,6 +459,35 @@ async fn handle_assign(
         },
     );
     Ok(())
+}
+
+/// Reports an engine change. A success first sends the new list, so the
+/// coordinator has it before the owner hears back.
+async fn engine_changed(
+    socket: &mut Socket,
+    engine_set: &EngineSet,
+    runner_env: &mut RunnerEnv,
+    request_id: Uuid,
+    result: Result<EngineInstall, String>,
+) -> anyhow::Result<()> {
+    match &result {
+        Ok(install) => {
+            info!(
+                path = install.path,
+                version = install.version,
+                "engines changed"
+            );
+            runner_env.engines = engine_set.list();
+            let engines = runner_env.engines.clone();
+            send_with_timeout(socket, &AgentMessage::EnginesChanged { engines }).await?;
+        }
+        Err(e) => warn!("refused an engine change: {e}"),
+    }
+    send_with_timeout(
+        socket,
+        &AgentMessage::EngineChangeResult { request_id, result },
+    )
+    .await
 }
 
 fn handle_cancel(task_id: TaskId, attempt: u32, active: &ActiveTasks) {

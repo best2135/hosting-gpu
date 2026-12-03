@@ -2396,16 +2396,19 @@ mod tests {
                 engine: Engine::Unreal,
                 version: "5.4.2".into(),
                 path: "/opt/ue54/Engine/Binaries/Linux/UnrealEditor-Cmd".into(),
+                source: Default::default(),
             },
             EngineInstall {
                 engine: Engine::Unreal,
                 version: "5.5.0".into(),
                 path: "/opt/ue55/Engine/Binaries/Linux/UnrealEditor-Cmd".into(),
+                source: Default::default(),
             },
             EngineInstall {
                 engine: Engine::Unity,
                 version: "6000.0.1f1".into(),
                 path: "/opt/unity6/Editor/Unity".into(),
+                source: Default::default(),
             },
         ];
 
