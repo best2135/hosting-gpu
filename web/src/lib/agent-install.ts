@@ -14,6 +14,13 @@ export function installCommand(os: AgentOs, coordinatorUrl: string): string {
     : `curl -fsSL ${coordinatorUrl}/install.sh | sh`
 }
 
+/** The one line that installs the `hosting-gpu` CLI and registers its MCP server with the AI agents it finds. */
+export function mcpInstallCommand(os: AgentOs, coordinatorUrl: string): string {
+  return os === "windows"
+    ? `irm ${coordinatorUrl}/install-mcp.ps1 | iex`
+    : `curl -fsSL ${coordinatorUrl}/install-mcp.sh | sh`
+}
+
 /**
  * The visitor's desktop OS, from `navigator.userAgentData.platform` when the browser has it, else the user agent.
  * Phones and tablets get null: the agent doesn't run there.
@@ -27,6 +34,14 @@ export function visitorOs(userAgent: string, platform?: string): AgentOs | null 
   if (/Macintosh|Mac OS X/.test(userAgent)) return "macos"
   if (/Linux|X11|CrOS/.test(userAgent)) return "linux"
   return null
+}
+
+type NavigatorWithHints = Navigator & { userAgentData?: { platform?: string } }
+
+/** This browser's desktop OS. */
+export function detectedOs(): AgentOs | null {
+  const nav = navigator as NavigatorWithHints
+  return visitorOs(nav.userAgent, nav.userAgentData?.platform)
 }
 
 /** The tab to open: the visitor's OS when there is a build for it, else the first OS that has one. */

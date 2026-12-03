@@ -2094,8 +2094,9 @@ const server = createServer(async (request, response) => {
 
   if (request.method === "GET" && pathname === "/api/coordinator") return json(response, 200, coordinatorInfo)
   if (request.method === "GET" && pathname === "/api/agent/builds") return json(response, 200, agentBuilds)
-  if (request.method === "GET" && (pathname === "/install.sh" || pathname === "/install.ps1")) {
-    return text(response, 200, `# Stub ${pathname.slice(1)} from the fake coordinator; the real one installs the agent.\n`)
+  if (request.method === "GET" && pathname === "/api/cli/builds") return json(response, 200, agentBuilds)
+  if (request.method === "GET" && /^\/install(-mcp)?\.(sh|ps1)$/.test(pathname)) {
+    return text(response, 200, `# Stub ${pathname.slice(1)} from the fake coordinator; the real one installs the agent or the CLI.\n`)
   }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())

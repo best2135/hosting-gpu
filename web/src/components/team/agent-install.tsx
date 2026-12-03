@@ -4,7 +4,7 @@ import { CopyCommand } from "@/components/copy-command"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { AgentBuild } from "@/gen/AgentBuild"
 import type { AgentOs } from "@/gen/AgentOs"
-import { INSTALL_OSES, initialOs, installCommand, visitorOs } from "@/lib/agent-install"
+import { detectedOs, INSTALL_OSES, initialOs, installCommand } from "@/lib/agent-install"
 import { useJson } from "@/lib/api"
 import { agentSocketUrl, coordinatorHttpUrl, REPO_URL } from "@/lib/coordinator-url"
 import { cn } from "@/lib/utils"
@@ -13,13 +13,6 @@ const WHERE_IT_GOES: Record<AgentOs, string> = {
   linux: "Installs to ~/.local/bin and runs as a systemd user service, so it starts again after a reboot.",
   macos: "Installs to ~/.local/bin and runs as a launchd agent, so it starts again after a reboot.",
   windows: "Run it in PowerShell. Installs to %LOCALAPPDATA%\\hosting-gpu and starts at every sign-in.",
-}
-
-type NavigatorWithHints = Navigator & { userAgentData?: { platform?: string } }
-
-function detectedOs(): AgentOs | null {
-  const nav = navigator as NavigatorWithHints
-  return visitorOs(nav.userAgent, nav.userAgentData?.platform)
 }
 
 /**
@@ -47,26 +40,31 @@ export function AgentInstall({ className }: { className?: string }) {
       </div>
     )
   }
+  const url = coordinatorHttpUrl(coordinator)
   return (
     <InstallTabs
       key={first}
       first={first}
       available={new Set(builds.map((build) => build.os))}
-      url={coordinatorHttpUrl(coordinator)}
+      command={(os) => installCommand(os, url)}
+      notes={WHERE_IT_GOES}
       className={className}
     />
   )
 }
 
-function InstallTabs({
+/** One copyable command per OS, with a note under it. OSes without a build show as disabled tabs. */
+export function InstallTabs({
   first,
   available,
-  url,
+  command,
+  notes,
   className,
 }: {
   first: AgentOs
   available: ReadonlySet<AgentOs>
-  url: string
+  command: (os: AgentOs) => string
+  notes: Record<AgentOs, string>
   className?: string
 }) {
   const [os, setOs] = useState<AgentOs>(first)
@@ -87,8 +85,8 @@ function InstallTabs({
       </TabsList>
       {INSTALL_OSES.filter(({ os }) => available.has(os)).map(({ os }) => (
         <TabsContent key={os} value={os} className="flex flex-col gap-2">
-          <CopyCommand text={installCommand(os, url)} />
-          <p className="text-xs text-muted-foreground">{WHERE_IT_GOES[os]}</p>
+          <CopyCommand text={command(os)} />
+          <p className="text-xs text-muted-foreground">{notes[os]}</p>
         </TabsContent>
       ))}
     </Tabs>

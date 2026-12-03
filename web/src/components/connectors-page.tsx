@@ -1,9 +1,14 @@
-import { Check, Clapperboard, Copy, Download, Film, Layers, Plug, Terminal } from "lucide-react"
+import { Bot, Check, Clapperboard, Copy, Download, Film, Layers, Plug, Terminal } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
 import { useDashboard } from "@/app/dashboard-context"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { surface } from "@/components/ui/section-card"
+import { InstallTabs } from "@/components/team/agent-install"
+import type { AgentBuild } from "@/gen/AgentBuild"
+import type { AgentOs } from "@/gen/AgentOs"
+import { detectedOs, initialOs, mcpInstallCommand } from "@/lib/agent-install"
+import { useJson } from "@/lib/api"
 import { coordinatorHttpUrl } from "@/lib/coordinator-url"
 import { cn } from "@/lib/utils"
 
@@ -109,6 +114,60 @@ function CopyButton({ value, label = "Copy", tone = "default" }: { value: string
   )
 }
 
+const MCP_NOTES: Record<AgentOs, string> = {
+  linux:
+    "Installs hosting-gpu to ~/.local/bin, then registers its MCP server with Claude Code, Codex and Antigravity if they're installed. Run it again to update.",
+  macos:
+    "Installs hosting-gpu to ~/.local/bin, then registers its MCP server with Claude Code, Codex and Antigravity if they're installed. Run it again to update.",
+  windows:
+    "Run it in PowerShell. Installs hosting-gpu to %LOCALAPPDATA%\\hosting-gpu, then registers its MCP server with Claude Code, Codex and Antigravity if they're installed. Run it again to update.",
+}
+
+/** The one-line install for the `hosting-gpu` CLI and MCP server, so AI agents can use this farm's GPUs. */
+function McpInstall({ coordinatorUrl }: { coordinatorUrl: string }) {
+  const { remote } = useJson<AgentBuild[]>("/api/cli/builds")
+  const builds = remote.status === "ok" ? remote.data : []
+  const first = initialOs(builds, detectedOs())
+
+  return (
+    <section className={cn(surface, "flex flex-col gap-4 p-5 lg:flex-row lg:gap-8")}>
+      <div className="flex shrink-0 items-start gap-3 lg:w-72">
+        <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-foreground ring-1 ring-border ring-inset">
+          <Bot aria-hidden className="size-5" />
+        </div>
+        <div className="min-w-0">
+          <h2 className="text-[15px] font-semibold tracking-tight">AI agents (MCP)</h2>
+          <p className="mt-0.5 text-[11px] font-medium text-muted-foreground">Claude Code, Codex, Antigravity</p>
+          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+            Lets an agent list hosts, run scripts and containers, start sessions and render on this farm. After installing,
+            start a new session and ask it which GPUs are free.
+          </p>
+        </div>
+      </div>
+      <div className="min-w-0 flex-1">
+        {remote.status === "loading" ? (
+          <div aria-busy className="h-24 animate-pulse rounded-lg bg-muted" />
+        ) : first ? (
+          <InstallTabs
+            key={first}
+            first={first}
+            available={new Set(builds.map((build) => build.os))}
+            command={(os) => mcpInstallCommand(os, coordinatorUrl)}
+            notes={MCP_NOTES}
+          />
+        ) : (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            This coordinator has no prebuilt CLI yet. Its owner can offer a one-line install by running{" "}
+            <code className="font-mono">scripts/build-agent.sh</code>, or build it from a checkout with{" "}
+            <code className="font-mono">cargo install --path crates/cli</code> and register{" "}
+            <code className="font-mono">hosting-gpu mcp</code> as a stdio MCP server.
+          </p>
+        )}
+      </div>
+    </section>
+  )
+}
+
 export function ConnectorsPage() {
   const coordinatorUrl = coordinatorHttpUrl(useDashboard().coordinator)
 
@@ -118,7 +177,8 @@ export function ConnectorsPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Connectors</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Native submitters for Blender, Unity, and Unreal Engine 5 that send jobs straight to this farm.
+            Native submitters for Blender, Unity, and Unreal Engine 5, and an MCP server for AI agents, that send jobs
+            straight to this farm.
           </p>
         </div>
         <Link to="/jobs/new" className={buttonVariants({ variant: "outline" })}>
@@ -195,6 +255,8 @@ export function ConnectorsPage() {
           )
         })}
       </div>
+
+      <McpInstall coordinatorUrl={coordinatorUrl} />
     </div>
   )
 }

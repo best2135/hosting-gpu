@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { AgentBuild } from "../src/gen/AgentBuild.ts"
-import { initialOs, installCommand, visitorOs } from "../src/lib/agent-install.ts"
+import { initialOs, installCommand, mcpInstallCommand, visitorOs } from "../src/lib/agent-install.ts"
 
 const build = (os: AgentBuild["os"]): AgentBuild => ({
   target: `x86_64-${os}`,
@@ -16,6 +16,13 @@ test("each OS gets the one-liner for its shell", () => {
   assert.equal(installCommand("linux", url), "curl -fsSL http://renderbox.tail1234.ts.net:7420/install.sh | sh")
   assert.equal(installCommand("macos", url), "curl -fsSL http://renderbox.tail1234.ts.net:7420/install.sh | sh")
   assert.equal(installCommand("windows", url), "irm http://renderbox.tail1234.ts.net:7420/install.ps1 | iex")
+})
+
+test("the MCP install has its own script per shell", () => {
+  const url = "http://renderbox.tail1234.ts.net:7420"
+  assert.equal(mcpInstallCommand("linux", url), "curl -fsSL http://renderbox.tail1234.ts.net:7420/install-mcp.sh | sh")
+  assert.equal(mcpInstallCommand("macos", url), "curl -fsSL http://renderbox.tail1234.ts.net:7420/install-mcp.sh | sh")
+  assert.equal(mcpInstallCommand("windows", url), "irm http://renderbox.tail1234.ts.net:7420/install-mcp.ps1 | iex")
 })
 
 test("the visitor's OS comes from client hints first, then the user agent, and phones have none", () => {

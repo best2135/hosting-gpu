@@ -205,7 +205,14 @@ cd web && pnpm lint && pnpm build
 
 ## Use with AI Agents (Claude Code, Codex, Antigravity)
 
-Install the `hosting-gpu` CLI / stdio MCP server (`~/.local/bin/hosting-gpu`), the cross-agent `hosting-gpu` skill, and global MCP registrations for Claude Code, Codex, and Antigravity with one script:
+On any machine that can reach the coordinator, one line installs the `hosting-gpu` CLI / stdio MCP server, saves the coordinator's address, registers the server with Claude Code, Codex, and Antigravity (whichever are installed), and installs the `hosting-gpu` skill. The dashboard's Connectors page shows it with your coordinator's address filled in:
+
+```bash
+curl -fsSL http://100.65.213.80:7420/install-mcp.sh | sh      # Linux, macOS
+irm http://100.65.213.80:7420/install-mcp.ps1 | iex           # Windows PowerShell
+```
+
+The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `agent-dist/` next to the agent. From a checkout, the same setup is:
 
 ```bash
 ./scripts/install-agent-tools.sh
