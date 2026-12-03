@@ -78,10 +78,12 @@ impl Tool {
 #[derive(Clone)]
 pub struct AgentDist {
     dir: Arc<PathBuf>,
-    hashes: Arc<Mutex<HashMap<(Tool, &'static str), (FileStamp, String)>>>,
+    hashes: Arc<Mutex<HashCache>>,
 }
 
 type FileStamp = (u64, Option<SystemTime>);
+/// SHA-256 by tool and target, with the size and mtime it was computed for.
+type HashCache = HashMap<(Tool, &'static str), (FileStamp, String)>;
 
 #[derive(Clone)]
 struct DistState {
