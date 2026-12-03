@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { Host } from "../src/gen/Host.ts"
 import type { Job } from "../src/gen/Job.ts"
 import type { Member } from "../src/gen/Member.ts"
-import { initials, isNewcomer, memberRows, missingOwners, shareProgress } from "../src/lib/team.ts"
+import { initials, memberRows, needsOnboarding, missingOwners, shareProgress } from "../src/lib/team.ts"
 import { sampleJob } from "../src/lib/samples.ts"
 import { host } from "./fixtures.ts"
 
@@ -72,11 +72,11 @@ test("initials come from the name, or the login's local part", () => {
   assert.equal(initials(""), "?")
 })
 
-test("a newcomer owns no host and has submitted no job", () => {
-  const hosts = [ownedHost("a", "maya@github", "idle", [])]
-  assert.equal(isNewcomer("me@dev", hosts, [job("1", "maya@github", "running")]), true)
-  assert.equal(isNewcomer("maya@github", hosts, []), false)
-  assert.equal(isNewcomer("me@dev", [], [job("1", "me@dev", "failed")]), false)
+test("onboarding is offered until one of your machines is sharing", () => {
+  const hosts = [ownedHost("a", "maya@github", "idle", []), ownedHost("b", "me@dev", "offline", [])]
+  assert.equal(needsOnboarding("me@dev", hosts), true)
+  assert.equal(needsOnboarding("maya@github", hosts), false)
+  assert.equal(needsOnboarding("me@dev", [...hosts, ownedHost("c", "me@dev", "paused", [])]), false)
 })
 
 test("missingOwners lists each host owner the member list doesn't know yet, once and sorted", () => {
