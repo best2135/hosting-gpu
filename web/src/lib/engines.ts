@@ -1,5 +1,5 @@
-import type { Engine } from "@/gen/Engine"
-import type { EngineSource } from "@/gen/EngineSource"
+import type { Engine } from "../gen/Engine.ts"
+import type { EngineSource } from "../gen/EngineSource.ts"
 
 export const ENGINES: readonly Engine[] = ["blender", "unreal", "unity"]
 
