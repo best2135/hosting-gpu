@@ -49,3 +49,11 @@ export function enginePathPlaceholder(engine: Engine, platform: Platform): strin
 export function cleanEnginePath(raw: string): string {
   return raw.trim().replace(/^(["'])(.*)\1$/s, "$2").trim()
 }
+
+/** Matches a requested version or a prefix ending at a version component. */
+export function engineVersionMatches(installed: string, requested: string): boolean {
+  if (!requested) return true
+  if (!installed.startsWith(requested)) return false
+  const rest = installed.slice(requested.length)
+  return !rest || /^[.-]/.test(rest) || (/\d$/.test(requested) && /^[abfp]\d/.test(rest))
+}

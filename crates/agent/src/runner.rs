@@ -944,29 +944,38 @@ pub fn find_engine<'a>(
     kind: Engine,
     version_prefix: Option<&str>,
 ) -> Option<&'a EngineInstall> {
-    let prefix = version_prefix.filter(|p| !p.is_empty());
-    let Some(prefix) = prefix else {
-        return engines.iter().find(|e| e.engine == kind);
-    };
+    let candidates = || engines.iter().filter(|e| e.engine == kind);
+    if let Some(exact) = version_prefix
+        .filter(|v| !v.is_empty())
+        .and_then(|v| candidates().find(|e| e.version == v))
+    {
+        return Some(exact);
+    }
 
-    // Prefer exact match, then boundary-aligned prefix (e.g. "5.4" -> "5.4.2"),
-    // then any starts_with match.
-    engines
-        .iter()
-        .find(|e| e.engine == kind && e.version == prefix)
-        .or_else(|| {
-            engines.iter().find(|e| {
-                e.engine == kind
-                    && e.version
-                        .strip_prefix(prefix)
-                        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
-            })
-        })
-        .or_else(|| {
-            engines
-                .iter()
-                .find(|e| e.engine == kind && e.version.starts_with(prefix))
-        })
+    candidates()
+        .filter(|e| version_prefix.is_none_or(|v| protocol::engine_version_matches(&e.version, v)))
+        .min_by_key(|e| std::cmp::Reverse(engine_version_key(&e.version)))
+}
+
+fn engine_version_key(version: &str) -> (Vec<u64>, Option<(char, u64)>) {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (numeric, suffix) = version.split_at(end);
+    let parts = numeric
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    let release = suffix
+        .chars()
+        .next()
+        .filter(|c| matches!(c, 'a' | 'b' | 'f' | 'p'));
+    let revision = suffix.get(1..).and_then(|s| {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        s[..end].parse().ok()
+    });
+    (parts, release.zip(revision))
 }
 
 pub fn container_name(task_id: TaskId, attempt: u32) -> String {
@@ -2387,6 +2396,53 @@ mod tests {
             false,
         ));
         assert!(!cpu.iter().any(|a| a == "--gpus"));
+    }
+
+    #[test]
+    fn selects_newest_matching_engine_and_prefers_exact_versions() {
+        let installs = |engine, versions: &[&str]| -> Vec<_> {
+            versions
+                .iter()
+                .map(|version| EngineInstall {
+                    engine,
+                    version: (*version).into(),
+                    path: String::new(),
+                    source: Default::default(),
+                })
+                .collect()
+        };
+        let blender = installs(Engine::Blender, &["unknown", "4.2", "3.6", "4.10"]);
+        assert_eq!(
+            find_engine(&blender, Engine::Blender, None)
+                .unwrap()
+                .version,
+            "4.10"
+        );
+
+        let unity = installs(
+            Engine::Unity,
+            &["6000.0.42f2", "6000.0.41p1", "6000.0.42b99", "6000.0.42f10"],
+        );
+        assert_eq!(
+            find_engine(&unity, Engine::Unity, None).unwrap().version,
+            "6000.0.42f10"
+        );
+        assert_eq!(
+            find_engine(&unity, Engine::Unity, Some("6000.0.42"))
+                .unwrap()
+                .version,
+            "6000.0.42f10"
+        );
+        assert!(find_engine(&unity, Engine::Unity, Some("6000.0.42f1")).is_none());
+
+        let unreal = installs(Engine::Unreal, &["5.10", "5.4.3", "5.4"]);
+        assert!(find_engine(&unreal, Engine::Unreal, Some("5.1")).is_none());
+        assert_eq!(
+            find_engine(&unreal, Engine::Unreal, Some("5.4"))
+                .unwrap()
+                .version,
+            "5.4"
+        );
     }
 
     #[test]

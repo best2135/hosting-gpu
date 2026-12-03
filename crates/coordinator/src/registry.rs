@@ -1058,7 +1058,8 @@ fn eligible_slot(spec: &JobSpec, host: &HostSpec, gpu: Option<&GpuSpec>) -> bool
     let installed = |engine, version: Option<&str>| {
         gpu.is_some()
             && host.engines.iter().any(|install| {
-                install.engine == engine && version.is_none_or(|v| install.version.starts_with(v))
+                install.engine == engine
+                    && version.is_none_or(|v| protocol::engine_version_matches(&install.version, v))
             })
     };
     let (min_vram_bytes, min_cuda, gpu_required) = match spec {

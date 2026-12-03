@@ -4,6 +4,7 @@ import type { JobSpec } from "../gen/JobSpec.ts"
 import type { SessionRuntime } from "../gen/SessionRuntime.ts"
 import type { Task } from "../gen/Task.ts"
 import type { TaskPayload } from "../gen/TaskPayload.ts"
+import { engineVersionMatches } from "./engines.ts"
 import { formatBytes } from "./format.ts"
 import { formatFrameRange } from "./frames.ts"
 
@@ -452,7 +453,7 @@ export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMism
       const installs = engines.filter((install) => install.engine === query.engine)
       if (installs.length === 0) return [{ code: "engine_missing", label: `${name} not installed` }]
       const prefix = query.engine === "blender" ? null : query.engineVersion?.trim() || null
-      if (prefix && !installs.some((install) => install.version.startsWith(prefix))) {
+      if (prefix && !installs.some((install) => engineVersionMatches(install.version, prefix))) {
         return [{ code: "engine_version", label: `No ${name} ${prefix} install` }]
       }
       return []

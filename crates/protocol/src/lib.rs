@@ -121,6 +121,18 @@ pub struct EngineInstall {
     pub source: EngineSource,
 }
 
+/// Matches a requested version or a prefix ending at a version component.
+pub fn engine_version_matches(installed: &str, requested: &str) -> bool {
+    requested.is_empty()
+        || installed.strip_prefix(requested).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(['.', '-'])
+                || (requested.ends_with(|c: char| c.is_ascii_digit())
+                    && rest.starts_with(['a', 'b', 'f', 'p'])
+                    && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        })
+}
+
 /// Where the agent learned of an engine install.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -372,6 +384,24 @@ pub enum AgentArch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn engine_version_prefixes_end_at_component_boundaries() {
+        for (installed, requested, matches) in [
+            ("5.4.3", "5.4.3", true),
+            ("5.4.3", "5.4", true),
+            ("5.4.3", "", true),
+            ("5.10", "5.1", false),
+            ("5.4.30", "5.4.3", false),
+            ("5.4-custom", "5.4", true),
+            ("2022.3.60f1", "2022.3", true),
+            ("2022.3.60f1", "2022.3.60", true),
+            ("2022.3.60f1", "2022.3.6", false),
+            ("2022.3.60f10", "2022.3.60f1", false),
+        ] {
+            assert_eq!(super::engine_version_matches(installed, requested), matches);
+        }
+    }
+
     use super::*;
 
     #[test]
