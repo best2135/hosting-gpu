@@ -1,16 +1,17 @@
-import { PlugZap } from "lucide-react"
+import { PlugZap, Plus } from "lucide-react"
+import { Link } from "react-router"
 import { useMemo } from "react"
 import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { ActiveSessionsSection } from "@/components/active-sessions"
 import { CoordinatorError } from "@/components/coordinator-error"
-import { CopyCommand } from "@/components/copy-command"
 import { FleetSummary } from "@/components/fleet-summary"
 import { HostCard } from "@/components/host-card"
+import { buttonVariants } from "@/components/ui/button"
+import { AgentInstall } from "@/components/team/agent-install"
 import { WelcomeBanner } from "@/components/team/welcome-banner"
 import { EmptyState, Section } from "@/components/ui/section-card"
 import type { HostStatus } from "@/gen/HostStatus"
-import { agentSocketUrl } from "@/lib/coordinator-url"
 import { fleetStats } from "@/lib/fleet"
 import type { HostEntry } from "@/lib/hosts-store"
 import { activeJobsForHost, activeSessions } from "@/lib/jobs-store"
@@ -32,9 +33,15 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
   const sessions = useMemo(() => activeSessions(jobs).length, [jobs])
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Fleet</h1>
-        <p className="text-sm text-muted-foreground">Friend GPUs on the tailnet, live.</p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Fleet</h1>
+          <p className="text-sm text-muted-foreground">Friend GPUs on the tailnet, live.</p>
+        </div>
+        <Link to="/welcome" className={buttonVariants({ variant: "outline" })}>
+          <Plus data-icon="inline-start" />
+          Add a machine
+        </Link>
       </div>
       <FleetSummary stats={stats} sessions={sessions} />
       <ActiveSessionsSection />
@@ -56,7 +63,7 @@ function HostGrid({ entries }: { entries: HostEntry[] }) {
 
 export function HostsPage() {
   const dashboard = useDashboard()
-  const { hosts, coordinator, retryNow } = dashboard
+  const { hosts, retryNow } = dashboard
   const entries = useMemo(() => (hosts ? sortEntries(hosts.values()) : null), [hosts])
   const block = coordinatorBlock(dashboard)
 
@@ -73,8 +80,8 @@ export function HostsPage() {
               tone="brand"
               icon={<PlugZap />}
               title="No hosts yet"
-              description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run this once and it shows up here within a second."
-              action={<CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />}
+              description="A host is a friend's machine that lends its GPU to the farm. On a machine in the tailnet, run the installer once. It shows up here within seconds and comes back after every reboot."
+              action={<AgentInstall className="w-full" />}
             />
           ) : (
             <HostGrid entries={entries} />

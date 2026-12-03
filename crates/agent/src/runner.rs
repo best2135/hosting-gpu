@@ -342,7 +342,7 @@ fn prepare_run(
             }
             Ok(PreparedRun {
                 label: "blender",
-                program: PathBuf::from(&install.path),
+                program: crate::engines::executable(Engine::Blender, Path::new(&install.path)),
                 args,
                 envs,
                 current_dir: None,
@@ -467,7 +467,7 @@ fn prepare_run(
                 !assignment.inputs.is_empty(),
             )
             .map_err(|e| format!("invalid project_file path: {e:#}"))?;
-            let program = resolve_unreal_executable(Path::new(&install.path));
+            let program = crate::engines::executable(Engine::Unreal, Path::new(&install.path));
             let args = unreal_args(&project_path, work_dir, map, sequence, config, frames);
 
             let mut envs = vec![
@@ -524,7 +524,7 @@ fn prepare_run(
 
             let project_path = resolve_unity_project_path(work_dir, project_dir)
                 .map_err(|e| format!("invalid project_dir path: {e:#}"))?;
-            let program = resolve_unity_executable(Path::new(&install.path));
+            let program = crate::engines::executable(Engine::Unity, Path::new(&install.path));
             let args = unity_args(
                 &project_path,
                 execute_method,
@@ -944,29 +944,38 @@ pub fn find_engine<'a>(
     kind: Engine,
     version_prefix: Option<&str>,
 ) -> Option<&'a EngineInstall> {
-    let prefix = version_prefix.filter(|p| !p.is_empty());
-    let Some(prefix) = prefix else {
-        return engines.iter().find(|e| e.engine == kind);
-    };
+    let candidates = || engines.iter().filter(|e| e.engine == kind);
+    if let Some(exact) = version_prefix
+        .filter(|v| !v.is_empty())
+        .and_then(|v| candidates().find(|e| e.version == v))
+    {
+        return Some(exact);
+    }
 
-    // Prefer exact match, then boundary-aligned prefix (e.g. "5.4" -> "5.4.2"),
-    // then any starts_with match.
-    engines
-        .iter()
-        .find(|e| e.engine == kind && e.version == prefix)
-        .or_else(|| {
-            engines.iter().find(|e| {
-                e.engine == kind
-                    && e.version
-                        .strip_prefix(prefix)
-                        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
-            })
-        })
-        .or_else(|| {
-            engines
-                .iter()
-                .find(|e| e.engine == kind && e.version.starts_with(prefix))
-        })
+    candidates()
+        .filter(|e| version_prefix.is_none_or(|v| protocol::engine_version_matches(&e.version, v)))
+        .min_by_key(|e| std::cmp::Reverse(engine_version_key(&e.version)))
+}
+
+fn engine_version_key(version: &str) -> (Vec<u64>, Option<(char, u64)>) {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (numeric, suffix) = version.split_at(end);
+    let parts = numeric
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    let release = suffix
+        .chars()
+        .next()
+        .filter(|c| matches!(c, 'a' | 'b' | 'f' | 'p'));
+    let revision = suffix.get(1..).and_then(|s| {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        s[..end].parse().ok()
+    });
+    (parts, release.zip(revision))
 }
 
 pub fn container_name(task_id: TaskId, attempt: u32) -> String {
@@ -1004,41 +1013,11 @@ fn resolve_unreal_project_path(
     Ok(work_dir.join(validate_rel_path(project_file)?))
 }
 
-fn resolve_unreal_executable(install_path: &Path) -> PathBuf {
-    if install_path.is_dir() {
-        let nested = install_path.join("Engine/Binaries/Linux/UnrealEditor-Cmd");
-        if nested.is_file() {
-            return nested;
-        }
-        let direct = install_path.join("UnrealEditor-Cmd");
-        if direct.is_file() {
-            return direct;
-        }
-        return nested;
-    }
-    install_path.to_path_buf()
-}
-
 fn resolve_unity_project_path(work_dir: &Path, project_dir: &str) -> anyhow::Result<PathBuf> {
     if project_dir == "." {
         return Ok(work_dir.to_path_buf());
     }
     Ok(work_dir.join(validate_rel_path(project_dir)?))
-}
-
-fn resolve_unity_executable(install_path: &Path) -> PathBuf {
-    if install_path.is_dir() {
-        let nested = install_path.join("Editor/Unity");
-        if nested.is_file() {
-            return nested;
-        }
-        let direct = install_path.join("Unity");
-        if direct.is_file() {
-            return direct;
-        }
-        return nested;
-    }
-    install_path.to_path_buf()
 }
 
 fn outcome_for_cancel(reason: CancelReason) -> Option<TaskOutcome> {
@@ -1541,7 +1520,7 @@ async fn wait_cancel_beyond_reclaim(
 /// Terminates the workload process group and, for container workloads, forcefully
 /// removes the Docker container so no orphan container lingers after cancel or disconnect.
 async fn cleanup_process(child: &mut Child, label: &str, container_name: Option<&str>) {
-    signal_terminate(child);
+    signal_terminate(child).await;
     if let Some(name) = container_name {
         docker_rm_force(name, DOCKER_RM_TIMEOUT).await;
     }
@@ -1551,7 +1530,7 @@ async fn cleanup_process(child: &mut Child, label: &str, container_name: Option<
     }
 }
 
-fn signal_terminate(child: &mut Child) {
+async fn signal_terminate(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: signaling the process group created by `process_group(0)`.
@@ -1559,8 +1538,24 @@ fn signal_terminate(child: &mut Child) {
             libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
         }
     }
-    #[cfg(not(unix))]
+    // Windows has no SIGTERM, so the whole tree ends at once.
+    #[cfg(windows)]
     {
+        if let Some(pid) = child.id() {
+            let mut taskkill = Command::new("taskkill");
+            taskkill
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if tokio::time::timeout(Duration::from_secs(2), taskkill.status())
+                .await
+                .is_err()
+            {
+                warn!(pid, "taskkill timed out");
+            }
+        }
         let _ = child.start_kill();
     }
 }
@@ -2404,22 +2399,72 @@ mod tests {
     }
 
     #[test]
+    fn selects_newest_matching_engine_and_prefers_exact_versions() {
+        let installs = |engine, versions: &[&str]| -> Vec<_> {
+            versions
+                .iter()
+                .map(|version| EngineInstall {
+                    engine,
+                    version: (*version).into(),
+                    path: String::new(),
+                    source: Default::default(),
+                })
+                .collect()
+        };
+        let blender = installs(Engine::Blender, &["unknown", "4.2", "3.6", "4.10"]);
+        assert_eq!(
+            find_engine(&blender, Engine::Blender, None)
+                .unwrap()
+                .version,
+            "4.10"
+        );
+
+        let unity = installs(
+            Engine::Unity,
+            &["6000.0.42f2", "6000.0.41p1", "6000.0.42b99", "6000.0.42f10"],
+        );
+        assert_eq!(
+            find_engine(&unity, Engine::Unity, None).unwrap().version,
+            "6000.0.42f10"
+        );
+        assert_eq!(
+            find_engine(&unity, Engine::Unity, Some("6000.0.42"))
+                .unwrap()
+                .version,
+            "6000.0.42f10"
+        );
+        assert!(find_engine(&unity, Engine::Unity, Some("6000.0.42f1")).is_none());
+
+        let unreal = installs(Engine::Unreal, &["5.10", "5.4.3", "5.4"]);
+        assert!(find_engine(&unreal, Engine::Unreal, Some("5.1")).is_none());
+        assert_eq!(
+            find_engine(&unreal, Engine::Unreal, Some("5.4"))
+                .unwrap()
+                .version,
+            "5.4"
+        );
+    }
+
+    #[test]
     fn builds_unreal_and_unity_args_and_matches_engine_versions() {
         let engines = vec![
             EngineInstall {
                 engine: Engine::Unreal,
                 version: "5.4.2".into(),
                 path: "/opt/ue54/Engine/Binaries/Linux/UnrealEditor-Cmd".into(),
+                source: Default::default(),
             },
             EngineInstall {
                 engine: Engine::Unreal,
                 version: "5.5.0".into(),
                 path: "/opt/ue55/Engine/Binaries/Linux/UnrealEditor-Cmd".into(),
+                source: Default::default(),
             },
             EngineInstall {
                 engine: Engine::Unity,
                 version: "6000.0.1f1".into(),
                 path: "/opt/unity6/Editor/Unity".into(),
+                source: Default::default(),
             },
         ];
 

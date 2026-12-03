@@ -6,6 +6,7 @@ import path from "node:path"
 import { parseArgs } from "node:util"
 import { deflateSync } from "node:zlib"
 import { WebSocket, WebSocketServer } from "ws"
+import type { AgentBuild } from "../src/gen/AgentBuild.ts"
 import type { Artifact } from "../src/gen/Artifact.ts"
 import type { BlobHash } from "../src/gen/BlobHash.ts"
 import type { BlobList } from "../src/gen/BlobList.ts"
@@ -60,6 +61,8 @@ const { values: options } = parseArgs({
     "web-dir": { type: "string" },
     /** Answer every /api route with 401, as the real coordinator does for a caller Tailscale can't name. */
     anonymous: { type: "boolean" },
+    /** Which OSes have an agent build, comma-separated, or "none" to show the build-from-source fallback. */
+    "agent-builds": { type: "string", default: "linux,macos,windows" },
   },
 })
 
@@ -78,6 +81,15 @@ const seedJobs = options.jobs !== "empty" && hostCount > 0
 const login = options.login
 const loginName = login.split("@")[0] || login
 const coordinatorInfo: CoordinatorInfo = { dns_name: "renderbox.tail4f2a9c.ts.net", tailscale_ipv4: "100.101.12.7" }
+const agentBuilds: AgentBuild[] = (
+  [
+    { target: "x86_64-unknown-linux-gnu", os: "linux", arch: "x86_64", size_bytes: 6_810_264 },
+    { target: "aarch64-apple-darwin", os: "macos", arch: "aarch64", size_bytes: 7_402_112 },
+    { target: "x86_64-pc-windows-msvc", os: "windows", arch: "x86_64", size_bytes: 8_115_200 },
+  ] satisfies Omit<AgentBuild, "sha256">[]
+)
+  .filter((build) => options["agent-builds"].split(",").includes(build.os))
+  .map((build) => ({ ...build, sha256: createHash("sha256").update(build.target).digest("hex") }))
 const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1), profile_pic_url: null }
 
 type GpuModel = Omit<GpuSpec, "index" | "uuid">
@@ -109,20 +121,26 @@ const fedora = { os: "Fedora Linux 42", kernel: "6.14.5-300.fc42.x86_64" }
 const windows = { os: "Windows 11 Pro 24H2", kernel: "10.0.26100" }
 const macOS = { os: "macOS Sequoia 15.4", kernel: "Darwin 24.4.0" }
 
-const blender: EngineInstall = { engine: "blender", version: "4.5.1", path: "/opt/blender-4.5.1/blender" }
-const unreal: EngineInstall = { engine: "unreal", version: "5.5.4", path: "/opt/UnrealEngine/Engine/Binaries/Linux/UnrealEditor" }
-const unity: EngineInstall = { engine: "unity", version: "6000.0.42f1", path: "/opt/Unity/Hub/Editor/6000.0.42f1/Editor/Unity" }
+const blender: EngineInstall = { engine: "blender", version: "4.5.1", path: "/opt/blender-4.5.1/blender", source: "detected" }
+const unreal: EngineInstall = { engine: "unreal", version: "5.5.4", path: "/opt/UnrealEngine/Engine/Binaries/Linux/UnrealEditor", source: "detected" }
+const unity: EngineInstall = { engine: "unity", version: "6000.0.42f1", path: "/opt/Unity/Hub/Editor/6000.0.42f1/Editor/Unity", source: "detected" }
 const windowsBlender: EngineInstall = {
-  engine: "blender", version: "4.3.2", path: "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe",
+  engine: "blender", version: "4.3.2", path: "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe", source: "detected",
 }
 const windowsUnreal: EngineInstall = {
-  engine: "unreal", version: "5.4.4", path: "C:/Program Files/Epic Games/UE_5.4/Engine/Binaries/Win64/UnrealEditor.exe",
+  engine: "unreal", version: "5.4.4", path: "C:/Program Files/Epic Games/UE_5.4/Engine/Binaries/Win64/UnrealEditor.exe", source: "detected",
 }
 const macBlender: EngineInstall = {
-  engine: "blender", version: "4.4.3", path: "/Applications/Blender.app/Contents/MacOS/Blender",
+  engine: "blender", version: "4.4.3", path: "/Applications/Blender.app/Contents/MacOS/Blender", source: "detected",
+}
+const windowsCustomBlender: EngineInstall = {
+  engine: "blender", version: "4.5.3", path: "D:/Tools/Blender 4.5/blender.exe", source: "custom",
+}
+const flagUnreal: EngineInstall = {
+  engine: "unreal", version: "5.6", path: "/srv/UnrealEngine-5.6/Engine/Binaries/Linux/UnrealEditor-Cmd", source: "flag",
 }
 const macUnity: EngineInstall = {
-  engine: "unity", version: "6000.0.40f1", path: "/Applications/Unity/Hub/Editor/6000.0.40f1/Unity.app/Contents/MacOS/Unity",
+  engine: "unity", version: "6000.0.40f1", path: "/Applications/Unity/Hub/Editor/6000.0.40f1/Unity.app/Contents/MacOS/Unity", source: "detected",
 }
 
 function cpu(model: string, physical_cores: number, threads: number, max_mhz: number): HostSpec["cpu"] {
@@ -178,7 +196,7 @@ const fleet: FleetEntry[] = [
     id: "18f745c8-9901-44c0-bae0-476103a86933", owner: me.login, ramGiB: 256, gpus: [rtx3090, rtx3090],
     spec: {
       ...ubuntu, hostname: "twin-peaks", cpu: cpu("AMD Threadripper PRO 5975WX", 32, 64, 4500),
-      disks: [disk("/", 512), disk("/renders", 8192)], engines: [blender, unreal, unity],
+      disks: [disk("/", 512), disk("/renders", 8192)], engines: [flagUnreal, blender, unreal, unity],
       capabilities: caps({ docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: "100.64.0.13" }),
     },
   },
@@ -207,10 +225,10 @@ const fleet: FleetEntry[] = [
     },
   },
   {
-    id: "c22c3fd5-ccf2-4ab3-9efc-fbeda44ae777", owner: ownerA, ramGiB: 32, gpus: [rtx3080],
+    id: "c22c3fd5-ccf2-4ab3-9efc-fbeda44ae777", owner: me.login, ramGiB: 32, gpus: [rtx3080],
     spec: {
       ...windows, hostname: "kestrel", cpu: cpu("Intel Core i9-10900K", 10, 20, 5300),
-      disks: [disk("C:/", 1024)], engines: [windowsBlender, windowsUnreal],
+      disks: [disk("C:/", 1024)], engines: [windowsCustomBlender, windowsBlender, windowsUnreal],
       capabilities: caps({ docker: false, docker_gpu: false, ffmpeg: true, python: null, tailscale_ip: "100.64.0.17" }),
     },
   },
@@ -2075,6 +2093,11 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === "GET" && pathname === "/api/coordinator") return json(response, 200, coordinatorInfo)
+  if (request.method === "GET" && pathname === "/api/agent/builds") return json(response, 200, agentBuilds)
+  if (request.method === "GET" && pathname === "/api/cli/builds") return json(response, 200, agentBuilds)
+  if (request.method === "GET" && /^\/install(-mcp)?\.(sh|ps1)$/.test(pathname)) {
+    return text(response, 200, `# Stub ${pathname.slice(1)} from the fake coordinator; the real one installs the agent or the CLI.\n`)
+  }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
@@ -2462,6 +2485,49 @@ const server = createServer(async (request, response) => {
     const simTask = tasks.get(taskLogRoute[1])
     if (!simTask) return text(response, 404, "task not found")
     return text(response, 200, simTask.logs.join("\n"))
+  }
+
+  // Like the real coordinator, the agent answers in plain text: succeed for paths that name the engine.
+  const enginesRoute = /^\/api\/hosts\/([^/]+)\/engines$/.exec(pathname)
+  if (enginesRoute && (request.method === "POST" || request.method === "DELETE")) {
+    const state = states.get(enginesRoute[1])
+    if (!state) return text(response, 404, "This host no longer exists.")
+    const { host } = state.view
+    if (host.owner !== me.login) return text(response, 403, "Only the host's owner can change its engines.")
+    if (host.status === "offline") return text(response, 409, "The host is offline.")
+    const engines = host.spec.engines
+    if (request.method === "DELETE") {
+      const target = searchParams.get("path") ?? ""
+      const index = engines.findIndex((e) => e.path === target && e.source === "custom")
+      if (index < 0) return text(response, 400, "No engine was added from the dashboard at this path.")
+      engines.splice(index, 1)
+      broadcast({ type: "host_upserted", host })
+      response.writeHead(204).end()
+      return
+    }
+    const body = await readJson<{ engine?: EngineInstall["engine"]; path?: string }>(request)
+    const engine = body?.engine
+    const enginePath = body?.path?.trim() ?? ""
+    if (!engine || !["blender", "unreal", "unity"].includes(engine)) return text(response, 400, "Expected an engine")
+    // The real agent's Blender probe takes a moment.
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    if (!enginePath.toLowerCase().includes(engine)) {
+      return text(response, 400, engine === "blender"
+        ? "That file didn't answer --version like Blender does."
+        : `That file is not the ${engine === "unity" ? "Unity" : "Unreal Engine"} editor.`)
+    }
+    if (engines.some((e) => e.path === enginePath && e.source !== "custom")) {
+      return text(response, 400, "That install was found automatically.")
+    }
+    const install: EngineInstall = {
+      engine,
+      version: /(\d+\.\d+(?:\.\d+)?(?:[abfp]\d+)?)/.exec(enginePath)?.[1] ?? "unknown",
+      path: enginePath,
+      source: "custom",
+    }
+    host.spec.engines = [...engines.filter((e) => e.path !== enginePath), install]
+    broadcast({ type: "host_upserted", host })
+    return json(response, 200, install)
   }
 
   // Hosts API

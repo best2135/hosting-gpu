@@ -1017,6 +1017,7 @@ mod tests {
                                         engine: protocol::Engine::Blender,
                                         version: "5.3.0".into(),
                                         path: "/usr/bin/blender".into(),
+                                        source: Default::default(),
                                     }],
                                     capabilities: HostCapabilities {
                                         docker: true,

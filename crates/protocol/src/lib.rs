@@ -117,6 +117,34 @@ pub struct EngineInstall {
     pub engine: Engine,
     pub version: String,
     pub path: String,
+    #[serde(default)]
+    pub source: EngineSource,
+}
+
+/// Matches a requested version or a prefix ending at a version component.
+pub fn engine_version_matches(installed: &str, requested: &str) -> bool {
+    requested.is_empty()
+        || installed.strip_prefix(requested).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(['.', '-'])
+                || (requested.ends_with(|c: char| c.is_ascii_digit())
+                    && rest.starts_with(['a', 'b', 'f', 'p'])
+                    && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        })
+}
+
+/// Where the agent learned of an engine install.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum EngineSource {
+    /// Found in a standard install location or on `PATH`.
+    #[default]
+    Detected,
+    /// Added by the owner from the dashboard. Only these can be removed there.
+    Custom,
+    /// Passed to the agent with `--engine`.
+    Flag,
 }
 
 /// One sample, taken by the agent once per second.
@@ -207,6 +235,12 @@ pub enum AgentMessage {
         #[ts(type = "number")]
         deadline_at: UnixMs,
     },
+    /// The engine list after an owner added or removed one. Sent before the
+    /// `EngineChangeResult` it belongs to.
+    EnginesChanged { engines: Vec<EngineInstall> },
+    /// Answers the `AddEngine` or `RemoveEngine` with the same `request_id`,
+    /// with the install added or removed, or why the agent refused.
+    EngineChangeResult { request_id: Uuid, result: Result<EngineInstall, String> },
 }
 
 /// Coordinator to agent.
@@ -222,6 +256,18 @@ pub enum CoordinatorMessage {
     AssignTask { assignment: TaskAssignment },
     /// Kill the engine for this attempt and send `TaskFinished` with `Cancelled`.
     CancelTask { task_id: TaskId, attempt: u32 },
+    /// The owner added an engine from the dashboard. `path` is the executable
+    /// or a folder that holds it, as typed on the host's OS.
+    AddEngine {
+        request_id: Uuid,
+        engine: Engine,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        version: Option<String>,
+    },
+    /// The owner removed an engine they added from the dashboard.
+    RemoveEngine { request_id: Uuid, path: String },
 }
 
 /// Coordinator to browser, over `/api/events`.
@@ -311,8 +357,58 @@ pub struct CoordinatorInfo {
     pub tailscale_ipv4: Option<String>,
 }
 
+/// `GET /api/agent/builds`: an agent binary the coordinator serves at
+/// `/download/agent/{target}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentBuild {
+    /// Rust target triple, such as `x86_64-unknown-linux-gnu`.
+    pub target: String,
+    pub os: AgentOs,
+    pub arch: AgentArch,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    /// Lowercase hex SHA-256 of the binary.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum AgentOs {
+    Linux,
+    Macos,
+    Windows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum AgentArch {
+    X86_64,
+    Aarch64,
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn engine_version_prefixes_end_at_component_boundaries() {
+        for (installed, requested, matches) in [
+            ("5.4.3", "5.4.3", true),
+            ("5.4.3", "5.4", true),
+            ("5.4.3", "", true),
+            ("5.10", "5.1", false),
+            ("5.4.30", "5.4.3", false),
+            ("5.4-custom", "5.4", true),
+            ("2022.3.60f1", "2022.3", true),
+            ("2022.3.60f1", "2022.3.60", true),
+            ("2022.3.60f1", "2022.3.6", false),
+            ("2022.3.60f10", "2022.3.60f1", false),
+        ] {
+            assert_eq!(super::engine_version_matches(installed, requested), matches);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -321,6 +417,54 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"paused_changed","paused":true}"#);
         assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn engine_changes_round_trip_and_old_installs_read_as_detected() {
+        let old: EngineInstall = serde_json::from_str(
+            r#"{"engine":"blender","version":"4.5","path":"/usr/bin/blender"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.source, EngineSource::Detected);
+
+        let request_id = Uuid::from_u128(7);
+        let add = CoordinatorMessage::AddEngine {
+            request_id,
+            engine: Engine::Unity,
+            path: r"D:\Unity\6000.0.1f1".into(),
+            version: Some("6000.0.1f2".into()),
+        };
+        let json = serde_json::to_value(&add).unwrap();
+        assert_eq!(json["type"], "add_engine");
+        assert_eq!(json["version"], "6000.0.1f2");
+        let mut old_add = json.clone();
+        old_add.as_object_mut().unwrap().remove("version");
+        assert!(matches!(
+            serde_json::from_value::<CoordinatorMessage>(old_add).unwrap(),
+            CoordinatorMessage::AddEngine { version: None, .. }
+        ));
+        assert_eq!(serde_json::from_value::<CoordinatorMessage>(json).unwrap(), add);
+
+        let install = EngineInstall {
+            source: EngineSource::Custom,
+            ..old
+        };
+        for msg in [
+            AgentMessage::EngineChangeResult {
+                request_id,
+                result: Ok(install.clone()),
+            },
+            AgentMessage::EngineChangeResult {
+                request_id,
+                result: Err("no such file".into()),
+            },
+            AgentMessage::EnginesChanged {
+                engines: vec![install],
+            },
+        ] {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
+        }
     }
 
     #[test]

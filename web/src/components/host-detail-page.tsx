@@ -5,13 +5,13 @@ import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { MetricChart } from "@/components/charts/metric-chart"
 import { CoordinatorError } from "@/components/coordinator-error"
+import { AddEngineDialog, EngineList } from "@/components/host-engines"
 import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { WorkloadIcon } from "@/components/workload-badge"
 import { Button } from "@/components/ui/button"
 import { surface } from "@/components/ui/section-card"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import type { Engine } from "@/gen/Engine"
 import type { Host } from "@/gen/Host"
 import type { Telemetry } from "@/gen/Telemetry"
 import type { TelemetryRollup } from "@/gen/TelemetryRollup"
@@ -32,8 +32,6 @@ const RANGES = [
   { id: "7d", label: "7d", minutes: 10080 },
 ] as const
 type RangeId = (typeof RANGES)[number]["id"]
-
-const ENGINE_LABEL: Record<Engine, string> = { blender: "Blender", unreal: "Unreal Engine", unity: "Unity" }
 
 function Section({ title, action, children, className }: { title: string; action?: ReactNode; children: ReactNode; className?: string }) {
   return (
@@ -267,7 +265,7 @@ function SpecRow({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function SpecPanel({ host, latest }: { host: Host; latest: Telemetry | undefined }) {
+function SpecPanel({ host, latest, isOwner }: { host: Host; latest: Telemetry | undefined; isOwner: boolean }) {
   const { spec } = host
   const diskTotal = spec.disks.reduce((sum, disk) => sum + disk.total_bytes, 0)
   return (
@@ -362,22 +360,9 @@ function SpecPanel({ host, latest }: { host: Host; latest: Telemetry | undefined
         </Panel>
       </Section>
 
-      <Section title="Installed engines">
+      <Section title="Engines" action={isOwner && <AddEngineDialog host={host} />}>
         <Panel className="py-2">
-          {spec.engines.length === 0 ? (
-            <p className="py-1.5 text-sm text-muted-foreground">No engines found on this host.</p>
-          ) : (
-            <ul className="divide-y divide-border">
-              {spec.engines.map((install) => (
-                <li key={`${install.engine}-${install.version}-${install.path}`} className="flex flex-col py-2 text-sm">
-                  <span className="font-medium">
-                    {ENGINE_LABEL[install.engine]} <span className="tabular">{install.version}</span>
-                  </span>
-                  <span className="font-mono text-xs break-all text-muted-foreground">{install.path}</span>
-                </li>
-              ))}
-            </ul>
-          )}
+          <EngineList host={host} canEdit={isOwner} />
         </Panel>
       </Section>
     </div>
@@ -389,7 +374,7 @@ function LastSeen({ at }: { at: number }) {
   return <>last seen {formatAgo(at, now)}</>
 }
 
-function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: boolean; silent: boolean }) {
+function HostDetail({ entry, isOwner, silent }: { entry: HostEntry; isOwner: boolean; silent: boolean }) {
   const { jobs } = useDashboard()
   const { host } = entry
   const offline = host.status === "offline"
@@ -415,7 +400,7 @@ function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: b
             )}
           </p>
         </div>
-        {canPause && <PauseControl host={host} />}
+        {isOwner && <PauseControl host={host} />}
       </div>
 
       {activeJobs.length > 0 && (
@@ -452,7 +437,7 @@ function HostDetail({ entry, canPause, silent }: { entry: HostEntry; canPause: b
           </Section>
           <History host={host} />
         </div>
-        <SpecPanel host={host} latest={offline ? undefined : entry.ring.at(-1)} />
+        <SpecPanel host={host} latest={offline ? undefined : entry.ring.at(-1)} isOwner={isOwner} />
       </div>
     </div>
   )
@@ -496,7 +481,7 @@ export function HostDetailPage() {
           {(entry) => (
             <HostDetail
               entry={entry}
-              canPause={me.status === "ok" && me.data.login === entry.host.owner}
+              isOwner={me.status === "ok" && me.data.login === entry.host.owner}
               silent={silent.has(entry.host.id)}
             />
           )}

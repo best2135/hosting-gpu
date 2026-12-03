@@ -20,8 +20,8 @@ use axum::{
     routing::{get, post, put},
 };
 use protocol::{
-    AgentMessage, BrowserEvent, CoordinatorInfo, CreateJob, HostId, Job, JobDetail, JobId,
-    MAX_MESSAGE_BYTES, Me, Member, TaskId, TelemetryRollup,
+    AgentMessage, BrowserEvent, CoordinatorInfo, CreateJob, Engine, EngineInstall, HostId, Job,
+    JobDetail, JobId, MAX_MESSAGE_BYTES, Me, Member, TaskId, TelemetryRollup,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
@@ -29,9 +29,9 @@ use tracing::{error, info, warn};
 
 use crate::{
     files::{Files, file_response, get_blob, missing_blobs, put_blob},
-    hub::{CancelResult, Hub, now_ms},
+    hub::{CancelResult, EngineChangeError, Hub, now_ms},
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
-    registry::{AGENT_QUEUE, Hello, HelloError, PauseError},
+    registry::{AGENT_QUEUE, EngineChange, Hello, HelloError, HostRequestError},
     rollup::{MINUTE_MS, minute_of},
 };
 
@@ -58,6 +58,10 @@ pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files, tailnet: Coordina
         .route("/hosts", get(hosts))
         .route("/hosts/{id}/history", get(history))
         .route("/hosts/{id}/pause", post(pause))
+        .route(
+            "/hosts/{id}/engines",
+            post(add_engine).delete(remove_engine),
+        )
         .route("/blobs/missing", post(missing_blobs))
         .route("/blobs/{hash}", get(get_blob))
         .route("/blobs/{hash}", put(put_blob))
@@ -125,11 +129,85 @@ async fn pause(
 ) -> StatusCode {
     match hub.pause(id, me.login, body.paused).await {
         Ok(()) => StatusCode::ACCEPTED,
-        Err(PauseError::UnknownHost) => StatusCode::NOT_FOUND,
-        Err(PauseError::NotOwner) => StatusCode::FORBIDDEN,
-        Err(PauseError::Offline) => StatusCode::CONFLICT,
-        Err(PauseError::AgentBusy) => StatusCode::SERVICE_UNAVAILABLE,
+        Err(HostRequestError::UnknownHost) => StatusCode::NOT_FOUND,
+        Err(HostRequestError::NotOwner) => StatusCode::FORBIDDEN,
+        Err(HostRequestError::Offline) => StatusCode::CONFLICT,
+        Err(HostRequestError::AgentBusy) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+#[derive(Deserialize)]
+struct AddEngineBody {
+    engine: Engine,
+    path: String,
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EnginePath {
+    path: String,
+}
+
+/// 200 with the install the agent checked, or an error whose body says why.
+async fn add_engine(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<HostId>,
+    Json(body): Json<AddEngineBody>,
+) -> Result<Json<EngineInstall>, Response> {
+    let change = EngineChange::Add {
+        engine: body.engine,
+        path: body.path,
+        version: body.version,
+    };
+    hub.change_engines(id, me.login, change)
+        .await
+        .map(Json)
+        .map_err(engine_error)
+}
+
+/// 204 once the agent forgot an engine its owner added, given as `?path=`.
+async fn remove_engine(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<HostId>,
+    Query(query): Query<EnginePath>,
+) -> Result<StatusCode, Response> {
+    let change = EngineChange::Remove { path: query.path };
+    hub.change_engines(id, me.login, change)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(engine_error)
+}
+
+fn engine_error(error: EngineChangeError) -> Response {
+    let (status, message) = match error {
+        EngineChangeError::Host(HostRequestError::UnknownHost) => {
+            (StatusCode::NOT_FOUND, "This host no longer exists.".into())
+        }
+        EngineChangeError::Host(HostRequestError::NotOwner) => (
+            StatusCode::FORBIDDEN,
+            "Only the host's owner can change its engines.".into(),
+        ),
+        EngineChangeError::Host(HostRequestError::Offline) => {
+            (StatusCode::CONFLICT, "The host is offline.".into())
+        }
+        EngineChangeError::Host(HostRequestError::AgentBusy) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The host's agent isn't responding. Try again in a few seconds.".into(),
+        ),
+        EngineChangeError::Refused(reason) => (StatusCode::BAD_REQUEST, reason),
+        EngineChangeError::WentOffline => (
+            StatusCode::CONFLICT,
+            "The host went offline before it answered.".into(),
+        ),
+        EngineChangeError::NoAnswer => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "The host's agent didn't answer. Update the agent on that machine to manage engines from the dashboard."
+                .into(),
+        ),
+    };
+    (status, message).into_response()
 }
 
 fn internal(error: anyhow::Error) -> Response {
@@ -311,6 +389,9 @@ async fn agent_session(hub: Hub, me: Me, peer_ip: IpAddr, mut socket: WebSocket)
             msg = next_agent_message(&mut socket) => match msg {
                 Some(AgentMessage::Telemetry { sample }) => hub.telemetry(conn, sample).await,
                 Some(AgentMessage::PausedChanged { paused }) => hub.paused_changed(conn, paused).await,
+                Some(AgentMessage::EnginesChanged { engines }) => hub.engines_changed(conn, engines).await,
+                Some(AgentMessage::EngineChangeResult { request_id, result }) =>
+                    hub.engine_result(conn, request_id, result).await,
                 Some(AgentMessage::Hello { .. }) => warn!(%hostname, "ignoring a second hello"),
                 Some(AgentMessage::TaskStarted { task_id, attempt }) =>
                     hub.task(conn, task_id, attempt, TaskUpdate::Started).await,
@@ -533,6 +614,66 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(hub.shutdown().await);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_of_an_online_host_can_change_its_engines() {
+        let hub = Hub::start(
+            Store::open("sqlite::memory:").await.unwrap(),
+            Files::new(std::env::temp_dir()),
+        )
+        .await
+        .unwrap();
+        let caller = |login: &str| {
+            Extension(Me {
+                login: UserLogin(login.into()),
+                display_name: login.into(),
+                profile_pic_url: None,
+            })
+        };
+        let add = |hub: &Hub, login: &str| {
+            add_engine(
+                State(hub.clone()),
+                caller(login),
+                Path(HostId(uuid::Uuid::from_u128(1))),
+                Json(AddEngineBody {
+                    engine: Engine::Blender,
+                    path: "/opt/blender".into(),
+                    version: None,
+                }),
+            )
+        };
+        let status = |result: Result<Json<EngineInstall>, Response>| match result {
+            Ok(_) => StatusCode::OK,
+            Err(response) => response.status(),
+        };
+        assert_eq!(status(add(&hub, "alice").await), StatusCode::NOT_FOUND);
+
+        let conn = hub.new_conn();
+        let (agent, _rx) = mpsc::channel(AGENT_QUEUE);
+        let hello = Hello {
+            owner: UserLogin("alice".into()),
+            host_id: HostId(uuid::Uuid::from_u128(1)),
+            spec: crate::registry::tests::spec("box"),
+            paused: false,
+            peer_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        };
+        hub.hello(conn, hello, agent).await.unwrap();
+        assert_eq!(status(add(&hub, "bob").await), StatusCode::FORBIDDEN);
+
+        hub.disconnected(conn).await;
+        assert_eq!(status(add(&hub, "alice").await), StatusCode::CONFLICT);
+        let removed = remove_engine(
+            State(hub.clone()),
+            caller("bob"),
+            Path(HostId(uuid::Uuid::from_u128(1))),
+            Query(EnginePath {
+                path: "/opt/blender".into(),
+            }),
+        )
+        .await;
+        assert_eq!(removed.unwrap_err().status(), StatusCode::FORBIDDEN);
         assert!(hub.shutdown().await);
     }
 

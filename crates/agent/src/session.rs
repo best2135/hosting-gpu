@@ -9,10 +9,11 @@ use std::{
 };
 
 use anyhow::Context;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentMessage, CoordinatorMessage, EngineInstall, HostId, MAX_MESSAGE_BYTES, TaskAssignment,
-    TaskId, TaskOutcome, TaskPayload, UserLogin,
+    AgentMessage, CoordinatorMessage, EngineInstall, HostCapabilities, HostId, MAX_MESSAGE_BYTES,
+    TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -23,10 +24,12 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, protocol::WebSocketConfig},
 };
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::{
     blobs::BlobStore,
-    hardware::Hardware,
+    engines::{self, EngineSet},
+    hardware::{Hardware, Probe, detect_capabilities},
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
     state::StateDir,
 };
@@ -35,11 +38,18 @@ const MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// The coordinator refuses a second session until the old one has been silent
 /// for 10 s, so retrying every 2 s lands within about 12 s of its last sample.
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+const PROBE_REFRESH: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(5);
 /// The coordinator answers the ping sent every second, so this much silence
 /// means the connection is gone even if writes still succeed.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct HostProbes {
+    engines: EngineSet,
+    capabilities: HostCapabilities,
+    checked_at: Instant,
+}
 
 struct ActiveTask {
     task_id: TaskId,
@@ -127,16 +137,47 @@ pub async fn run(
 
     info!(host = %host_id.0, "agent starting");
     let mut backoff = MIN_BACKOFF;
+    let mut probes: Option<HostProbes> = None;
     loop {
         if *shutdown_rx.borrow() {
             return Ok(());
+        }
+        // Probe before opening the socket, so a cold editor launch cannot use
+        // up the coordinator's hello timeout.
+        if probes
+            .as_ref()
+            .is_none_or(|p| p.checked_at.elapsed() >= PROBE_REFRESH)
+        {
+            let state = state.clone();
+            let flags = engines.clone();
+            let probe = Probe(shutdown_rx.clone());
+            let worker = tokio::task::spawn_blocking(move || {
+                let detected = engines::detect(&probe);
+                let engines = EngineSet::load(flags, &state, detected, &probe);
+                let capabilities = detect_capabilities(&probe);
+                HostProbes {
+                    engines,
+                    capabilities,
+                    checked_at: Instant::now(),
+                }
+            });
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    info!("agent stopped");
+                    return Ok(());
+                }
+                result = worker => {
+                    probes = Some(result.context("probing host engines and capabilities")?);
+                }
+            }
         }
         let Err(e) = connect(
             &url,
             host_id,
             &state,
             &blobs,
-            &engines,
+            probes.as_mut().expect("host probes initialized"),
             &mut hardware,
             &mut backoff,
             &mut shutdown_rx,
@@ -204,7 +245,7 @@ async fn connect(
     host_id: HostId,
     state: &StateDir,
     blobs: &BlobStore,
-    engines: &[EngineInstall],
+    probes: &mut HostProbes,
     hardware: &mut Hardware,
     backoff: &mut Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -218,9 +259,9 @@ async fn connect(
     )
     .await
     .context("timed out connecting")??;
-    let spec = hardware.spec(engines);
+    let spec = hardware.spec(probes.engines.list(), probes.capabilities.clone());
     let runner_env = RunnerEnv {
-        engines: ordered_engines(&spec.engines, engines),
+        engines: spec.engines.clone(),
         gpu_count: spec.gpus.len(),
         capabilities: spec.capabilities.clone(),
         reclaim_grace: runner::DEFAULT_RECLAIM_GRACE,
@@ -247,6 +288,7 @@ async fn connect(
         state,
         blobs,
         runner_env,
+        &mut probes.engines,
         hardware,
         &mut reported_paused,
         &mut active,
@@ -262,13 +304,16 @@ async fn session_loop(
     socket: &mut Socket,
     state: &StateDir,
     blobs: &BlobStore,
-    runner_env: RunnerEnv,
+    mut runner_env: RunnerEnv,
+    engine_set: &mut EngineSet,
     hardware: &mut Hardware,
     reported_paused: &mut bool,
     active: &mut ActiveTasks,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
     let (task_events_tx, mut task_events_rx) = mpsc::unbounded_channel::<TaskEvent>();
+    // Checking an added engine can take seconds, so it runs off this loop.
+    let mut engine_checks = FuturesUnordered::new();
     let mut last_heard = Instant::now();
     let mut tick = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(1),
@@ -329,9 +374,28 @@ async fn session_loop(
                     Some(CoordinatorMessage::CancelTask { task_id, attempt }) => {
                         handle_cancel(task_id, attempt, active);
                     }
+                    Some(CoordinatorMessage::AddEngine { request_id, engine, path, version }) => {
+                        info!(?engine, path, "owner asked to add an engine");
+                        let probe = Probe(shutdown_rx.clone());
+                        engine_checks.push(async move {
+                            let checked = tokio::task::spawn_blocking(move || engines::resolve(engine, &path, &probe))
+                                .await
+                                .unwrap_or_else(|e| Err(format!("checking the engine failed: {e}")));
+                            (request_id, checked, version)
+                        });
+                    }
+                    Some(CoordinatorMessage::RemoveEngine { request_id, path }) => {
+                        info!(path, "owner asked to remove an engine");
+                        let result = engine_set.remove(state, &path);
+                        engine_changed(socket, engine_set, &mut runner_env, request_id, result).await?;
+                    }
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
                     None => {}
                 }
+            }
+            Some((request_id, checked, version)) = engine_checks.next() => {
+                let result = checked.and_then(|install| engine_set.add(state, install, version));
+                engine_changed(socket, engine_set, &mut runner_env, request_id, result).await?;
             }
             Some(event) = task_events_rx.recv() => {
                 match event {
@@ -434,6 +498,35 @@ async fn handle_assign(
     Ok(())
 }
 
+/// Reports an engine change. A success first sends the new list, so the
+/// coordinator has it before the owner hears back.
+async fn engine_changed(
+    socket: &mut Socket,
+    engine_set: &EngineSet,
+    runner_env: &mut RunnerEnv,
+    request_id: Uuid,
+    result: Result<EngineInstall, String>,
+) -> anyhow::Result<()> {
+    match &result {
+        Ok(install) => {
+            info!(
+                path = install.path,
+                version = install.version,
+                "engines changed"
+            );
+            runner_env.engines = engine_set.list();
+            let engines = runner_env.engines.clone();
+            send_with_timeout(socket, &AgentMessage::EnginesChanged { engines }).await?;
+        }
+        Err(e) => warn!("refused an engine change: {e}"),
+    }
+    send_with_timeout(
+        socket,
+        &AgentMessage::EngineChangeResult { request_id, result },
+    )
+    .await
+}
+
 fn handle_cancel(task_id: TaskId, attempt: u32, active: &ActiveTasks) {
     for task in active.values() {
         if task.task_id == task_id && task.attempt == attempt {
@@ -476,19 +569,6 @@ async fn shutdown_tasks(active: &mut ActiveTasks) {
     for (_, task) in active.drain() {
         let _ = task.handle.await;
     }
-}
-
-fn ordered_engines(
-    spec_engines: &[EngineInstall],
-    cli_engines: &[EngineInstall],
-) -> Vec<EngineInstall> {
-    let mut out = cli_engines.to_vec();
-    for engine in spec_engines {
-        if !out.contains(engine) {
-            out.push(engine.clone());
-        }
-    }
-    out
 }
 
 type Socket =
@@ -608,12 +688,17 @@ mod tests {
         let mut hardware = Hardware::new().unwrap();
         let mut backoff = MIN_BACKOFF;
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut probes = HostProbes {
+            engines: EngineSet::load(vec![], &state, vec![], &Probe::default()),
+            capabilities: HostCapabilities::default(),
+            checked_at: Instant::now(),
+        };
         let session = connect(
             &url,
             HostId(Default::default()),
             &state,
             &blobs,
-            &[],
+            &mut probes,
             &mut hardware,
             &mut backoff,
             &mut shutdown_rx,

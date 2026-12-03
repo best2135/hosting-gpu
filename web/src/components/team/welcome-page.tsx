@@ -4,11 +4,12 @@ import { Link, useNavigate } from "react-router"
 import { Skeleton } from "skullet/react"
 import { useDashboard } from "@/app/dashboard-context"
 import { CopyCommand } from "@/components/copy-command"
+import { AgentInstall } from "@/components/team/agent-install"
 import { MemberAvatar } from "@/components/team/member-avatar"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Callout } from "@/components/ui/callout"
 import { surface } from "@/components/ui/section-card"
-import { agentSocketUrl, coordinatorHttpUrl, REPO_URL } from "@/lib/coordinator-url"
+import { coordinatorHttpUrl } from "@/lib/coordinator-url"
 import type { Me } from "@/gen/Me"
 import { dismissOnboarding, shareProgress, type ShareProgress } from "@/lib/team"
 import { gpuSummary } from "@/lib/telemetry"
@@ -70,12 +71,9 @@ function SignedIn({ me }: { me: Me }) {
 }
 
 function ShareGpu({ progress }: { progress: ShareProgress }) {
-  const { coordinator } = useDashboard()
   return (
     <div className="flex flex-col gap-3">
-      <CopyCommand text={`git clone ${REPO_URL}`} />
-      <CopyCommand text="cd hosting-gpu && cargo install --path crates/agent" />
-      <CopyCommand text={`hosting-gpu-agent run --coordinator ${agentSocketUrl(coordinator)}`} />
+      <AgentInstall />
       <p className="text-xs text-muted-foreground">
         Got in through a shared machine? Ask to be invited to the tailnet first. The coordinator can't reach back into a
         shared machine, so sessions on your host wouldn't open.
@@ -90,7 +88,7 @@ function ShareGpu({ progress }: { progress: ShareProgress }) {
           </Callout>
         ) : progress.state === "offline" ? (
           <Callout tone="warning" icon={<PowerOff />} title={`${progress.host.spec.hostname} is offline`}>
-            Start the agent on it with the command above. This turns green once it reconnects.
+            Run the install command above on it again. This turns green once the agent reconnects.
           </Callout>
         ) : (
           <div className="flex items-center gap-2 rounded-lg px-3 py-2.5 text-xs text-muted-foreground ring-1 ring-border ring-inset">
@@ -149,7 +147,7 @@ export function WelcomePage() {
               Share your GPU <span className="font-normal text-muted-foreground">(optional)</span>
             </>
           }
-          description="On any machine signed in to Tailscale as you, install the agent and start it. Skip this if you only want to use friends' GPUs."
+          description="On any machine signed in to Tailscale as you, run the installer. It starts the agent now and after every reboot. Skip this if you only want to use friends' GPUs."
         >
           <ShareGpu progress={progress} />
         </Step>

@@ -4,16 +4,16 @@ import { Link } from "react-router"
 import { useDashboard } from "@/app/dashboard-context"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { surface } from "@/components/ui/section-card"
-import { dismissOnboarding, isNewcomer, onboardingDismissed } from "@/lib/team"
+import { dismissOnboarding, needsOnboarding, onboardingDismissed } from "@/lib/team"
 import { cn } from "@/lib/utils"
 
-/** A first-visit nudge toward /welcome for someone who hasn't shared or run anything. */
+/** A nudge toward /welcome for someone with no machine sharing right now. */
 export function WelcomeBanner() {
-  const { me, hosts, jobs } = useDashboard()
+  const { me, hosts } = useDashboard()
   const [dismissed, setDismissed] = useState(onboardingDismissed)
-  if (dismissed || me.status !== "ok" || !hosts || !jobs.jobs) return null
+  if (dismissed || me.status !== "ok" || !hosts) return null
   const owned = [...hosts.values()].map((entry) => entry.host)
-  if (!isNewcomer(me.data.login, owned, jobs.jobs.values())) return null
+  if (!needsOnboarding(me.data.login, owned)) return null
 
   const firstName = me.data.display_name.split(/[\s@]/)[0] || me.data.login
   return (
@@ -30,10 +30,10 @@ export function WelcomeBanner() {
       </span>
       <div className="min-w-0 flex-1">
         <p className="font-semibold tracking-tight">
-          Welcome, {firstName}. Get set up in two minutes.
+          Welcome, {firstName}. Share this machine in two minutes.
         </p>
         <p className="text-sm text-muted-foreground">
-          You're already signed in through Tailscale. Share a GPU or run your first job.
+          You're already signed in through Tailscale. None of your machines are sharing right now. Add one or run your first job.
         </p>
       </div>
       <Link to="/welcome" className={cn(buttonVariants({ variant: "brand" }), "self-start sm:self-center")}>

@@ -68,6 +68,7 @@ fn connect(
             engine: Engine::Blender,
             version: "5.3".into(),
             path: "blender".into(),
+            source: Default::default(),
         });
     }
     spec.gpus = indices
@@ -719,11 +720,13 @@ fn unreal_and_unity_match_engine_versions_and_report_workload_progress() {
             engine: Engine::Unreal,
             version: "5.6.1".into(),
             path: "Unreal".into(),
+            source: Default::default(),
         },
         EngineInstall {
             engine: Engine::Unity,
             version: "6000.3".into(),
             path: "Unity".into(),
+            source: Default::default(),
         },
     ];
     let mut bad = good.clone();

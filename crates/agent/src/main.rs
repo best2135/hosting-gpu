@@ -1,4 +1,5 @@
 mod blobs;
+mod engines;
 mod hardware;
 mod runner;
 mod session;
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use protocol::{Engine, EngineInstall};
+use protocol::{Engine, EngineInstall, EngineSource};
 
 use crate::{blobs::BlobStore, state::StateDir};
 
@@ -16,11 +17,11 @@ use crate::{blobs::BlobStore, state::StateDir};
 #[derive(Parser)]
 struct Args {
     /// Where the agent keeps `host_id`, the `paused` flag and task work dirs.
-    /// Defaults to ~/.local/state/hosting-gpu-agent.
+    /// Defaults to ~/.local/state/hosting-gpu-agent, or %LOCALAPPDATA%\hosting-gpu\state on Windows.
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     /// Where the agent caches downloaded input blobs.
-    /// Defaults to ~/.cache/hosting-gpu-agent.
+    /// Defaults to ~/.cache/hosting-gpu-agent, or %LOCALAPPDATA%\hosting-gpu\cache on Windows.
     #[arg(long, global = true)]
     cache_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -67,6 +68,7 @@ fn parse_engine(arg: &str) -> Result<EngineInstall, String> {
         engine,
         version: version.into(),
         path: path.into(),
+        source: EngineSource::Flag,
     })
 }
 
@@ -111,6 +113,7 @@ mod tests {
                 engine: Engine::Unreal,
                 version: "5.4".into(),
                 path: "/opt/ue5".into(),
+                source: EngineSource::Flag,
             }
         );
         assert!(parse_engine("godot=4.3=/usr/bin/godot").is_err());

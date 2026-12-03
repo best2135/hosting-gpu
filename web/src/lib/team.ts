@@ -82,9 +82,9 @@ export function initials(name: string): string {
 }
 
 /** Someone who has neither shared a machine nor run anything yet. */
-export function isNewcomer(me: UserLogin, hosts: Iterable<Host>, jobs: Iterable<Job>): boolean {
-  for (const host of hosts) if (host.owner === me) return false
-  for (const job of jobs) if (job.submitter === me) return false
+/** Offer onboarding to anyone with no machine sharing right now, including owners whose hosts are all offline. */
+export function needsOnboarding(me: UserLogin, hosts: Iterable<Host>): boolean {
+  for (const host of hosts) if (host.owner === me && host.status !== "offline") return false
   return true
 }
 

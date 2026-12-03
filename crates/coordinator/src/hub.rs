@@ -9,27 +9,31 @@ use std::{
 };
 
 use protocol::{
-    BrowserEvent, HostId, HostWithRecent, Job, JobId, JobSpec, JobStatus, TaskId, TaskOutcome,
-    Telemetry, UnixMs, UserLogin,
+    BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec, JobStatus, TaskId,
+    TaskOutcome, Telemetry, UnixMs, UserLogin,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::Instant,
 };
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 use crate::{
     files::Files,
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{
-        AgentTx, ConnId, Effects, Hello, HelloError, MonoMs, Now, PauseError, Registry,
-        SessionUpstream, Write,
+        AgentTx, ConnId, Effects, EngineChange, EngineResult, Hello, HelloError, HostRequestError,
+        MonoMs, Now, Registry, SessionUpstream, Write,
     },
     rollup::MINUTE_MS,
     store::Store,
 };
 
 const ROLLUP_RETENTION_MS: UnixMs = 7 * 24 * 60 * MINUTE_MS;
+/// Blender can take seconds to answer `--version` on the host. An agent that
+/// predates engine changes never answers.
+const ENGINE_CHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Reads both clocks. `mono` counts from the hub's start on tokio's clock.
 #[derive(Clone, Copy)]
@@ -67,6 +71,15 @@ enum Command {
         conn: ConnId,
         paused: bool,
     },
+    EnginesChanged {
+        conn: ConnId,
+        engines: Vec<EngineInstall>,
+    },
+    EngineResult {
+        conn: ConnId,
+        request_id: Uuid,
+        result: EngineResult,
+    },
     Disconnected {
         conn: ConnId,
     },
@@ -77,7 +90,13 @@ enum Command {
         host_id: HostId,
         caller: UserLogin,
         paused: bool,
-        reply: oneshot::Sender<Result<(), PauseError>>,
+        reply: oneshot::Sender<Result<(), HostRequestError>>,
+    },
+    ChangeEngines {
+        host_id: HostId,
+        caller: UserLogin,
+        change: EngineChange,
+        reply: oneshot::Sender<Result<oneshot::Receiver<EngineResult>, HostRequestError>>,
     },
     CreateJob {
         entry: RenderJob,
@@ -104,6 +123,17 @@ enum Command {
     Shutdown {
         reply: oneshot::Sender<bool>,
     },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum EngineChangeError {
+    Host(HostRequestError),
+    /// The agent checked the change and refused it, saying why.
+    Refused(String),
+    /// The host went offline before its agent answered.
+    WentOffline,
+    /// The agent did not answer within `ENGINE_CHANGE_TIMEOUT`.
+    NoAnswer,
 }
 
 pub enum CancelResult {
@@ -181,6 +211,39 @@ impl Hub {
         self.send(Command::PausedChanged { conn, paused }).await
     }
 
+    pub async fn engines_changed(&self, conn: ConnId, engines: Vec<EngineInstall>) {
+        self.send(Command::EnginesChanged { conn, engines }).await
+    }
+
+    pub async fn engine_result(&self, conn: ConnId, request_id: Uuid, result: EngineResult) {
+        self.send(Command::EngineResult {
+            conn,
+            request_id,
+            result,
+        })
+        .await
+    }
+
+    /// Asks the agent of a host `caller` owns to change its engines, and
+    /// waits for its answer.
+    pub async fn change_engines(
+        &self,
+        host_id: HostId,
+        caller: UserLogin,
+        change: EngineChange,
+    ) -> Result<EngineInstall, EngineChangeError> {
+        let answer = self
+            .ask(|reply| Command::ChangeEngines {
+                host_id,
+                caller,
+                change,
+                reply,
+            })
+            .await
+            .map_err(EngineChangeError::Host)?;
+        agent_answer(answer, ENGINE_CHANGE_TIMEOUT).await
+    }
+
     pub async fn disconnected(&self, conn: ConnId) {
         self.send(Command::Disconnected { conn }).await
     }
@@ -194,7 +257,7 @@ impl Hub {
         host_id: HostId,
         caller: UserLogin,
         paused: bool,
-    ) -> Result<(), PauseError> {
+    ) -> Result<(), HostRequestError> {
         self.ask(|reply| Command::Pause {
             host_id,
             caller,
@@ -238,6 +301,17 @@ impl Hub {
     /// A `Snapshot` and a receiver for every event after it.
     pub async fn subscribe(&self) -> (BrowserEvent, broadcast::Receiver<BrowserEvent>) {
         self.ask(|reply| Command::Subscribe { reply }).await
+    }
+}
+
+async fn agent_answer(
+    answer: oneshot::Receiver<EngineResult>,
+    wait: Duration,
+) -> Result<EngineInstall, EngineChangeError> {
+    match tokio::time::timeout(wait, answer).await {
+        Ok(Ok(result)) => result.map_err(EngineChangeError::Refused),
+        Ok(Err(_)) => Err(EngineChangeError::WentOffline),
+        Err(_) => Err(EngineChangeError::NoAnswer),
     }
 }
 
@@ -430,6 +504,24 @@ async fn handle(
         }
         Command::Telemetry { conn, sample } => registry.telemetry(conn, sample, now),
         Command::PausedChanged { conn, paused } => registry.paused_changed(conn, paused),
+        Command::EnginesChanged { conn, engines } => registry.engines_changed(conn, engines),
+        Command::EngineResult {
+            conn,
+            request_id,
+            result,
+        } => {
+            registry.engine_result(conn, request_id, result);
+            Effects::default()
+        }
+        Command::ChangeEngines {
+            host_id,
+            caller,
+            change,
+            reply,
+        } => {
+            let _ = reply.send(registry.request_engine_change(host_id, &caller, change));
+            Effects::default()
+        }
         Command::Disconnected { conn } => registry.disconnected(conn),
         Command::Hosts { reply } => {
             let _ = reply.send(registry.hosts());
@@ -572,6 +664,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn engine_changes_reach_the_owners_agent_and_wait_for_its_answer() {
+        use protocol::{Engine, EngineSource};
+
+        let (hub, _) = start("engines").await;
+        let (conn, mut agent, result) = hello(&hub, alice(), host_id(1)).await;
+        result.unwrap();
+        assert!(matches!(
+            agent.recv().await,
+            Some(CoordinatorMessage::Welcome { .. })
+        ));
+        let add = EngineChange::Add {
+            engine: Engine::Unity,
+            path: "/opt/unity/6000.0.1f1".into(),
+            version: Some("6000.0.1f2".into()),
+        };
+        let change = |caller: UserLogin, change: EngineChange| {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.change_engines(host_id(1), caller, change).await })
+        };
+
+        assert_eq!(
+            change(bob(), add.clone()).await.unwrap(),
+            Err(EngineChangeError::Host(HostRequestError::NotOwner))
+        );
+        assert_eq!(
+            hub.change_engines(host_id(2), alice(), add.clone()).await,
+            Err(EngineChangeError::Host(HostRequestError::UnknownHost))
+        );
+
+        let added = change(alice(), add.clone());
+        let Some(CoordinatorMessage::AddEngine { request_id, version, .. }) = agent.recv().await else {
+            panic!("expected AddEngine");
+        };
+        assert_eq!(version.as_deref(), Some("6000.0.1f2"));
+        let install = EngineInstall {
+            engine: Engine::Unity,
+            version: "6000.0.1f2".into(),
+            path: "/opt/unity/6000.0.1f1/Editor/Unity".into(),
+            source: EngineSource::Custom,
+        };
+        hub.engines_changed(conn, vec![install.clone()]).await;
+        hub.engine_result(conn, request_id, Ok(install.clone()))
+            .await;
+        assert_eq!(added.await.unwrap(), Ok(install.clone()));
+        let hosts = hub.hosts().await;
+        assert_eq!(hosts[0].host.spec.engines, std::slice::from_ref(&install));
+        assert_eq!(
+            hub.store.hosts().await.unwrap()[0].spec.engines,
+            [install],
+            "the new list is stored for when the host is offline"
+        );
+
+        let removed = change(
+            alice(),
+            EngineChange::Remove {
+                path: "/usr/bin/blender".into(),
+            },
+        );
+        let Some(CoordinatorMessage::RemoveEngine { request_id, .. }) = agent.recv().await else {
+            panic!("expected RemoveEngine");
+        };
+        hub.engine_result(conn, request_id, Err("found automatically".into()))
+            .await;
+        assert_eq!(
+            removed.await.unwrap(),
+            Err(EngineChangeError::Refused("found automatically".into()))
+        );
+
+        let interrupted = change(alice(), add.clone());
+        assert!(matches!(
+            agent.recv().await,
+            Some(CoordinatorMessage::AddEngine { .. })
+        ));
+        hub.disconnected(conn).await;
+        assert_eq!(
+            interrupted.await.unwrap(),
+            Err(EngineChangeError::WentOffline)
+        );
+        assert_eq!(
+            hub.change_engines(host_id(1), alice(), add).await,
+            Err(EngineChangeError::Host(HostRequestError::Offline))
+        );
+        assert!(hub.shutdown().await);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_never_answers_an_engine_change_times_out() {
+        let (_unanswered, answer) = oneshot::channel();
+        assert_eq!(
+            agent_answer(answer, Duration::from_millis(50)).await,
+            Err(EngineChangeError::NoAnswer)
+        );
+    }
+
+    #[tokio::test]
     async fn startup_requeues_persisted_attempts_and_resets_their_logs() {
         use protocol::{JobStatus, TaskStatus};
 
@@ -638,6 +825,7 @@ mod tests {
             engine: Engine::Blender,
             version: "5.0".into(),
             path: "blender".into(),
+            source: Default::default(),
         });
         spec.gpus = (0..2)
             .map(|index| GpuSpec {

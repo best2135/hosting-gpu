@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
+import type { Engine } from "@/gen/Engine"
+import type { EngineInstall } from "@/gen/EngineInstall"
 import type { HostId } from "@/gen/HostId"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { JobId } from "@/gen/JobId"
@@ -74,6 +76,34 @@ export async function setHostPaused(id: HostId, paused: boolean): Promise<void> 
   if (!response.ok) {
     throw new Error(PAUSE_ERRORS[response.status] ?? `${response.status} ${response.statusText}`)
   }
+}
+
+/** The coordinator's plain-text reason, which for engine changes is the agent's own words. */
+async function failure(response: Response): Promise<HttpError> {
+  const body = (await response.text()).trim()
+  return new HttpError(response, body || undefined)
+}
+
+/** Resolves once the host's agent has checked and saved the path. */
+export async function addEngine(
+  id: HostId,
+  engine: Engine,
+  path: string,
+  version?: string,
+): Promise<EngineInstall> {
+  const response = await fetch(`/api/hosts/${encodeURIComponent(id)}/engines`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ engine, path, version }),
+  })
+  if (!response.ok) throw await failure(response)
+  return (await response.json()) as EngineInstall
+}
+
+export async function removeEngine(id: HostId, path: string): Promise<void> {
+  const query = new URLSearchParams({ path })
+  const response = await fetch(`/api/hosts/${encodeURIComponent(id)}/engines?${query}`, { method: "DELETE" })
+  if (!response.ok) throw await failure(response)
 }
 
 export async function fetchJobDetail(id: JobId, signal?: AbortSignal): Promise<JobDetail> {

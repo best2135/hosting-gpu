@@ -1,3 +1,4 @@
+mod agent_dist;
 mod api;
 mod files;
 mod hub;
@@ -12,7 +13,7 @@ mod tailnet;
 #[cfg(test)]
 mod phase4_tests;
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use axum::{Router, middleware};
@@ -51,10 +52,21 @@ struct Args {
     /// Built web app to serve, if the directory exists.
     #[arg(long, default_value = "web/dist")]
     web_dir: PathBuf,
+    /// Agent binaries offered at /install.sh and /install.ps1, laid out as
+    /// `<target-triple>/hosting-gpu-agent[.exe]`. See scripts/build-agent.sh.
+    #[arg(long, default_value = "./agent-dist")]
+    agent_dir: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Blocking filesystem work can outlive the server and the registry.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -87,8 +99,21 @@ async fn main() -> anyhow::Result<()> {
     let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
     let hub = Hub::start(store, files.clone()).await?;
 
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    let listen = listener.local_addr()?;
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let mut app = authenticated_routes(hub.clone(), origins, files, tailnet, identity)?;
+    let dist = agent_dist::AgentDist::new(args.agent_dir);
+    let mut app = authenticated_routes(
+        hub.clone(),
+        origins,
+        files,
+        tailnet,
+        identity,
+        dist,
+        listen.port(),
+    )?;
     if args.web_dir.is_dir() {
         let index = args.web_dir.join("index.html");
         app = app.fallback_service(ServeDir::new(&args.web_dir).fallback(ServeFile::new(index)));
@@ -96,9 +121,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = app.layer(TraceLayer::new_for_http());
 
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
     info!(%listen, db = args.db, "coordinator listening");
     let mut sigterm = signal(SignalKind::terminate())?;
     // Open WebSockets never finish on their own, so stopping drops the server
@@ -113,7 +135,9 @@ async fn main() -> anyhow::Result<()> {
         _ = hub.stopped() => anyhow::bail!("registry stopped unexpectedly"),
     }
     anyhow::ensure!(
-        hub.shutdown().await,
+        tokio::time::timeout(Duration::from_secs(3), hub.shutdown())
+            .await
+            .context("timed out persisting coordinator state on shutdown")?,
         "could not persist coordinator state on shutdown"
     );
     info!("coordinator state written");
@@ -126,9 +150,15 @@ fn authenticated_routes(
     files: files::Files,
     tailnet: CoordinatorInfo,
     identity: Identity,
+    dist: agent_dist::AgentDist,
+    port: u16,
 ) -> reqwest::Result<Router> {
     Ok(Router::new()
-        .nest("/api", api::routes(hub.clone(), origins, files, tailnet))
+        .nest(
+            "/api",
+            api::routes(hub.clone(), origins, files, tailnet.clone()),
+        )
+        .merge(agent_dist::routes(dist, tailnet, port))
         .merge(session_proxy::routes(hub)?)
         .layer(middleware::from_fn_with_state(
             identity,

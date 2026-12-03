@@ -41,7 +41,7 @@ export const sampleHost: Host = {
         power_limit_w: 450,
       },
     ],
-    engines: [{ engine: "blender", version: "4.2.3", path: "/opt/blender/blender" }],
+    engines: [{ engine: "blender", version: "4.2.3", path: "/opt/blender/blender", source: "detected" }],
     capabilities: {
       docker: true,
       docker_gpu: true,
