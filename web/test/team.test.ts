@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { Host } from "../src/gen/Host.ts"
 import type { Job } from "../src/gen/Job.ts"
 import type { Member } from "../src/gen/Member.ts"
-import { initials, isNewcomer, memberRows, missingOwners } from "../src/lib/team.ts"
+import { initials, isNewcomer, memberRows, missingOwners, shareProgress } from "../src/lib/team.ts"
 import { sampleJob } from "../src/lib/samples.ts"
 import { host } from "./fixtures.ts"
 
@@ -89,4 +89,16 @@ test("missingOwners lists each host owner the member list doesn't know yet, once
   ]
   assert.deepEqual(missingOwners(members, hosts), ["ari@github", "zoe@github"])
   assert.deepEqual(missingOwners([...members, member("ari@github", 0), member("zoe@github", 0)], hosts), [])
+})
+
+test("shareProgress counts only an online host as connected", () => {
+  const me = "you@example"
+  assert.deepEqual(shareProgress(me, [ownedHost("x", "maya@github", "idle", [])]), { state: "waiting" })
+
+  const old = { ...ownedHost("old", me, "offline", []), last_seen: 1 }
+  const recent = { ...ownedHost("recent", me, "offline", []), last_seen: 2 }
+  assert.deepEqual(shareProgress(me, [old, recent]), { state: "offline", host: recent })
+
+  const paused = ownedHost("paused", me, "paused", [])
+  assert.deepEqual(shareProgress(me, [old, paused, recent]), { state: "connected", host: paused })
 })

@@ -1,6 +1,7 @@
-import { ArrowRight, Check, CircleCheck, LoaderCircle, Plus, ShieldCheck } from "lucide-react"
+import { ArrowRight, Check, CircleAlert, CircleCheck, LoaderCircle, Plus, PowerOff, ShieldCheck } from "lucide-react"
 import type { ReactNode } from "react"
 import { Link, useNavigate } from "react-router"
+import { Skeleton } from "skullet/react"
 import { useDashboard } from "@/app/dashboard-context"
 import { CopyCommand } from "@/components/copy-command"
 import { MemberAvatar } from "@/components/team/member-avatar"
@@ -8,7 +9,8 @@ import { Button, buttonVariants } from "@/components/ui/button"
 import { Callout } from "@/components/ui/callout"
 import { surface } from "@/components/ui/section-card"
 import { agentSocketUrl, coordinatorHttpUrl, REPO_URL } from "@/lib/coordinator-url"
-import { dismissOnboarding } from "@/lib/team"
+import type { Me } from "@/gen/Me"
+import { dismissOnboarding, shareProgress, type ShareProgress } from "@/lib/team"
 import { gpuSummary } from "@/lib/telemetry"
 import { cn } from "@/lib/utils"
 
@@ -49,15 +51,15 @@ function Step({
   )
 }
 
-function SignedIn() {
-  const { me } = useDashboard()
-  if (me.status !== "ok") return null
+const sampleMe: Me = { login: "friend@github", display_name: "Friend Name", profile_pic_url: null }
+
+function SignedIn({ me }: { me: Me }) {
   return (
     <div className={cn(surface, "flex items-center gap-3 p-4")}>
-      <MemberAvatar login={me.data.login} name={me.data.display_name} src={me.data.profile_pic_url} className="size-11" />
+      <MemberAvatar login={me.login} name={me.display_name} src={me.profile_pic_url} className="size-11" />
       <div className="min-w-0 flex-1">
-        <p className="truncate font-semibold">{me.data.display_name}</p>
-        <p className="truncate text-sm text-muted-foreground">{me.data.login}</p>
+        <p className="truncate font-semibold">{me.display_name}</p>
+        <p className="truncate text-sm text-muted-foreground">{me.login}</p>
       </div>
       <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
         <ShieldCheck className="size-3.5" aria-hidden />
@@ -67,7 +69,7 @@ function SignedIn() {
   )
 }
 
-function ShareGpu({ hostName, hostId, gpus }: { hostName?: string; hostId?: string; gpus?: string }) {
+function ShareGpu({ progress }: { progress: ShareProgress }) {
   const { coordinator } = useDashboard()
   return (
     <div className="flex flex-col gap-3">
@@ -79,12 +81,16 @@ function ShareGpu({ hostName, hostId, gpus }: { hostName?: string; hostId?: stri
         shared machine, so sessions on your host wouldn't open.
       </p>
       <div aria-live="polite">
-        {hostName && hostId ? (
-          <Callout tone="success" icon={<CircleCheck />} title={`${hostName} is connected`}>
-            {gpus}.{" "}
-            <Link to={`/hosts/${hostId}`} className="font-medium underline underline-offset-4">
+        {progress.state === "connected" ? (
+          <Callout tone="success" icon={<CircleCheck />} title={`${progress.host.spec.hostname} is connected`}>
+            {gpuSummary(progress.host.spec)}.{" "}
+            <Link to={`/hosts/${progress.host.id}`} className="font-medium underline underline-offset-4">
               Open host
             </Link>
+          </Callout>
+        ) : progress.state === "offline" ? (
+          <Callout tone="warning" icon={<PowerOff />} title={`${progress.host.spec.hostname} is offline`}>
+            Start the agent on it with the command above. This turns green once it reconnects.
           </Callout>
         ) : (
           <div className="flex items-center gap-2 rounded-lg px-3 py-2.5 text-xs text-muted-foreground ring-1 ring-border ring-inset">
@@ -98,10 +104,11 @@ function ShareGpu({ hostName, hostId, gpus }: { hostName?: string; hostId?: stri
 }
 
 export function WelcomePage() {
-  const { me, hosts, jobs, coordinator } = useDashboard()
+  const { me, hosts, jobs, coordinator, retryNow } = useDashboard()
   const navigate = useNavigate()
   const login = me.status === "ok" ? me.data.login : null
-  const myHost = hosts && login ? [...hosts.values()].find((entry) => entry.host.owner === login)?.host : undefined
+  const progress: ShareProgress =
+    hosts && login ? shareProgress(login, [...hosts.values()].map((entry) => entry.host)) : { state: "waiting" }
   const ranSomething = !!login && !!jobs.jobs && [...jobs.jobs.values()].some((job) => job.submitter === login)
 
   return (
@@ -114,14 +121,29 @@ export function WelcomePage() {
         <Step
           number={1}
           done={me.status === "ok"}
-          title="You're signed in"
-          description="Your Tailscale account is your login. There's nothing else to set up."
+          title={me.status === "error" ? "Couldn't check your sign-in" : me.status === "ok" ? "You're signed in" : "Signing you in…"}
+          description={
+            me.status === "error"
+              ? "The coordinator asks Tailscale who you are, and that failed. It retries on its own."
+              : "Your Tailscale account is your login. There's nothing else to set up."
+          }
         >
-          <SignedIn />
+          {me.status === "error" ? (
+            <Callout tone="danger" icon={<CircleAlert />} title="The coordinator didn't say who you are">
+              <p>{me.message}</p>
+              <Button variant="outline" size="sm" className="mt-2" onClick={retryNow}>
+                Try again
+              </Button>
+            </Callout>
+          ) : (
+            <Skeleton data={me.status === "ok" ? me.data : null} sample={sampleMe} label="Checking your sign-in">
+              {(me) => <SignedIn me={me} />}
+            </Skeleton>
+          )}
         </Step>
         <Step
           number={2}
-          done={!!myHost}
+          done={progress.state === "connected"}
           title={
             <>
               Share your GPU <span className="font-normal text-muted-foreground">(optional)</span>
@@ -129,7 +151,7 @@ export function WelcomePage() {
           }
           description="On any machine signed in to Tailscale as you, install the agent and start it. Skip this if you only want to use friends' GPUs."
         >
-          <ShareGpu hostName={myHost?.spec.hostname} hostId={myHost?.id} gpus={myHost && gpuSummary(myHost.spec)} />
+          <ShareGpu progress={progress} />
         </Step>
         <Step
           number={3}

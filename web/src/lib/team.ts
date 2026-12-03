@@ -88,6 +88,19 @@ export function isNewcomer(me: UserLogin, hosts: Iterable<Host>, jobs: Iterable<
   return true
 }
 
+export type ShareProgress = { state: "waiting" } | { state: "connected" | "offline"; host: Host }
+
+/** Where sharing a GPU stands for `me`: any online host counts, else their most recently seen offline one. */
+export function shareProgress(me: UserLogin, hosts: Iterable<Host>): ShareProgress {
+  let offline: Host | undefined
+  for (const host of hosts) {
+    if (host.owner !== me) continue
+    if (host.status !== "offline") return { state: "connected", host }
+    if (!offline || host.last_seen > offline.last_seen) offline = host
+  }
+  return offline ? { state: "offline", host: offline } : { state: "waiting" }
+}
+
 export const TAILSCALE_LINKS = {
   machines: "https://login.tailscale.com/admin/machines",
   users: "https://login.tailscale.com/admin/users",
