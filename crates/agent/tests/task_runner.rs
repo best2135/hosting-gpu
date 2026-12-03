@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `hosting-gpu-agent` against a fake
 //! coordinator serving `/api/agent` and the three `/api/blobs` routes on
-//! `127.0.0.1` ports 7450-7459, using real Blender renders.
+//! ephemeral loopback ports, using real Blender renders.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -110,11 +110,7 @@ struct FakeCoordinator {
 }
 
 impl FakeCoordinator {
-    async fn start(port: u16) -> Self {
-        assert!(
-            (7450..=7459).contains(&port),
-            "test ports must stay in 7450..=7459"
-        );
+    async fn start() -> Self {
         let (from_agent_tx, from_agent_rx) = mpsc::unbounded_channel();
         let (to_agent_tx, to_agent_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = oneshot::channel();
@@ -131,15 +127,14 @@ impl FakeCoordinator {
             .route("/api/blobs/{hash}", get(blob_get).put(blob_put))
             .with_state(state.clone());
 
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap_or_else(|e| panic!("binding 127.0.0.1:{port}: {e}"));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let server_handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
         Self {
-            ws_url: format!("ws://127.0.0.1:{port}/api/agent"),
+            ws_url: format!("ws://{addr}/api/agent"),
             state,
             to_agent: to_agent_tx,
             from_agent: from_agent_rx,
@@ -307,6 +302,10 @@ struct AgentProc {
 
 impl AgentProc {
     fn spawn(ws_url: &str, label: &str) -> Self {
+        Self::spawn_with(ws_url, label, |_, _| {})
+    }
+
+    fn spawn_with(ws_url: &str, label: &str, configure: impl FnOnce(&mut Command, &Path)) -> Self {
         let base_dir = std::env::temp_dir().join(format!(
             "hosting-gpu-it-{label}-{}",
             Uuid::new_v4()
@@ -316,7 +315,9 @@ impl AgentProc {
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::create_dir_all(&cache_dir).unwrap();
 
-        let child = Command::new(env!("CARGO_BIN_EXE_hosting-gpu-agent"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hosting-gpu-agent"));
+        configure(&mut command, &base_dir);
+        let child = command
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
@@ -364,6 +365,42 @@ impl Drop for AgentProc {
         let _ = self.child.start_kill();
         let _ = std::fs::remove_dir_all(&self.base_dir);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconnects_reuse_detected_and_saved_engine_probes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let agent = AgentProc::spawn_with(&format!("ws://{addr}/api/agent"), "probe-cache", |cmd, base| {
+        for name in ["blender", "saved-blender", "python3"] {
+            let path = base.join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\nprintf '%s\\n' '{name}' >> \"$HOSTING_GPU_PROBE_LOG\"\nprintf 'Blender 5.3.0\\n'\n"),
+            ).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let saved = serde_json::json!([{"engine": "blender", "path": base.join("saved-blender")}]);
+        std::fs::write(base.join("state").join("engines.json"), saved.to_string()).unwrap();
+        cmd.env("PATH", base)
+            .env("HOSTING_GPU_PROBE_LOG", base.join("probes.log"));
+    });
+    let probe_log = agent.base_dir.join("probes.log");
+    for _ in 0..3 {
+        let (socket, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("waiting for connection attempt")
+            .unwrap();
+        drop(socket);
+        assert_eq!(
+            std::fs::read_to_string(&probe_log).unwrap(),
+            "blender\nsaved-blender\npython3\n"
+        );
+    }
+    agent.stop().await;
 }
 
 /// Checks `pgrep -af blender` for any blender process referencing `work_root`.
@@ -430,7 +467,7 @@ fn make_assignment(
 #[tokio::test]
 async fn renders_four_frames_on_gpu_and_uploads_verified_pngs() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7450).await;
+    let mut coord = FakeCoordinator::start().await;
     let (blend_hash, blend_size) = coord.put_blob(fast_scene_bytes().await.to_vec()).await;
 
     let agent = AgentProc::spawn(&coord.ws_url, "render4");
@@ -569,7 +606,7 @@ async fn renders_four_frames_on_gpu_and_uploads_verified_pngs() {
 #[tokio::test]
 async fn cancel_task_mid_render_kills_blender_within_5s_and_refuses_busy_gpu() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7451).await;
+    let mut coord = FakeCoordinator::start().await;
     let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
 
     let agent = AgentProc::spawn(&coord.ws_url, "cancel");
@@ -673,7 +710,7 @@ async fn cancel_task_mid_render_kills_blender_within_5s_and_refuses_busy_gpu() {
 #[tokio::test]
 async fn cli_pause_mid_render_kills_blender_and_reports_cancelled() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7452).await;
+    let mut coord = FakeCoordinator::start().await;
     let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
 
     let agent = AgentProc::spawn(&coord.ws_url, "pause");
@@ -760,7 +797,7 @@ async fn cli_pause_mid_render_kills_blender_and_reports_cancelled() {
 #[tokio::test]
 async fn broken_blend_path_reports_failed_with_log_tail() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7453).await;
+    let mut coord = FakeCoordinator::start().await;
     let agent = AgentProc::spawn(&coord.ws_url, "broken");
 
     let (_, hello) = coord.recv(Duration::from_secs(10)).await;
@@ -816,7 +853,7 @@ async fn broken_blend_path_reports_failed_with_log_tail() {
 #[tokio::test]
 async fn telemetry_keeps_arriving_at_1hz_during_a_render() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7454).await;
+    let mut coord = FakeCoordinator::start().await;
     let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
 
     let agent = AgentProc::spawn(&coord.ws_url, "telemetry");
@@ -898,7 +935,7 @@ async fn telemetry_keeps_arriving_at_1hz_during_a_render() {
 #[tokio::test]
 async fn losing_coordinator_connection_kills_blender() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7455).await;
+    let mut coord = FakeCoordinator::start().await;
     let (blend_hash, blend_size) = coord.put_blob(slow_scene_bytes().await.to_vec()).await;
 
     let agent = AgentProc::spawn(&coord.ws_url, "disconnect");
@@ -959,7 +996,7 @@ async fn losing_coordinator_connection_kills_blender() {
 
 #[tokio::test]
 async fn command_workload_streams_progress_logs_and_uploads_nested_outputs() {
-    let mut coord = FakeCoordinator::start(7456).await;
+    let mut coord = FakeCoordinator::start().await;
     let input_bytes = b"hello from staged input\n".to_vec();
     let (input_hash, input_size) = coord.put_blob(input_bytes.clone()).await;
 
@@ -1127,7 +1164,7 @@ PY
 #[tokio::test]
 async fn blender_overrides_samples_and_resolution() {
     let _gpu = GPU_LOCK.lock().await;
-    let mut coord = FakeCoordinator::start(7457).await;
+    let mut coord = FakeCoordinator::start().await;
     let (blend_hash, blend_size) = coord.put_blob(fast_scene_bytes().await.to_vec()).await;
 
     let agent = AgentProc::spawn(&coord.ws_url, "blender-overrides");
@@ -1190,7 +1227,7 @@ async fn blender_overrides_samples_and_resolution() {
 
 #[tokio::test]
 async fn whole_host_task_refuses_other_gpu_slot_and_cancels_cleanly() {
-    let mut coord = FakeCoordinator::start(7458).await;
+    let mut coord = FakeCoordinator::start().await;
     let agent = AgentProc::spawn(&coord.ws_url, "whole-host");
     let (_, hello) = coord.recv(Duration::from_secs(10)).await;
     assert!(matches!(hello, AgentMessage::Hello { .. }));

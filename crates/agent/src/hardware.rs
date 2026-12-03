@@ -19,6 +19,7 @@ use protocol::{
     Telemetry,
 };
 use sysinfo::{Disk, Disks, Networks, System};
+use tokio::sync::watch;
 use tracing::warn;
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,7 +61,11 @@ impl Hardware {
         })
     }
 
-    pub fn spec(&mut self, engines: Vec<EngineInstall>) -> HostSpec {
+    pub fn spec(
+        &mut self,
+        engines: Vec<EngineInstall>,
+        capabilities: HostCapabilities,
+    ) -> HostSpec {
         self.disks.refresh(true);
         let cpus = self.system.cpus();
         HostSpec {
@@ -88,7 +93,7 @@ impl Hardware {
                 .collect(),
             gpus: self.gpu_specs(),
             engines,
-            capabilities: detect_capabilities(),
+            capabilities,
         }
     }
 
@@ -220,12 +225,10 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn detect_capabilities() -> HostCapabilities {
+pub(crate) fn detect_capabilities(probe: &Probe) -> HostCapabilities {
     std::thread::scope(|s| {
         let docker_job = s.spawn(|| {
-            let Some((status, stdout, _)) =
-                run_command_with_timeout("docker", &["info"], PROBE_TIMEOUT)
-            else {
+            let Some((status, stdout, _)) = probe.run("docker", &["info"], PROBE_TIMEOUT) else {
                 return (false, false);
             };
             if !status.success() {
@@ -238,13 +241,13 @@ fn detect_capabilities() -> HostCapabilities {
         });
 
         let ffmpeg_job = s.spawn(|| {
-            run_command_with_timeout("ffmpeg", &["-version"], PROBE_TIMEOUT)
+            probe
+                .run("ffmpeg", &["-version"], PROBE_TIMEOUT)
                 .is_some_and(|(status, _, _)| status.success())
         });
 
         let python_job = s.spawn(|| {
-            let (status, stdout, stderr) =
-                run_command_with_timeout("python3", &["--version"], PROBE_TIMEOUT)?;
+            let (status, stdout, stderr) = probe.run("python3", &["--version"], PROBE_TIMEOUT)?;
             if !status.success() {
                 return None;
             }
@@ -252,8 +255,7 @@ fn detect_capabilities() -> HostCapabilities {
         });
 
         let tailscale_job = s.spawn(|| {
-            let (status, stdout, _) =
-                run_command_with_timeout("tailscale", &["ip", "-4"], PROBE_TIMEOUT)?;
+            let (status, stdout, _) = probe.run("tailscale", &["ip", "-4"], PROBE_TIMEOUT)?;
             if !status.success() {
                 return None;
             }
@@ -275,72 +277,91 @@ fn detect_capabilities() -> HostCapabilities {
     })
 }
 
-pub(crate) fn run_command_with_timeout(
-    program: impl AsRef<OsStr>,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<(ExitStatus, String, String)> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+pub(crate) struct Probe(pub watch::Receiver<bool>);
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+impl Probe {
+    pub(crate) fn cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
 
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe {
-            let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
+    pub(crate) fn run(
+        &self,
+        program: impl AsRef<OsStr>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Option<(ExitStatus, String, String)> {
+        if self.cancelled() {
+            return None;
         }
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
-        }
-        buf
-    });
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe {
+                let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if self.cancelled() || Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    }?;
+        }?;
 
-    // A wrapper can exit while a descendant still holds its output pipes open.
-    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
-        if Instant::now() >= deadline {
-            return None;
+        // A wrapper can exit while a descendant still holds its output pipes open.
+        while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+            if self.cancelled() || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
-        std::thread::sleep(Duration::from_millis(15));
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        Some((
+            status,
+            String::from_utf8_lossy(&stdout).into_owned(),
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ))
     }
+}
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    Some((
-        status,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    ))
+#[cfg(test)]
+impl Default for Probe {
+    fn default() -> Self {
+        Self(watch::channel(false).1)
+    }
 }
 
 pub(crate) fn parse_docker_info_has_nvidia(output: &str) -> bool {
@@ -439,8 +460,22 @@ Server:
     #[test]
     fn probe_timeout_kills_hanging_command() {
         let start = Instant::now();
-        let res = run_command_with_timeout("sleep", &["10"], Duration::from_millis(150));
+        let res = Probe::default().run("sleep", &["10"], Duration::from_millis(150));
         assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_cancels_a_running_probe() {
+        let start = Instant::now();
+        let (shutdown, receiver) = watch::channel(false);
+        let worker = std::thread::spawn(move || {
+            Probe(receiver).run("sleep", &["10"], Duration::from_secs(10))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        shutdown.send(true).unwrap();
+        assert!(worker.join().unwrap().is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
@@ -448,7 +483,7 @@ Server:
     #[test]
     fn probe_timeout_covers_inherited_output_pipes() {
         let start = Instant::now();
-        let res = run_command_with_timeout(
+        let res = Probe::default().run(
             "sh",
             &["-c", "sleep 3 & exit 0"],
             Duration::from_millis(150),

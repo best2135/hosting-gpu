@@ -12,8 +12,8 @@ use anyhow::Context;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentMessage, CoordinatorMessage, EngineInstall, HostId, MAX_MESSAGE_BYTES, TaskAssignment,
-    TaskId, TaskOutcome, TaskPayload, UserLogin,
+    AgentMessage, CoordinatorMessage, EngineInstall, HostCapabilities, HostId, MAX_MESSAGE_BYTES,
+    TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::{
     blobs::BlobStore,
     engines::{self, EngineSet},
-    hardware::Hardware,
+    hardware::{Hardware, Probe, detect_capabilities},
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
     state::StateDir,
 };
@@ -38,11 +38,18 @@ const MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// The coordinator refuses a second session until the old one has been silent
 /// for 10 s, so retrying every 2 s lands within about 12 s of its last sample.
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+const PROBE_REFRESH: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(5);
 /// The coordinator answers the ping sent every second, so this much silence
 /// means the connection is gone even if writes still succeed.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct HostProbes {
+    engines: EngineSet,
+    capabilities: HostCapabilities,
+    checked_at: Instant,
+}
 
 struct ActiveTask {
     task_id: TaskId,
@@ -130,16 +137,47 @@ pub async fn run(
 
     info!(host = %host_id.0, "agent starting");
     let mut backoff = MIN_BACKOFF;
+    let mut probes: Option<HostProbes> = None;
     loop {
         if *shutdown_rx.borrow() {
             return Ok(());
+        }
+        // Probe before opening the socket, so a cold editor launch cannot use
+        // up the coordinator's hello timeout.
+        if probes
+            .as_ref()
+            .is_none_or(|p| p.checked_at.elapsed() >= PROBE_REFRESH)
+        {
+            let state = state.clone();
+            let flags = engines.clone();
+            let probe = Probe(shutdown_rx.clone());
+            let worker = tokio::task::spawn_blocking(move || {
+                let detected = engines::detect(&probe);
+                let engines = EngineSet::load(flags, &state, detected, &probe);
+                let capabilities = detect_capabilities(&probe);
+                HostProbes {
+                    engines,
+                    capabilities,
+                    checked_at: Instant::now(),
+                }
+            });
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    info!("agent stopped");
+                    return Ok(());
+                }
+                result = worker => {
+                    probes = Some(result.context("probing host engines and capabilities")?);
+                }
+            }
         }
         let Err(e) = connect(
             &url,
             host_id,
             &state,
             &blobs,
-            &engines,
+            probes.as_mut().expect("host probes initialized"),
             &mut hardware,
             &mut backoff,
             &mut shutdown_rx,
@@ -207,13 +245,11 @@ async fn connect(
     host_id: HostId,
     state: &StateDir,
     blobs: &BlobStore,
-    engines: &[EngineInstall],
+    probes: &mut HostProbes,
     hardware: &mut Hardware,
     backoff: &mut Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Infallible> {
-    // Discovery can run several version probes before the coordinator's hello timer starts.
-    let mut engine_set = EngineSet::load(engines.to_vec(), state, engines::detect());
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -223,7 +259,7 @@ async fn connect(
     )
     .await
     .context("timed out connecting")??;
-    let spec = hardware.spec(engine_set.list());
+    let spec = hardware.spec(probes.engines.list(), probes.capabilities.clone());
     let runner_env = RunnerEnv {
         engines: spec.engines.clone(),
         gpu_count: spec.gpus.len(),
@@ -252,7 +288,7 @@ async fn connect(
         state,
         blobs,
         runner_env,
-        &mut engine_set,
+        &mut probes.engines,
         hardware,
         &mut reported_paused,
         &mut active,
@@ -340,8 +376,9 @@ async fn session_loop(
                     }
                     Some(CoordinatorMessage::AddEngine { request_id, engine, path, version }) => {
                         info!(?engine, path, "owner asked to add an engine");
+                        let probe = Probe(shutdown_rx.clone());
                         engine_checks.push(async move {
-                            let checked = tokio::task::spawn_blocking(move || engines::resolve(engine, &path))
+                            let checked = tokio::task::spawn_blocking(move || engines::resolve(engine, &path, &probe))
                                 .await
                                 .unwrap_or_else(|e| Err(format!("checking the engine failed: {e}")));
                             (request_id, checked, version)
@@ -651,12 +688,17 @@ mod tests {
         let mut hardware = Hardware::new().unwrap();
         let mut backoff = MIN_BACKOFF;
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut probes = HostProbes {
+            engines: EngineSet::load(vec![], &state, vec![], &Probe::default()),
+            capabilities: HostCapabilities::default(),
+            checked_at: Instant::now(),
+        };
         let session = connect(
             &url,
             HostId(Default::default()),
             &state,
             &blobs,
-            &[],
+            &mut probes,
             &mut hardware,
             &mut backoff,
             &mut shutdown_rx,

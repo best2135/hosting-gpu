@@ -13,7 +13,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::{
-    hardware::{PROBE_TIMEOUT, run_command_with_timeout},
+    hardware::{PROBE_TIMEOUT, Probe},
     state::{SavedEngine, StateDir},
 };
 
@@ -22,7 +22,7 @@ use crate::{
 const ADD_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Engines in standard install locations and Blender on `PATH`.
-pub(crate) fn detect() -> Vec<EngineInstall> {
+pub(crate) fn detect(probe: &Probe) -> Vec<EngineInstall> {
     let (standard_blender, editors) = standard_installs();
     let blender_name = format!("blender{}", env::consts::EXE_SUFFIX);
     let path = env::var_os("PATH");
@@ -31,7 +31,7 @@ pub(crate) fn detect() -> Vec<EngineInstall> {
         .flat_map(env::split_paths)
         .map(|dir| dir.join(&blender_name))
         .chain(standard_blender);
-    collect_installs(editors, blender)
+    collect_installs(editors, blender, probe)
 }
 
 fn standard_installs() -> (Vec<PathBuf>, Vec<EngineInstall>) {
@@ -353,11 +353,12 @@ fn merge<'a>(installs: impl IntoIterator<Item = &'a EngineInstall>) -> Vec<Engin
 fn collect_installs(
     editors: impl IntoIterator<Item = EngineInstall>,
     blender: impl IntoIterator<Item = PathBuf>,
+    probe: &Probe,
 ) -> Vec<EngineInstall> {
     let editors: Vec<_> = editors.into_iter().collect();
     let mut installs = merge(&editors);
     let mut seen: HashSet<_> = installs.iter().map(install_key).collect();
-    for path in blender {
+    for path in blender.into_iter().take_while(|_| !probe.cancelled()) {
         let Ok(path) = path::absolute(path) else {
             continue;
         };
@@ -371,7 +372,7 @@ fn collect_installs(
         if seen.contains(&key) {
             continue;
         }
-        if let Some(version) = blender_version(&path, PROBE_TIMEOUT) {
+        if let Some(version) = blender_version(&path, PROBE_TIMEOUT, probe) {
             seen.insert(key);
             installs.push(EngineInstall {
                 engine: Engine::Blender,
@@ -399,6 +400,7 @@ impl EngineSet {
         flags: Vec<EngineInstall>,
         state: &StateDir,
         detected: Vec<EngineInstall>,
+        probe: &Probe,
     ) -> Self {
         let saved = state.saved_engines().unwrap_or_else(|e| {
             warn!("ignoring saved engines: {e:#}");
@@ -406,8 +408,9 @@ impl EngineSet {
         });
         let custom = saved
             .into_iter()
+            .take_while(|_| !probe.cancelled())
             .filter_map(|saved| {
-                resolve(saved.engine, &saved.path)
+                resolve(saved.engine, &saved.path, probe)
                     .inspect_err(|e| warn!(path = saved.path, "skipping saved engine: {e}"))
                     .ok()
                     .map(|mut install| {
@@ -525,7 +528,7 @@ fn clean_path(raw: &str) -> &str {
 /// Checks that `raw` names `engine` on this host, as its executable or a
 /// folder that holds it, and finds its version. Blocks for up to
 /// `ADD_PROBE_TIMEOUT` while Blender answers `--version`.
-pub(crate) fn resolve(engine: Engine, raw: &str) -> Result<EngineInstall, String> {
+pub(crate) fn resolve(engine: Engine, raw: &str, probe: &Probe) -> Result<EngineInstall, String> {
     let name = engine_name(engine);
     let cleaned = clean_path(raw);
     if cleaned.is_empty() {
@@ -549,7 +552,7 @@ pub(crate) fn resolve(engine: Engine, raw: &str) -> Result<EngineInstall, String
         .ok_or_else(|| "That path is not valid Unicode.".to_string())?
         .to_owned();
     let version = match engine {
-        Engine::Blender => blender_version(&exe, ADD_PROBE_TIMEOUT)
+        Engine::Blender => blender_version(&exe, ADD_PROBE_TIMEOUT, probe)
             .ok_or("That file didn't answer --version like Blender does.")?,
         Engine::Unreal | Engine::Unity => {
             editor_version(engine, &exe).unwrap_or_else(|| "unknown".into())
@@ -607,8 +610,8 @@ fn unity_bundle_version(exe: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn blender_version(path: &Path, timeout: Duration) -> Option<String> {
-    let (status, stdout, _) = run_command_with_timeout(path, &["--version"], timeout)?;
+fn blender_version(path: &Path, timeout: Duration, probe: &Probe) -> Option<String> {
+    let (status, stdout, _) = probe.run(path, &["--version"], timeout)?;
     if !status.success() {
         return None;
     }
@@ -625,6 +628,18 @@ fn blender_version(path: &Path, timeout: Duration) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve_test(engine: Engine, path: &str) -> Result<EngineInstall, String> {
+        resolve(engine, path, &Probe::default())
+    }
+
+    fn load(
+        flags: Vec<EngineInstall>,
+        state: &StateDir,
+        detected: Vec<EngineInstall>,
+    ) -> EngineSet {
+        EngineSet::load(flags, state, detected, &Probe::default())
+    }
 
     const UNITY_BINARY: &str = if cfg!(target_os = "windows") {
         "Editor/Unity.exe"
@@ -694,7 +709,7 @@ mod tests {
                 .iter()
                 .filter_map(|(dir, version)| unreal_install(dir, "windows", version.as_deref())),
         );
-        let installs = collect_installs(editors, []);
+        let installs = collect_installs(editors, [], &Probe::default());
         let found: Vec<_> = installs
             .iter()
             .map(|install| (install.version.as_str(), Path::new(&install.path)))
@@ -816,18 +831,18 @@ mod tests {
             binaries.with_file_name(executable_name("UnrealEditor", env::consts::OS)),
             "",
         );
-        let install = resolve(Engine::Unreal, gui.to_str().unwrap()).unwrap();
+        let install = resolve_test(Engine::Unreal, gui.to_str().unwrap()).unwrap();
         assert_eq!(Path::new(&install.path), cmd);
 
         let state = state(&fixture);
         let detected = unreal_install(&root, env::consts::OS, None).unwrap();
-        let mut set = EngineSet::load(vec![], &state, vec![detected]);
+        let mut set = load(vec![], &state, vec![detected]);
         assert!(
             set.add(&state, install.clone(), None)
                 .unwrap_err()
                 .contains("already listed")
         );
-        let mut set = EngineSet::load(vec![], &state, vec![]);
+        let mut set = load(vec![], &state, vec![]);
         set.add(&state, install.clone(), None).unwrap();
         assert_eq!(set.remove(&state, root.to_str().unwrap()).unwrap(), install);
         assert!(set.list().is_empty());
@@ -854,8 +869,11 @@ mod tests {
             path: override_path.to_str().unwrap().into(),
             source: EngineSource::Flag,
         };
-        let detected =
-            collect_installs(unity_installs(&default).chain(unity_installs(&custom)), []);
+        let detected = collect_installs(
+            unity_installs(&default).chain(unity_installs(&custom)),
+            [],
+            &Probe::default(),
+        );
         let set = EngineSet {
             flags: vec![cli.clone()],
             custom: vec![],
@@ -890,7 +908,7 @@ mod tests {
         let alias = fixture.0.join("blender");
         symlink(&first, &alias).unwrap();
 
-        let installs = collect_installs([], [alias.clone(), first, second]);
+        let installs = collect_installs([], [alias.clone(), first, second], &Probe::default());
         let found: Vec<_> = installs
             .iter()
             .map(|install| install.version.as_str())
@@ -920,7 +938,7 @@ mod tests {
             path: flagged.to_str().unwrap().into(),
             source: EngineSource::Flag,
         };
-        let mut set = EngineSet::load(
+        let mut set = load(
             vec![flag.clone()],
             &state,
             unity_installs(&fixture.0.join("Editors")).collect(),
@@ -940,10 +958,10 @@ mod tests {
         );
 
         for taken in [&flagged, &detected] {
-            let install = resolve(Engine::Unity, taken.to_str().unwrap()).unwrap();
+            let install = resolve_test(Engine::Unity, taken.to_str().unwrap()).unwrap();
             assert!(set.add(&state, install, None).is_err());
         }
-        let install = resolve(Engine::Unity, added.to_str().unwrap()).unwrap();
+        let install = resolve_test(Engine::Unity, added.to_str().unwrap()).unwrap();
         set.add(&state, install.clone(), None).unwrap();
         set.add(&state, install, None).unwrap();
         let after_add = sources(&set);
@@ -956,7 +974,7 @@ mod tests {
             ]
         );
 
-        let reloaded = EngineSet::load(
+        let reloaded = load(
             vec![flag],
             &state,
             unity_installs(&fixture.0.join("Editors")).collect(),
@@ -993,7 +1011,7 @@ mod tests {
             unity.clone(),
         ] {
             let quoted = format!("  \"{}\" ", given.display());
-            let install = resolve(Engine::Unity, &quoted).unwrap();
+            let install = resolve_test(Engine::Unity, &quoted).unwrap();
             assert_eq!(Path::new(&install.path), unity);
             assert_eq!(
                 (install.version.as_str(), install.source),
@@ -1006,7 +1024,7 @@ mod tests {
             "Engines/MyBuild/Engine/Build/Build.version",
             "{\"MajorVersion\":5,\"MinorVersion\":6}",
         );
-        let install = resolve(
+        let install = resolve_test(
             Engine::Unreal,
             fixture.0.join("Engines/MyBuild").to_str().unwrap(),
         )
@@ -1016,7 +1034,7 @@ mod tests {
 
         let unknown = fixture.write(Path::new("Elsewhere").join(UNITY_BINARY), "");
         assert_eq!(
-            resolve(Engine::Unity, unknown.to_str().unwrap())
+            resolve_test(Engine::Unity, unknown.to_str().unwrap())
                 .unwrap()
                 .version,
             "unknown"
@@ -1028,8 +1046,8 @@ mod tests {
         let fixture = Fixture::new();
         let unity = unity_editor(&fixture, "01.Tools");
         let state = state(&fixture);
-        let mut set = EngineSet::load(vec![], &state, vec![]);
-        let install = resolve(Engine::Unity, unity.to_str().unwrap()).unwrap();
+        let mut set = load(vec![], &state, vec![]);
+        let install = resolve_test(Engine::Unity, unity.to_str().unwrap()).unwrap();
         assert_eq!(install.version, "unknown");
         let added = set
             .add(&state, install.clone(), Some(" 6000.2.15f1 ".into()))
@@ -1039,11 +1057,11 @@ mod tests {
             state.saved_engines().unwrap()[0].version.as_deref(),
             Some("6000.2.15f1")
         );
-        assert_eq!(EngineSet::load(vec![], &state, vec![]).list(), [added]);
+        assert_eq!(load(vec![], &state, vec![]).list(), [added]);
 
         set.add(&state, install.clone(), Some(" ".into())).unwrap();
         assert_eq!(state.saved_engines().unwrap()[0].version, None);
-        assert_eq!(EngineSet::load(vec![], &state, vec![]).list(), [install]);
+        assert_eq!(load(vec![], &state, vec![]).list(), [install]);
     }
 
     #[test]
@@ -1076,7 +1094,7 @@ mod tests {
             ),
         ];
         for (engine, path, expected) in cases {
-            let error = resolve(engine, &path).unwrap_err();
+            let error = resolve_test(engine, &path).unwrap_err();
             assert!(error.contains(expected), "{path:?}: {error}");
         }
     }
@@ -1092,7 +1110,7 @@ mod tests {
             "#!/bin/sh\necho 'Blender 4.5.3 LTS'\n",
         );
         fs::set_permissions(&blender, fs::Permissions::from_mode(0o755)).unwrap();
-        let install = resolve(
+        let install = resolve_test(
             Engine::Blender,
             fixture.0.join("Blender 4.5").to_str().unwrap(),
         )
