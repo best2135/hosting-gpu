@@ -1,3 +1,4 @@
+mod agent_dist;
 mod api;
 mod files;
 mod hub;
@@ -51,6 +52,10 @@ struct Args {
     /// Built web app to serve, if the directory exists.
     #[arg(long, default_value = "web/dist")]
     web_dir: PathBuf,
+    /// Agent binaries offered at /install.sh and /install.ps1, laid out as
+    /// `<target-triple>/hosting-gpu-agent[.exe]`. See scripts/build-agent.sh.
+    #[arg(long, default_value = "./agent-dist")]
+    agent_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -87,8 +92,21 @@ async fn main() -> anyhow::Result<()> {
     let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
     let hub = Hub::start(store, files.clone()).await?;
 
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    let listen = listener.local_addr()?;
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let mut app = authenticated_routes(hub.clone(), origins, files, tailnet, identity)?;
+    let dist = agent_dist::AgentDist::new(args.agent_dir);
+    let mut app = authenticated_routes(
+        hub.clone(),
+        origins,
+        files,
+        tailnet,
+        identity,
+        dist,
+        listen.port(),
+    )?;
     if args.web_dir.is_dir() {
         let index = args.web_dir.join("index.html");
         app = app.fallback_service(ServeDir::new(&args.web_dir).fallback(ServeFile::new(index)));
@@ -96,9 +114,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = app.layer(TraceLayer::new_for_http());
 
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
     info!(%listen, db = args.db, "coordinator listening");
     let mut sigterm = signal(SignalKind::terminate())?;
     // Open WebSockets never finish on their own, so stopping drops the server
@@ -126,9 +141,15 @@ fn authenticated_routes(
     files: files::Files,
     tailnet: CoordinatorInfo,
     identity: Identity,
+    dist: agent_dist::AgentDist,
+    port: u16,
 ) -> reqwest::Result<Router> {
     Ok(Router::new()
-        .nest("/api", api::routes(hub.clone(), origins, files, tailnet))
+        .nest(
+            "/api",
+            api::routes(hub.clone(), origins, files, tailnet.clone()),
+        )
+        .merge(agent_dist::routes(dist, tailnet, port))
         .merge(session_proxy::routes(hub)?)
         .layer(middleware::from_fn_with_state(
             identity,

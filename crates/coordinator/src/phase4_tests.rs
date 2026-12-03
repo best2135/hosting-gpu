@@ -28,6 +28,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::{
+    agent_dist::AgentDist,
     api::AllowedOrigins,
     authenticated_routes,
     files::Files,
@@ -182,6 +183,8 @@ async fn exercise_session(runtime: SessionRuntime, disconnect: bool) {
             files.clone(),
             CoordinatorInfo::default(),
             Identity::new(caller, store.clone()),
+            AgentDist::new(tmp.path().join("agent-dist")),
+            0,
         )
         .unwrap()
     };
@@ -432,6 +435,8 @@ async fn gang_assignments_and_sibling_cancellation_are_persisted_as_one_change()
                 files,
                 CoordinatorInfo::default(),
                 Identity::new(Some(alice()), store.clone()),
+                AgentDist::new(tmp.path().join("agent-dist")),
+                0,
             )
             .unwrap(),
         )

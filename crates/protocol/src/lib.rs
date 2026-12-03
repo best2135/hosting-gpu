@@ -311,6 +311,38 @@ pub struct CoordinatorInfo {
     pub tailscale_ipv4: Option<String>,
 }
 
+/// `GET /api/agent/builds`: an agent binary the coordinator serves at
+/// `/download/agent/{target}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentBuild {
+    /// Rust target triple, such as `x86_64-unknown-linux-gnu`.
+    pub target: String,
+    pub os: AgentOs,
+    pub arch: AgentArch,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    /// Lowercase hex SHA-256 of the binary.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum AgentOs {
+    Linux,
+    Macos,
+    Windows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum AgentArch {
+    X86_64,
+    Aarch64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
