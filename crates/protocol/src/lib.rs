@@ -350,6 +350,40 @@ pub struct Member {
     pub last_seen_ms: UnixMs,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImproveThread {
+    pub thread_id: String,
+    pub link: String,
+    pub title: String,
+    pub status: String,
+    pub messages: Vec<ImproveMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImproveMessage {
+    pub role: ImproveRole,
+    pub text: String,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum ImproveRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImproveState {
+    pub thread: Option<ImproveThread>,
+    pub available: bool,
+}
+
 /// `GET /api/coordinator`: how people outside the browser's own tailnet reach
 /// this coordinator. Both are `None` when Tailscale is unavailable or the
 /// coordinator listens on loopback.

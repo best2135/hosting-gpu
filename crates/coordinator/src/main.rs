@@ -3,6 +3,7 @@ mod api;
 mod files;
 mod hub;
 mod identity;
+mod improve;
 mod jobs;
 mod registry;
 mod rollup;
@@ -56,6 +57,18 @@ struct Args {
     /// `<target-triple>/hosting-gpu-agent[.exe]`. See scripts/build-agent.sh.
     #[arg(long, default_value = "./agent-dist")]
     agent_dir: PathBuf,
+    /// T3 Code CLI executable for the Improve page.
+    #[arg(long, default_value = "t3")]
+    t3_bin: PathBuf,
+    /// Repository registered as a T3 Code project.
+    #[arg(long, default_value = ".")]
+    improve_project: PathBuf,
+    /// T3 provider instance to use if the project has no default model.
+    #[arg(long, requires = "improve_model")]
+    improve_provider: Option<String>,
+    /// T3 model slug to use with --improve-provider.
+    #[arg(long, requires = "improve_provider")]
+    improve_model: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -97,6 +110,12 @@ async fn run() -> anyhow::Result<()> {
     let store = Store::open(&args.db).await?;
     let files = files::Files::new(args.data_dir);
     let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
+    let improve = improve::Improve::routes(
+        store.clone(),
+        args.t3_bin,
+        args.improve_project,
+        args.improve_provider.zip(args.improve_model),
+    );
     let hub = Hub::start(store, files.clone()).await?;
 
     let listener = tokio::net::TcpListener::bind(listen)
@@ -104,16 +123,10 @@ async fn run() -> anyhow::Result<()> {
         .with_context(|| format!("binding {listen}"))?;
     let listen = listener.local_addr()?;
     let origins = api::AllowedOrigins(args.allow_origins.into());
+    let web_api = api::routes(hub.clone(), origins, files, tailnet.clone()).merge(improve);
     let dist = agent_dist::AgentDist::new(args.agent_dir);
-    let mut app = authenticated_routes(
-        hub.clone(),
-        origins,
-        files,
-        tailnet,
-        identity,
-        dist,
-        listen.port(),
-    )?;
+    let mut app =
+        authenticated_routes(hub.clone(), web_api, tailnet, identity, dist, listen.port())?;
     if args.web_dir.is_dir() {
         let index = args.web_dir.join("index.html");
         app = app.fallback_service(ServeDir::new(&args.web_dir).fallback(ServeFile::new(index)));
@@ -146,18 +159,14 @@ async fn run() -> anyhow::Result<()> {
 
 fn authenticated_routes(
     hub: Hub,
-    origins: api::AllowedOrigins,
-    files: files::Files,
+    web_api: Router,
     tailnet: CoordinatorInfo,
     identity: Identity,
     dist: agent_dist::AgentDist,
     port: u16,
 ) -> reqwest::Result<Router> {
     Ok(Router::new()
-        .nest(
-            "/api",
-            api::routes(hub.clone(), origins, files, tailnet.clone()),
-        )
+        .nest("/api", web_api)
         .merge(agent_dist::routes(dist, tailnet, port))
         .merge(session_proxy::routes(hub)?)
         .layer(middleware::from_fn_with_state(

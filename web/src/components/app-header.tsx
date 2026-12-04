@@ -1,4 +1,4 @@
-import { ListChecks, Moon, Plug, Plus, Server, Sun, UsersRound, type LucideIcon } from "lucide-react"
+import { ListChecks, MessageSquarePlus, Moon, Plug, Plus, Server, Sun, UsersRound, type LucideIcon } from "lucide-react"
 import { Link, useLocation } from "react-router"
 import { useDashboard } from "@/app/dashboard-context"
 import { useTheme } from "@/app/theme"
@@ -9,7 +9,7 @@ import { Button, buttonVariants } from "@/components/ui/button"
 import { isJobActive } from "@/lib/jobs-store"
 import { cn } from "@/lib/utils"
 
-/** Below `sm` the label collapses to its icon so four destinations fit a phone header. */
+/** Below `sm` the label collapses to its icon so the destinations fit a phone header. */
 function NavLink({
   to,
   active,
@@ -82,6 +82,7 @@ export function AppHeader() {
           </NavLink>
           <NavLink to="/team" active={teamActive} icon={UsersRound} label="Team" />
           <NavLink to="/connectors" active={connectorsActive} icon={Plug} label="Connectors" />
+          <NavLink to="/improve" active={pathname === "/improve"} icon={MessageSquarePlus} label="Improve" />
         </nav>
         <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
           <ConnectionPill connection={connection} stale={silent.size > 0} />

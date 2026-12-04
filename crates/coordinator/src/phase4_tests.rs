@@ -179,8 +179,12 @@ async fn exercise_session(runtime: SessionRuntime, disconnect: bool) {
     let app = |caller| {
         authenticated_routes(
             hub.clone(),
-            AllowedOrigins::default(),
-            files.clone(),
+            crate::api::routes(
+                hub.clone(),
+                AllowedOrigins::default(),
+                files.clone(),
+                CoordinatorInfo::default(),
+            ),
             CoordinatorInfo::default(),
             Identity::new(caller, store.clone()),
             AgentDist::new(tmp.path().join("agent-dist")),
@@ -430,9 +434,13 @@ async fn gang_assignments_and_sibling_cancellation_are_persisted_as_one_change()
         let hub = Hub::start(store.clone(), files.clone()).await.unwrap();
         let addr = serve(
             authenticated_routes(
-                hub,
-                AllowedOrigins::default(),
-                files,
+                hub.clone(),
+                crate::api::routes(
+                    hub,
+                    AllowedOrigins::default(),
+                    files,
+                    CoordinatorInfo::default(),
+                ),
                 CoordinatorInfo::default(),
                 Identity::new(Some(alice()), store.clone()),
                 AgentDist::new(tmp.path().join("agent-dist")),

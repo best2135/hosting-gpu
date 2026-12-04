@@ -14,6 +14,7 @@ const NewJobPage = lazy(() => import("@/components/new-job/new-job-page").then((
 const JobDetailPage = lazy(() => import("@/components/job-detail/job-detail-page").then((m) => ({ default: m.JobDetailPage })))
 const ConnectorsPage = lazy(() => import("@/components/connectors-page").then((m) => ({ default: m.ConnectorsPage })))
 const TeamPage = lazy(() => import("@/components/team/team-page").then((m) => ({ default: m.TeamPage })))
+const ImprovePage = lazy(() => import("@/components/improve-page").then((m) => ({ default: m.ImprovePage })))
 const WelcomePage = lazy(() => import("@/components/team/welcome-page").then((m) => ({ default: m.WelcomePage })))
 
 export function App() {
@@ -35,6 +36,7 @@ export function App() {
                   <Route path="/jobs/:id" element={<JobDetailPage />} />
                   <Route path="/connectors" element={<ConnectorsPage />} />
                   <Route path="/team" element={<TeamPage />} />
+                  <Route path="/improve" element={<ImprovePage />} />
                   <Route path="/welcome" element={<WelcomePage />} />
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
