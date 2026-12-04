@@ -7,7 +7,7 @@ import { EmptyState, surface } from "@/components/ui/section-card"
 import type { ImproveMessage } from "@/gen/ImproveMessage"
 import type { ImproveState } from "@/gen/ImproveState"
 import type { Member } from "@/gen/Member"
-import { fetchJson, HttpError, sendImproveMessage, useJson } from "@/lib/api"
+import { fetchImproveState, HttpError, sendImproveMessage, useJson } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 const NO_MESSAGES: ImproveMessage[] = []
@@ -19,6 +19,27 @@ type PendingMessage = {
 
 function countPrompt(messages: ImproveMessage[], text: string) {
   return messages.filter((message) => message.role === "user" && message.text === text).length
+}
+
+function threadStatus(status?: string) {
+  switch (status) {
+    case undefined:
+    case "idle":
+    case "completed":
+      return "Idle"
+    case "waiting":
+      return "Waiting"
+    case "interrupted":
+      return "Interrupted"
+    case "failed":
+      return "Failed"
+    case "cancelled":
+      return "Cancelled"
+    case "rolled_back":
+      return "Rolled back"
+    default:
+      return "Working"
+  }
 }
 
 function Message({ message, members, pending }: {
@@ -68,8 +89,10 @@ export function ImprovePage() {
   const [pending, setPending] = useState<PendingMessage[]>([])
   const log = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
+  const lastThreadId = useRef<string | undefined>(undefined)
   const thread = state?.thread
-  const running = thread?.status === "running"
+  const status = posting ? "Working" : threadStatus(thread?.status)
+  const busy = status === "Working"
   const history = thread?.messages ?? NO_MESSAGES
 
   useEffect(() => {
@@ -78,13 +101,19 @@ export function ImprovePage() {
     async function poll() {
       let delay = 15_000
       try {
-        const next = await fetchJson<ImproveState>("/api/improve", controller.signal)
+        const next = await fetchImproveState(controller.signal)
         if (controller.signal.aborted) return
         setState(next)
         setLoadError(undefined)
+        const nextThreadId = next.thread?.thread_id
         const messages = next.thread?.messages ?? NO_MESSAGES
-        setPending((current) => current.filter(({ message, occurrence }) => countPrompt(messages, message.text) < occurrence))
-        if (next.thread?.status === "running") delay = 3_000
+        if (lastThreadId.current && lastThreadId.current !== nextThreadId) {
+          setPending([])
+        } else {
+          setPending((current) => current.filter(({ message, occurrence }) => countPrompt(messages, message.text) < occurrence))
+        }
+        lastThreadId.current = nextThreadId
+        if (threadStatus(next.thread?.status) === "Working") delay = 3_000
       } catch (error) {
         if (controller.signal.aborted) return
         setLoadError(error instanceof Error ? error.message : String(error))
@@ -146,8 +175,9 @@ export function ImprovePage() {
           <p className="text-sm text-muted-foreground">Shared T3 Code thread for hosting-gpu.</p>
         </div>
         {thread && (
-          <a className={buttonVariants({ variant: "outline" })} href={thread.link} target="_blank" rel="noreferrer">
-            Open in T3 <ExternalLink data-icon="inline-end" />
+          <a className={cn(buttonVariants({ variant: "outline" }), "text-muted-foreground")}
+            href={thread.link} target="_blank" rel="noreferrer">
+            Open in T3 (owner only) <ExternalLink data-icon="inline-end" />
           </a>
         )}
       </header>
@@ -158,10 +188,10 @@ export function ImprovePage() {
           {state?.available && (
             <span role="status" className={cn(
               "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium",
-              running || posting ? "bg-status-busy/15 text-status-busy-fg" : "bg-muted text-muted-foreground",
+              busy ? "bg-status-busy/15 text-status-busy-fg" : "bg-muted text-muted-foreground",
             )}>
-              <span aria-hidden className={cn("size-1.5 rounded-full", running || posting ? "bg-status-busy" : "bg-current")} />
-              {running || posting ? "Working" : "Idle"}
+              <span aria-hidden className={cn("size-1.5 rounded-full", busy ? "bg-status-busy" : "bg-current")} />
+              {status}
             </span>
           )}
         </div>
@@ -222,6 +252,9 @@ export function ImprovePage() {
             <p className="mt-2 hidden text-xs text-muted-foreground sm:block">Enter to send · Shift+Enter for a new line</p>
             {sendError && <p role="alert" className="mt-2 text-sm text-destructive">{sendError}</p>}
           </form>
+        )}
+        {!state?.available && sendError && (
+          <p role="alert" className="px-4 pb-4 text-sm text-destructive sm:px-5">{sendError}</p>
         )}
       </section>
     </div>

@@ -2069,7 +2069,7 @@ const improveThread: ImproveThread = {
   thread_id: "fake-improve",
   title: "Improve hosting-gpu",
   link: "https://app.t3.codes/threads/fake-environment/fake-improve",
-  status: "idle",
+  status: "completed",
   messages: [
     { role: "user", text: "[from maya@github] Can we make it easier to see which GPU hosts are taking jobs?", created_at: null },
     { role: "assistant", text: "I opened a pull request that puts available GPU hosts first. The host list still shows every machine.", created_at: null },
@@ -2136,7 +2136,7 @@ const server = createServer(async (request, response) => {
         role: "assistant", text: "This is a simulated reply from the fake coordinator.", created_at: new Date().toISOString(),
       })
       improveReplies -= 1
-      if (improveReplies === 0) improveThread.status = "idle"
+      if (improveReplies === 0) improveThread.status = "completed"
     }, 4_000)
     response.writeHead(202).end()
     return

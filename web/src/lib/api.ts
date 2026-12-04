@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import type { Engine } from "@/gen/Engine"
 import type { EngineInstall } from "@/gen/EngineInstall"
 import type { HostId } from "@/gen/HostId"
+import type { ImproveState } from "@/gen/ImproveState"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { JobId } from "@/gen/JobId"
 import type { TaskId } from "@/gen/TaskId"
@@ -82,6 +83,12 @@ export async function setHostPaused(id: HostId, paused: boolean): Promise<void> 
 async function failure(response: Response): Promise<HttpError> {
   const body = (await response.text()).trim()
   return new HttpError(response, body || undefined)
+}
+
+export async function fetchImproveState(signal: AbortSignal): Promise<ImproveState> {
+  const response = await fetch("/api/improve", { signal })
+  if (!response.ok) throw await failure(response)
+  return response.json()
 }
 
 export async function sendImproveMessage(message: string): Promise<void> {
