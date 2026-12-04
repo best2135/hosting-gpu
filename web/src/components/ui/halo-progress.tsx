@@ -5,9 +5,9 @@
  * Determinate fill uses `scaleX` (transform) — not animated `width`. Indeterminate uses a
  * sliding gradient strip. Styling aligns with {@link HaloSegmented} frosted + rim chrome.
  */
-import { useMemo, type ComponentProps, type ReactNode } from "react"
+import { useMemo, useRef, type ComponentProps, type ReactNode } from "react"
 import { Progress as ProgressPrimitive } from "@base-ui/react/progress"
-import { motion, useReducedMotion } from "motion/react"
+import { motion, useInView, useReducedMotion } from "motion/react"
 
 import { cn } from "@/lib/utils"
 
@@ -82,6 +82,9 @@ export function HaloProgress({
   ...rootProps
 }: HaloProgressProps) {
   const reduceMotion = useReducedMotion() ?? false
+  const barRef = useRef<HTMLDivElement>(null)
+  const inView = useInView(barRef)
+  const showGlow = glow && inView && !reduceMotion
   const isIndeterminate = value === null
 
   const pct = useMemo(() => {
@@ -119,15 +122,16 @@ export function HaloProgress({
       )}
 
       <div
+        ref={barRef}
         className={cn(
           "relative w-full rounded-full p-px",
           !(label || showValue) && "min-w-[8rem]"
         )}
       >
-        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
+        {showGlow && <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
           <motion.div
             animate={{
-              opacity: glow ? (translucent ? 0.55 : 0.4) : 0,
+              opacity: translucent ? 0.55 : 0.4,
             }}
             className="absolute inset-x-0 bottom-0 h-1/2"
             transition={{ duration: 0.22, ease: "easeOut" }}
@@ -140,13 +144,13 @@ export function HaloProgress({
                   "linear-gradient(90deg, #0ea5e9, #22d3ee, #2dd4bf, #38bdf8)",
               }}
               transition={{
-                duration: reduceMotion ? 0.01 : 5.5,
+                duration: 5.5,
                 ease: "easeInOut",
-                repeat: reduceMotion || !glow ? 0 : Number.POSITIVE_INFINITY,
+                repeat: Number.POSITIVE_INFINITY,
               }}
             />
           </motion.div>
-        </div>
+        </div>}
 
         <ProgressPrimitive.Track
           className={cn(

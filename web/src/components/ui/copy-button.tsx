@@ -38,6 +38,7 @@ function legacyCopyToClipboard(value: string) {
   textArea.style.opacity = "0"
   textArea.style.pointerEvents = "none"
 
+  const previousFocus = document.activeElement
   document.body.appendChild(textArea)
   textArea.focus()
   textArea.select()
@@ -51,6 +52,7 @@ function legacyCopyToClipboard(value: string) {
   }
 
   document.body.removeChild(textArea)
+  if (previousFocus instanceof HTMLElement) previousFocus.focus()
   return hasCopied
 }
 
@@ -88,11 +90,14 @@ export function CopyButton({
   className,
   variant = "ghost",
   layout = "inline",
+  onCopyResult,
 
   ...props
 }: React.ComponentProps<typeof Button> & {
   value: string
   src?: string
+  /** Called after each click with whether the copy succeeded. */
+  onCopyResult?: (copied: boolean) => void
   /** `overlay` = absolute corner for code blocks; `inline` = normal flow next to text */
   layout?: "inline" | "overlay"
   tooltip?: string
@@ -124,6 +129,7 @@ export function CopyButton({
       data-slot="copy-button"
       onClick={async () => {
         const ok = await copyToClipboardWithMeta(value)
+        onCopyResult?.(ok)
 
         if (ok) {
           setHasCopied(true)

@@ -1,5 +1,5 @@
 import { useEffect } from "react"
-import { motion, MotionValue, useSpring, useTransform } from "motion/react"
+import { motion, MotionValue, useReducedMotion, useSpring, useTransform } from "motion/react"
 
 interface RollingNumberProps {
   value: number
@@ -23,18 +23,20 @@ export function RollingNumber({
   onAnimationComplete,
 }: RollingNumberProps) {
   const spring = useSpring(value, { mass, stiffness, damping })
+  const reduceMotion = useReducedMotion()
   const display: MotionValue<string> = useTransform(spring, (current) =>
     format(parseFloat(current.toFixed(precision)))
   )
 
   useEffect(() => {
-    spring.set(value)
+    if (reduceMotion) spring.jump(value)
+    else spring.set(value)
     if (onAnimationStart) onAnimationStart()
     const unsubscribe = spring.on("change", () => {
       if (spring.get() === value && onAnimationComplete) onAnimationComplete()
     })
     return () => unsubscribe()
-  }, [spring, value, onAnimationStart, onAnimationComplete])
+  }, [spring, value, reduceMotion, onAnimationStart, onAnimationComplete])
 
   return <motion.span>{display}</motion.span>
 }

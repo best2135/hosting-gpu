@@ -160,6 +160,12 @@ const DEFAULT_WARP: Partial<WarpProps> = {
   width: 1280,
 }
 
+let webGL2: boolean | undefined
+function hasWebGL2() {
+  webGL2 ??= !!document.createElement("canvas").getContext("webgl2")
+  return webGL2
+}
+
 export type AiBlobWarpAvatarProps = Omit<ComponentProps<"div">, "children"> & {
   pulseDurationSec?: number
   warpProps?: Partial<WarpProps>
@@ -225,11 +231,15 @@ export const AiBlobWarpAvatar = forwardRef<
           repeat: Number.POSITIVE_INFINITY,
         }}
       >
-        <Warp
-          {...DEFAULT_WARP}
-          {...restWarpProps}
-          speed={live ? baseSpeed : 0}
-        />
+        {hasWebGL2() ? (
+          <Warp
+            {...DEFAULT_WARP}
+            {...restWarpProps}
+            speed={live ? baseSpeed : 0}
+          />
+        ) : (
+          <div className="size-full bg-gradient-to-br from-cyan-200 via-sky-400 to-teal-500" />
+        )}
       </motion.div>
     </div>
   )
@@ -651,7 +661,7 @@ export const PromptComposer = forwardRef<
       if (e.defaultPrevented) {
         return
       }
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
         e.preventDefault()
         fireSend()
       }
