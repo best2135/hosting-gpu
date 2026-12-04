@@ -5,12 +5,12 @@ import { Skeleton } from "skullet/react"
 import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { ActiveSessionsSection } from "@/components/active-sessions"
 import { CoordinatorError } from "@/components/coordinator-error"
+import { JobProgress } from "@/components/job-progress"
 import { JobStatusBadge } from "@/components/job-status-badge"
 import { ReclaimCountdownBanner } from "@/components/reclaim-banner"
 import { WorkloadBadge } from "@/components/workload-badge"
 import { buttonVariants } from "@/components/ui/button"
 import { EmptyState, surface } from "@/components/ui/section-card"
-import { Progress } from "@/components/ui/progress"
 import type { HostId } from "@/gen/HostId"
 import type { Job } from "@/gen/Job"
 import type { JobStatus } from "@/gen/JobStatus"
@@ -34,19 +34,6 @@ const FILTERS: ReadonlyArray<{ id: Filter; label: string; match: (status: JobSta
   { id: "succeeded", label: "Succeeded", match: (status) => status === "succeeded" },
   { id: "failed", label: "Failed", match: (status) => status === "failed" || status === "cancelled" },
 ]
-
-function progressTone(status: JobStatus): string {
-  switch (status) {
-    case "succeeded":
-      return "[&_[data-slot=progress-indicator]]:bg-status-idle"
-    case "failed":
-      return "[&_[data-slot=progress-indicator]]:bg-destructive"
-    case "cancelled":
-      return "[&_[data-slot=progress-indicator]]:bg-muted-foreground"
-    default:
-      return "[&_[data-slot=progress-indicator]]:bg-brand"
-  }
-}
 
 function JobRow({ job }: { job: Job }) {
   const { hosts, jobs: jobsState } = useDashboard()
@@ -101,16 +88,7 @@ function JobRow({ job }: { job: Job }) {
       </div>
 
       <div className="flex flex-col gap-1.5" skullet-block="">
-        <Progress
-          value={progress.pct}
-          getAriaValueText={() => progress.ariaText}
-          className={cn("gap-1.5 [&_[data-slot=progress-track]]:h-1.5", progressTone(job.status))}
-        >
-          <span className="text-xs font-medium text-muted-foreground tabular">
-            {progress.label}
-          </span>
-          <span className="ml-auto text-xs font-semibold tabular">{progress.pct}%</span>
-        </Progress>
+        <JobProgress status={job.status} pct={progress.pct} ariaText={progress.ariaText} label={progress.label} />
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">

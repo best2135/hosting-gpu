@@ -1,23 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="hg-frame" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2b2140"/>
-      <stop offset="1" stop-color="#0d0b15"/>
+      <stop offset="0" stop-color="#27272a"/>
+      <stop offset="1" stop-color="#09090b"/>
     </linearGradient>
     <linearGradient id="hg-die" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f0abfc"/>
-      <stop offset=".45" stop-color="#d946ef"/>
-      <stop offset="1" stop-color="#7c3aed"/>
+      <stop offset="0" stop-color="#fafafa"/>
+      <stop offset=".45" stop-color="#d4d4d8"/>
+      <stop offset="1" stop-color="#a1a1aa"/>
     </linearGradient>
   </defs>
   <rect width="64" height="64" rx="14" fill="url(#hg-frame)"/>
   <rect x=".75" y=".75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="1.5"/>
-  <path fill="#c084fc" fill-opacity=".6" d="M24 9h4v7h-4zM36 9h4v7h-4zM24 48h4v7h-4zM36 48h4v7h-4zM9 24h7v4H9zM9 36h7v4H9zM48 24h7v4h-7zM48 36h7v4h-7z"/>
+  <path fill="#a1a1aa" fill-opacity=".6" d="M24 9h4v7h-4zM36 9h4v7h-4zM24 48h4v7h-4zM36 48h4v7h-4zM9 24h7v4H9zM9 36h7v4H9zM48 24h7v4h-7zM48 36h7v4h-7z"/>
   <rect x="16" y="16" width="32" height="32" rx="7" fill="url(#hg-die)"/>
-  <g fill="#150e22">
+  <g fill="#18181b">
     <rect x="33.5" y="21" width="9.5" height="9.5" rx="2"/>
     <rect x="21" y="33.5" width="9.5" height="9.5" rx="2"/>
     <rect x="33.5" y="33.5" width="9.5" height="9.5" rx="2"/>
   </g>
-  <rect x="21" y="21" width="9.5" height="9.5" rx="2" fill="#fff"/>
+  <rect x="21" y="21" width="9.5" height="9.5" rx="2" fill="#22d3ee"/>
 </svg>

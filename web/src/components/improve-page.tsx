@@ -1,8 +1,9 @@
-import { ArrowUp, Bot, ExternalLink, LoaderCircle, MessageSquarePlus, ServerOff } from "lucide-react"
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
+import { Bot, ExternalLink, LoaderCircle, MessageSquarePlus, ServerOff } from "lucide-react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useDashboard } from "@/app/dashboard-context"
 import { MemberAvatar } from "@/components/team/member-avatar"
 import { Button, buttonVariants } from "@/components/ui/button"
+import { PromptComposer } from "@/components/ui/prompt-composer"
 import { EmptyState, surface } from "@/components/ui/section-card"
 import type { ImproveMessage } from "@/gen/ImproveMessage"
 import type { ImproveState } from "@/gen/ImproveState"
@@ -138,8 +139,7 @@ export function ImprovePage() {
     if (log.current && follow.current) log.current.scrollTop = log.current.scrollHeight
   }, [history, pending])
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function submit() {
     const text = draft.trim()
     if (!text || posting || !state?.available || me.status !== "ok") return
 
@@ -168,7 +168,6 @@ export function ImprovePage() {
   }
 
   const roster = members.status === "ok" ? members.data : []
-  const disabled = !state?.available || posting || me.status !== "ok"
 
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-5">
@@ -233,28 +232,26 @@ export function ImprovePage() {
         )}
 
         {state?.available && (
-          <form onSubmit={(event) => void submit(event)} className="border-t p-4 sm:px-5">
-            <label htmlFor="improve-message" className="sr-only">Message</label>
-            <div className="flex flex-wrap items-end gap-2 rounded-lg border border-input bg-background p-2 focus-within:ring-2 focus-within:ring-ring/40">
-              <textarea id="improve-message" rows={2} value={draft} disabled={disabled}
-                onChange={(event) => setDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    event.preventDefault()
-                    event.currentTarget.form?.requestSubmit()
-                  }
-                }}
-                placeholder="Suggest a fix or improvement…"
-                className="min-w-0 flex-1 resize-y px-1 py-0.5 text-base outline-none placeholder:text-muted-foreground sm:text-sm"
-              />
-              <Button type="submit" variant="brand" disabled={disabled || !draft.trim()}>
-                {posting ? <LoaderCircle className="animate-spin motion-reduce:animate-none" /> : <ArrowUp />}
-                {posting ? "Sending" : "Send"}
-              </Button>
-            </div>
+          <div className="border-t p-4 sm:px-5">
+            <PromptComposer
+              className="max-w-none"
+              rows={2}
+              value={draft}
+              disabled={!state.available || me.status !== "ok"}
+              isLoading={posting}
+              onChange={(event) => setDraft(event.target.value)}
+              onSend={() => void submit()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault()
+                  void submit()
+                }
+              }}
+              placeholder="Suggest a fix or improvement…"
+            />
             <p className="mt-2 hidden text-xs text-muted-foreground sm:block">Enter to send · Shift+Enter for a new line</p>
             {sendError && <p role="alert" className="mt-2 text-sm text-destructive">{sendError}</p>}
-          </form>
+          </div>
         )}
         {!state?.available && sendError && (
           <p role="alert" className="px-4 pb-4 text-sm text-destructive sm:px-5">{sendError}</p>

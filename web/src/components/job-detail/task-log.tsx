@@ -13,7 +13,7 @@ function lineTone(line: string): string {
   if (/\b(error|failed|illegal address|out of memory)\b/i.test(line)) return "text-red-400"
   if (/\bwarn(ing)?\b/i.test(line)) return "text-amber-300"
   if (/\bsaved:/i.test(line) || /\bsucceeded\b/i.test(line)) return "text-emerald-400"
-  if (/^PROGRESS:/.test(line)) return "text-fuchsia-300/80"
+  if (/^PROGRESS:/.test(line)) return "text-cyan-300/80"
   return "text-terminal-foreground"
 }
 

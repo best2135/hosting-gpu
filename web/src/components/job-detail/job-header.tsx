@@ -1,11 +1,11 @@
 import { Download, TriangleAlert, UserRound } from "lucide-react"
 import { useMemo } from "react"
 import { CancelJobButton } from "@/components/cancel-job-button"
+import { JobProgress } from "@/components/job-progress"
 import { JobStatusBadge } from "@/components/job-status-badge"
 import { WorkloadBadge } from "@/components/workload-badge"
 import { buttonVariants } from "@/components/ui/button"
 import { Callout } from "@/components/ui/callout"
-import { Progress } from "@/components/ui/progress"
 import { surface } from "@/components/ui/section-card"
 import type { Job } from "@/gen/Job"
 import type { Task } from "@/gen/Task"
@@ -14,14 +14,6 @@ import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
 import { jobProgress, jobSpecDetailParts } from "@/lib/workloads"
 import { outputsZipUrl } from "./artifact-urls"
-
-const INDICATOR_TONE: Record<Job["status"], string> = {
-  succeeded: "[&_[data-slot=progress-indicator]]:bg-status-idle",
-  failed: "[&_[data-slot=progress-indicator]]:bg-destructive",
-  cancelled: "[&_[data-slot=progress-indicator]]:bg-muted-foreground",
-  queued: "[&_[data-slot=progress-indicator]]:bg-brand",
-  running: "[&_[data-slot=progress-indicator]]:bg-brand",
-}
 
 function CreatedAge({ at }: { at: number }) {
   const now = useNow(15_000)
@@ -97,16 +89,12 @@ export function JobHeader({
         <Meta label="Duration">{duration ?? (job.status === "queued" ? "Queued" : "In progress")}</Meta>
       </dl>
 
-      <Progress
-        value={progress.pct}
-        getAriaValueText={() => progress.ariaText}
-        className={cn("gap-1.5 [&_[data-slot=progress-track]]:h-1.5", INDICATOR_TONE[job.status])}
-      >
-        <span className="text-xs font-medium text-muted-foreground tabular">
-          {job.frames_total > 0 || isSession ? progress.label : `${progress.label} succeeded`}
-        </span>
-        <span className="ml-auto text-xs font-semibold tabular">{progress.pct}%</span>
-      </Progress>
+      <JobProgress
+        status={job.status}
+        pct={progress.pct}
+        ariaText={progress.ariaText}
+        label={job.frames_total > 0 || isSession ? progress.label : `${progress.label} succeeded`}
+      />
 
       {job.error && (
         <Callout role="alert" tone="danger" icon={<TriangleAlert />}>
