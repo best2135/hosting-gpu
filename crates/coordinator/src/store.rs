@@ -50,6 +50,14 @@ impl Store {
         Ok(())
     }
 
+    pub async fn delete_improve_thread(&self, thread_id: &str) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM improve_thread WHERE singleton = 1 AND thread_id = ?")
+            .bind(thread_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn insert_job(&self, entry: &RenderJob) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO jobs (id, created_at, record, inputs) VALUES (?, ?, ?, ?)")
