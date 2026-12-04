@@ -20,10 +20,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,7 +38,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.coroutines.cancellation.CancellationException
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** The last good answer survives a failed refresh, as with the web's `useJson`. */
@@ -44,16 +46,28 @@ import kotlinx.coroutines.withTimeoutOrNull
 class Polled<T> {
     var data by mutableStateOf<T?>(null)
     var error by mutableStateOf<String?>(null)
+
+    /** True from [refresh] until a fetch that started after it ends. */
     var refreshing by mutableStateOf(false)
-    val requests = Channel<Unit>(Channel.CONFLATED)
+    var requests by mutableIntStateOf(0)
+        private set
 
     fun refresh() {
         refreshing = true
-        requests.trySend(Unit)
+        requests += 1
     }
 }
 
-/** Fetches now, then again every [intervalMs] or on [Polled.refresh], while the app is in the foreground. */
+private const val RETRY_MS = 3_000L
+private const val MAX_RETRY_MS = 30_000L
+
+/** Waits 3 s after the first failure in a row, doubling up to 30 s. */
+fun retryDelayMs(failures: Int): Long = (RETRY_MS shl (failures - 1).coerceIn(0, 4)).coerceAtMost(MAX_RETRY_MS)
+
+/**
+ * Fetches now, then again every [intervalMs] or on [Polled.refresh], while the app is in the foreground.
+ * After a failure it waits [retryDelayMs] instead, when that is longer.
+ */
 @Composable
 fun <T> rememberPolled(key: Any?, intervalMs: (T?) -> Long = { 3_000 }, fetch: suspend () -> T): Polled<T> {
     val polled = remember(key) { Polled<T>() }
@@ -62,17 +76,23 @@ fun <T> rememberPolled(key: Any?, intervalMs: (T?) -> Long = { 3_000 }, fetch: s
     val currentInterval by rememberUpdatedState(intervalMs)
     LaunchedEffect(polled, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var failures = 0
             while (true) {
+                val answering = polled.requests
                 try {
                     polled.data = currentFetch()
                     polled.error = null
+                    failures = 0
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     polled.error = failure.message ?: failure.toString()
+                    failures += 1
+                } finally {
+                    if (polled.requests == answering) polled.refreshing = false
                 }
-                polled.refreshing = false
-                withTimeoutOrNull(currentInterval(polled.data)) { polled.requests.receive() }
+                val wait = currentInterval(polled.data).let { if (failures == 0) it else maxOf(it, retryDelayMs(failures)) }
+                withTimeoutOrNull(wait) { snapshotFlow { polled.requests }.first { it != answering } }
             }
         }
     }
@@ -128,6 +148,7 @@ fun HostStatusPill(status: HostStatus) {
         HostStatus.Busy -> Pill("Busy", c.busy, c.busyFg)
         HostStatus.Paused -> Pill("Paused", c.paused, c.pausedFg)
         HostStatus.Offline -> Pill("Offline", c.offline, c.offlineFg)
+        HostStatus.Unknown -> Pill("Unknown", c.offline, c.offlineFg)
     }
 }
 
@@ -140,6 +161,7 @@ fun JobStatusPill(status: JobStatus) {
         JobStatus.Succeeded -> Pill("Succeeded", c.idle, c.idleFg)
         JobStatus.Failed -> Pill("Failed", c.failed, c.failed)
         JobStatus.Cancelled -> Pill("Cancelled", c.offline, c.offlineFg)
+        JobStatus.Unknown -> Pill("Unknown", c.offline, c.offlineFg)
     }
 }
 
@@ -152,6 +174,7 @@ fun TaskStatusPill(status: TaskStatus) {
         TaskStatus.Succeeded -> JobStatusPill(JobStatus.Succeeded)
         TaskStatus.Failed -> JobStatusPill(JobStatus.Failed)
         TaskStatus.Cancelled -> JobStatusPill(JobStatus.Cancelled)
+        TaskStatus.Unknown -> JobStatusPill(JobStatus.Unknown)
     }
 }
 

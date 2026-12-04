@@ -41,7 +41,7 @@ class ScreenshotTest(private val dark: Boolean) {
     fun jobDetail() = capture("job-detail", Tab.Jobs) {
         val detail = Fixtures.details.values.first { it.job.status == JobStatus.Running && it.job.framesTotal > 0 }
         val hostnames = Fixtures.hosts.associate { h -> h.host.id to h.host.spec.hostname }
-        JobDetailContent(JobView(detail, hostnames), null, false, {}, it, Fixtures.now, {}, {})
+        JobDetailContent(JobView(detail, hostnames), null, false, {}, it, Fixtures.now, {}, cancelling = false) {}
     }
 
     @Test

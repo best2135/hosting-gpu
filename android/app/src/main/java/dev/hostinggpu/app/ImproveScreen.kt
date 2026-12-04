@@ -37,52 +37,112 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.IOException
+import java.io.InterruptedIOException
 import kotlinx.coroutines.launch
 
-/** A sent message shown until the thread has [userCount] user messages. */
-data class Pending(val text: String, val userCount: Int)
+/** A message sent from this phone, tagged `[from <login>] ` as the coordinator stores it, that the thread lacks. */
+data class Pending(val id: Long, val text: String, val occurrence: Int)
 
-private fun ImproveState?.userCount() = this?.thread?.messages?.count { it.role == ImproveRole.User } ?: 0
+/**
+ * Messages sent from this phone, each shown until the thread holds [Pending.occurrence] copies of its text, as on
+ * the web. The occurrences count against [history]. The coordinator returns only the last 100 messages, so [sync]
+ * stops counting copies that scrolled out of that window.
+ */
+data class Outbox(
+    val threadId: String? = null,
+    val history: List<ImproveMessage> = emptyList(),
+    val pending: List<Pending> = emptyList(),
+    private val nextId: Long = 0,
+) {
+    fun add(text: String): Pair<Outbox, Pending> {
+        val sent = Pending(nextId, text, history.copiesOf(text) + pending.count { it.text == text } + 1)
+        return copy(pending = pending + sent, nextId = nextId + 1) to sent
+    }
+
+    fun remove(sent: Pending) = copy(pending = pending.filterNot { it.id == sent.id })
+
+    fun sync(state: ImproveState): Outbox {
+        val thread = state.thread
+        val next = thread?.messages.orEmpty()
+        if (threadId != null && thread?.threadId != threadId) {
+            return Outbox(thread?.threadId, next, emptyList(), nextId)
+        }
+        val gone = history.take(scrolledOut(history, next))
+        val kept = pending
+            .map { it.copy(occurrence = it.occurrence - gone.copiesOf(it.text)) }
+            .filter { next.copiesOf(it.text) < it.occurrence }
+        return copy(threadId = thread?.threadId, history = next, pending = kept)
+    }
+}
+
+private fun List<ImproveMessage>.copiesOf(text: String) = count { it.role == ImproveRole.User && it.text == text }
+
+/** User messages never change, but T3 may still be writing the last reply, so replies match by role alone. */
+private fun ImproveMessage.shape(): Any = if (role == ImproveRole.User) text else role
+
+/** How many of [old]'s first messages left the window: the fewest whose removal leaves a prefix of [new]. */
+private fun scrolledOut(old: List<ImproveMessage>, new: List<ImproveMessage>): Int {
+    val before = old.map { it.shape() }
+    val after = new.map { it.shape() }
+    return before.indices.firstOrNull { dropped ->
+        val rest = before.size - dropped
+        rest <= after.size && before.subList(dropped, before.size) == after.subList(0, rest)
+    } ?: before.size
+}
 
 @Composable
 fun ImproveScreen(api: Api, contentPadding: PaddingValues) {
     // T3 may still report idle right after a send, so poll fast for a while, as the web does.
     var fastUntil by remember { mutableLongStateOf(0L) }
+    var login by remember(api) { mutableStateOf<String?>(null) }
+    var outbox by remember(api) { mutableStateOf(Outbox()) }
     val state = rememberPolled(api, intervalMs = { state: ImproveState? ->
         if (improveStatus(state?.thread?.status) == "Working" || System.currentTimeMillis() < fastUntil) 3_000 else 15_000
-    }) { api.improve() }
-    var pending by remember { mutableStateOf(emptyList<Pending>()) }
+    }) {
+        // The composer shows only once the thread loads, so the login is known by the time anyone can send.
+        login = login ?: api.me().login
+        api.improve().also { outbox = outbox.sync(it) }
+    }
     var draft by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var sendError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val shown = pending.filter { it.userCount > state.data.userCount() }
 
     ImproveContent(
         state.data,
         state.error,
-        shown,
+        outbox.pending,
         draft,
         { draft = it },
         sending,
         sendError,
         contentPadding,
-        onSend = {
+        onSend = send@{
             val text = draft.trim()
-            pending = shown + Pending(text, state.data.userCount() + shown.size + 1)
+            val me = login
+            if (text.isEmpty() || sending || me == null) return@send
+            val (next, sent) = outbox.add("[from $me] $text")
+            outbox = next
             draft = ""
             sending = true
             sendError = null
             scope.launch {
-                runCatching { api.sendImprove(text) }
-                    .onSuccess { fastUntil = System.currentTimeMillis() + 30_000 }
-                    .onFailure { failure ->
-                        pending = pending.filter { it.text != text }
-                        draft = text
-                        sendError = failure.message ?: failure.toString()
-                    }
-                sending = false
-                state.refresh()
+                try {
+                    api.sendImprove(text)
+                    fastUntil = System.currentTimeMillis() + 30_000
+                } catch (timeout: InterruptedIOException) {
+                    // The coordinator keeps going after the request drops, so the message stays pending.
+                    fastUntil = System.currentTimeMillis() + 30_000
+                    sendError = "T3 is taking a while to answer. Your message may still arrive, so wait before sending it again."
+                } catch (failure: IOException) {
+                    outbox = outbox.remove(sent)
+                    draft = text
+                    sendError = failure.message ?: failure.toString()
+                } finally {
+                    sending = false
+                    state.refresh()
+                }
             }
         },
     )
@@ -139,7 +199,7 @@ fun ImproveContent(
                 }
             }
             items(messages) { message -> MessageRow(message, pending = false) }
-            items(pending) { sent -> MessageRow(ImproveMessage(ImproveRole.User, sent.text), pending = true) }
+            items(pending, key = { it.id }) { sent -> MessageRow(ImproveMessage(ImproveRole.User, sent.text), pending = true) }
         }
         if (state?.available == true) {
             HorizontalDivider(color = farmColors.border)

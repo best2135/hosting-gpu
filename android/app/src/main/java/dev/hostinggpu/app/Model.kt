@@ -7,12 +7,18 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
 
 // Subsets of web/src/gen/*.ts. Fields the app does not show are left out and ignored when decoding.
+// Each status field defaults to its enum's Unknown, so a value added to the coordinator later decodes as Unknown
+// through coerceInputValues instead of failing the whole list.
 
 @OptIn(ExperimentalSerializationApi::class)
 val CoordinatorJson = Json {
     ignoreUnknownKeys = true
+    coerceInputValues = true
     namingStrategy = JsonNamingStrategy.SnakeCase
 }
+
+@Serializable
+data class Me(val login: String)
 
 @Serializable
 data class HostWithRecent(val host: Host, val recent: List<Telemetry>)
@@ -22,7 +28,7 @@ data class Host(
     val id: String,
     val owner: String,
     val spec: HostSpec,
-    val status: HostStatus,
+    val status: HostStatus = HostStatus.Unknown,
     val lastSeen: Long,
 )
 
@@ -32,6 +38,7 @@ enum class HostStatus {
     @SerialName("busy") Busy,
     @SerialName("paused") Paused,
     @SerialName("offline") Offline,
+    Unknown,
 }
 
 @Serializable
@@ -62,7 +69,7 @@ data class Job(
     val name: String,
     val submitter: String,
     val spec: JobSpec,
-    val status: JobStatus,
+    val status: JobStatus = JobStatus.Unknown,
     val tasksTotal: Int,
     val tasksSucceeded: Int,
     val framesTotal: Int,
@@ -82,7 +89,8 @@ enum class JobStatus {
     @SerialName("running") Running,
     @SerialName("succeeded") Succeeded,
     @SerialName("failed") Failed,
-    @SerialName("cancelled") Cancelled;
+    @SerialName("cancelled") Cancelled,
+    Unknown;
 
     val active get() = this == Queued || this == Running
 }
@@ -95,7 +103,7 @@ data class Task(
     val id: String,
     val index: Int,
     val payload: TaskPayload,
-    val status: TaskStatus,
+    val status: TaskStatus = TaskStatus.Unknown,
     val attempt: Int,
     val host: String? = null,
     val framesDone: Int,
@@ -117,6 +125,7 @@ enum class TaskStatus {
     @SerialName("succeeded") Succeeded,
     @SerialName("failed") Failed,
     @SerialName("cancelled") Cancelled,
+    Unknown,
 }
 
 @Serializable
@@ -132,11 +141,12 @@ data class ImproveThread(
 )
 
 @Serializable
-data class ImproveMessage(val role: ImproveRole, val text: String)
+data class ImproveMessage(val role: ImproveRole = ImproveRole.Unknown, val text: String, val createdAt: String? = null)
 
 @Serializable
 enum class ImproveRole {
     @SerialName("user") User,
     @SerialName("assistant") Assistant,
     @SerialName("system") System,
+    Unknown,
 }

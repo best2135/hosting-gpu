@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.IOException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -104,19 +105,34 @@ fun JobDetailScreen(api: Api, id: String, contentPadding: PaddingValues, onBack:
         }
     }
     val scope = rememberCoroutineScope()
+    var cancelling by remember { mutableStateOf(false) }
     var cancelError by remember { mutableStateOf<String?>(null) }
+    val active = view.data?.detail?.job?.status?.active != false
     JobDetailContent(
         view.data,
-        view.error ?: cancelError,
+        view.error ?: cancelError?.takeIf { active },
         view.refreshing,
-        view::refresh,
+        onRefresh = {
+            cancelError = null
+            view.refresh()
+        },
         contentPadding,
         System.currentTimeMillis(),
         onBack,
-        onCancel = {
+        cancelling,
+        onCancel = cancel@{
+            if (cancelling) return@cancel
+            cancelling = true
+            cancelError = null
             scope.launch {
-                cancelError = runCatching { api.cancelJob(id) }.exceptionOrNull()?.let { it.message ?: it.toString() }
-                view.refresh()
+                try {
+                    api.cancelJob(id)
+                } catch (failure: IOException) {
+                    cancelError = failure.message ?: failure.toString()
+                } finally {
+                    cancelling = false
+                    view.refresh()
+                }
             }
         },
     )
@@ -132,6 +148,7 @@ fun JobDetailContent(
     contentPadding: PaddingValues,
     now: Long,
     onBack: () -> Unit,
+    cancelling: Boolean,
     onCancel: () -> Unit,
 ) {
     var confirming by remember { mutableStateOf(false) }
@@ -160,7 +177,7 @@ fun JobDetailContent(
                 return@LazyColumn
             }
             val (job, tasks) = view.detail
-            item { JobSummary(job, tasks, now) { confirming = true } }
+            item { JobSummary(job, tasks, now, cancelling) { confirming = true } }
             item { Text("Tasks", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp)) }
             items(tasks.sortedBy { it.index }, key = { it.id }) { TaskRow(it, view.hostnames) }
         }
@@ -179,7 +196,7 @@ fun JobDetailContent(
 }
 
 @Composable
-private fun JobSummary(job: Job, tasks: List<Task>, now: Long, onCancel: () -> Unit) {
+private fun JobSummary(job: Job, tasks: List<Task>, now: Long, cancelling: Boolean, onCancel: () -> Unit) {
     val progress = jobProgress(job, tasks)
     FarmCard {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -199,9 +216,10 @@ private fun JobSummary(job: Job, tasks: List<Task>, now: Long, onCancel: () -> U
             OutlinedButton(
                 onCancel,
                 Modifier.fillMaxWidth(),
+                enabled = !cancelling,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = farmColors.failed),
-                border = BorderStroke(1.dp, farmColors.failed.copy(alpha = 0.4f)),
-            ) { Text("Cancel job") }
+                border = BorderStroke(1.dp, farmColors.failed.copy(alpha = if (cancelling) 0.2f else 0.4f)),
+            ) { Text(if (cancelling) "Cancelling…" else "Cancel job") }
         }
     }
 }

@@ -111,6 +111,7 @@ fun taskProgressText(task: Task): String {
         TaskStatus.Failed -> "Failed"
         TaskStatus.Cancelled -> "Cancelled"
         TaskStatus.Queued -> "Queued"
+        TaskStatus.Unknown -> "Unknown"
     }
 }
 
