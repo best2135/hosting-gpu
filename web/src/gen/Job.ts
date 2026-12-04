@@ -5,4 +5,8 @@ import type { JobSpec } from "./JobSpec";
 import type { JobStatus } from "./JobStatus";
 import type { UserLogin } from "./UserLogin";
 
-export type Job = { id: JobId, name: string, submitter: UserLogin, spec: JobSpec, target_hosts: Array<HostId>, status: JobStatus, tasks_total: number, tasks_succeeded: number, frames_total: number, frames_done: number, error: string | null, created_at: number, finished_at: number | null, };
+export type Job = { 
+/**
+ * Maximum concurrent tasks from the same job on one GPU or CPU slot.
+ */
+tasks_per_gpu: number, id: JobId, name: string, submitter: UserLogin, spec: JobSpec, target_hosts: Array<HostId>, status: JobStatus, tasks_total: number, tasks_succeeded: number, frames_total: number, frames_done: number, error: string | null, created_at: number, finished_at: number | null, };

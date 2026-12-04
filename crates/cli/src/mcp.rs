@@ -617,6 +617,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             let a: Args = serde_json::from_value(args)?;
             let target_hosts = parse_host_ids(&a.target_hosts)?;
             let spec = JobSpec::Unity {
+                task_count: 1,
                 project_dir: a.project_dir.unwrap_or_else(|| ".".to_string()),
                 execute_method: a.execute_method.clone(),
                 build_target: clean_opt(a.build_target),
@@ -1085,6 +1086,7 @@ mod tests {
                             ),
                         };
                         let job = Job {
+                            tasks_per_gpu: 1,
                             id: job_id,
                             name: req.name,
                             submitter: UserLogin("u@local".into()),

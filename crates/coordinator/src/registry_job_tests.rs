@@ -24,6 +24,7 @@ fn render_job(registry: &mut Registry, frames: &str, targets: Vec<HostId>, now: 
 pub(crate) fn entry(frames: &str, target_hosts: Vec<HostId>, now: UnixMs) -> RenderJob {
     RenderJob::new(
         CreateJob {
+            tasks_per_gpu: 1,
             name: "Render test".into(),
             spec: JobSpec::Blender {
                 blend_file: "scene.blend".into(),
@@ -490,8 +491,18 @@ fn log_events_batch_lines_until_the_next_tick() {
 }
 
 fn workload(registry: &mut Registry, spec: serde_json::Value, now: UnixMs) -> Job {
+    workload_with_limit(registry, spec, now, 1)
+}
+
+fn workload_with_limit(
+    registry: &mut Registry,
+    spec: serde_json::Value,
+    now: UnixMs,
+    tasks_per_gpu: u32,
+) -> Job {
     let entry = RenderJob::new(
         CreateJob {
+            tasks_per_gpu,
             name: "compute".into(),
             spec: serde_json::from_value(spec).unwrap(),
             inputs: vec![],
@@ -610,6 +621,104 @@ fn cpu_only_workloads_share_one_virtual_slot_on_a_host_with_no_gpus() {
 }
 
 #[test]
+fn shares_a_gpu_or_cpu_slot_only_with_tasks_from_the_same_job() {
+    use serde_json::json;
+
+    for gpus in [&[(16, None)][..], &[]] {
+        let mut registry = Registry::default();
+        let conn = ConnId(1);
+        let host = host_id(1);
+        let mut receiver = connect_spec(&mut registry, conn, host, task_host(gpus), false);
+        let first = workload_with_limit(
+            &mut registry,
+            json!({"engine": "command", "script": "run", "tasks": 4}),
+            NOW.wall,
+            3,
+        );
+
+        schedule(&mut registry);
+        let running = [
+            assignment(&mut receiver),
+            assignment(&mut receiver),
+            assignment(&mut receiver),
+        ];
+        for (index, task) in running.iter().enumerate() {
+            assert_eq!(
+                (task.job_id, task.gpu_index, task.tasks_per_gpu),
+                (first.id, 0, 3)
+            );
+            assert!(
+                matches!(task.payload, TaskPayload::Command { task_index, .. } if task_index == index as u32)
+            );
+        }
+        assert!(receiver.try_recv().is_err());
+
+        let second = workload_with_limit(
+            &mut registry,
+            json!({"engine": "command", "script": "other"}),
+            NOW.wall + 1,
+            3,
+        );
+        succeed(&mut registry, conn, &running[0]);
+        schedule(&mut registry);
+        let fourth = assignment(&mut receiver);
+        assert_eq!(fourth.job_id, first.id);
+
+        for task in &running[1..] {
+            succeed(&mut registry, conn, task);
+            assert_eq!(status(&registry, host), HostStatus::Busy);
+            schedule(&mut registry);
+            assert!(receiver.try_recv().is_err());
+        }
+        succeed(&mut registry, conn, &fourth);
+        assert_eq!(status(&registry, host), HostStatus::Idle);
+        schedule(&mut registry);
+        assert_eq!(assignment(&mut receiver).job_id, second.id);
+    }
+}
+
+#[test]
+fn unity_shards_fill_same_job_capacity_across_hosts() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let mut spec = task_host(&[(16, None)]);
+    spec.engines.push(EngineInstall {
+        engine: Engine::Unity,
+        version: "6000.3.1f1".into(),
+        path: "Unity".into(),
+        source: Default::default(),
+    });
+    let mut first = connect_spec(&mut registry, ConnId(1), host_id(1), spec.clone(), false);
+    let mut second = connect_spec(&mut registry, ConnId(2), host_id(2), spec, false);
+    let job = workload_with_limit(
+        &mut registry,
+        json!({
+            "engine": "unity", "project_dir": ".", "execute_method": "ScreenshotCapture.Run",
+            "engine_version": "6000.3.1f1", "task_count": 4,
+        }),
+        NOW.wall,
+        2,
+    );
+
+    schedule(&mut registry);
+    for (receiver, indices) in [(&mut first, [0, 1]), (&mut second, [2, 3])] {
+        for index in indices {
+            let task = assignment(receiver);
+            assert_eq!(
+                (task.job_id, task.gpu_index, task.tasks_per_gpu),
+                (job.id, 0, 2)
+            );
+            assert!(matches!(
+                task.payload,
+                TaskPayload::Unity { task_index, task_count: 4, .. } if task_index == index
+            ));
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
 fn gpu_workloads_match_docker_vram_and_semantic_cuda_version() {
     use serde_json::json;
 
@@ -666,11 +775,12 @@ fn whole_host_requires_every_gpu_and_holds_the_host_until_cancellation() {
     );
     let single = json!({"engine": "command", "script": "run", "min_cuda": "13.0"});
     let regular = workload(&mut registry, single.clone(), NOW.wall);
-    let whole = workload(
+    let whole = workload_with_limit(
         &mut registry,
         json!({"engine": "command", "script": "run", "tasks": 2, "whole_host": true,
             "min_vram_bytes": 16, "min_cuda": "12.10"}),
         NOW.wall + 1,
+        3,
     );
 
     schedule(&mut registry);

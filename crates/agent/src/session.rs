@@ -1,5 +1,5 @@
 //! The connection to the coordinator: hello, telemetry every second, and task
-//! dispatch with one worker task per GPU.
+//! dispatch with same-job GPU sharing.
 
 use std::{
     collections::HashMap,
@@ -12,8 +12,8 @@ use anyhow::Context;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentMessage, CoordinatorMessage, EngineInstall, HostCapabilities, HostId, MAX_MESSAGE_BYTES,
-    TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
+    AgentMessage, CoordinatorMessage, EngineInstall, HostCapabilities, HostId, JobId,
+    MAX_MESSAGE_BYTES, TaskAssignment, TaskId, TaskOutcome, TaskPayload, UserLogin,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -52,7 +52,9 @@ struct HostProbes {
 }
 
 struct ActiveTask {
-    task_id: TaskId,
+    gpu_index: u32,
+    job_id: JobId,
+    tasks_per_gpu: u32,
     attempt: u32,
     whole_host: bool,
     cancel: watch::Sender<Option<CancelReason>>,
@@ -61,55 +63,45 @@ struct ActiveTask {
 
 #[derive(Default)]
 struct ActiveTasks {
-    by_gpu: HashMap<u32, ActiveTask>,
+    by_id: HashMap<TaskId, ActiveTask>,
 }
 
 impl ActiveTasks {
-    fn is_empty(&self) -> bool {
-        self.by_gpu.is_empty()
-    }
-
-    fn len(&self) -> usize {
-        self.by_gpu.len()
-    }
-
-    fn has_whole_host(&self) -> bool {
-        self.by_gpu.values().any(|t| t.whole_host)
-    }
-
-    fn conflict_reason(&self, gpu_index: u32, whole_host: bool) -> Option<&'static str> {
-        if self.has_whole_host() {
+    fn conflict_reason(&self, assignment: &TaskAssignment) -> Option<&'static str> {
+        if self.by_id.values().any(|task| task.whole_host) {
             return Some("host busy: whole-host task running");
         }
-        if whole_host && !self.by_gpu.is_empty() {
+        if is_whole_host(&assignment.payload) && !self.by_id.is_empty() {
             return Some("host busy: gpu tasks running");
         }
-        if self.by_gpu.contains_key(&gpu_index) {
-            return Some("gpu busy");
+        if self.by_id.contains_key(&assignment.task_id) {
+            return Some("task already running");
         }
-        None
-    }
 
-    fn insert(&mut self, gpu_index: u32, task: ActiveTask) {
-        self.by_gpu.insert(gpu_index, task);
-    }
-
-    fn remove_if_match(&mut self, gpu_index: u32, task_id: TaskId, attempt: u32) {
-        if self
-            .by_gpu
-            .get(&gpu_index)
-            .is_some_and(|t| t.task_id == task_id && t.attempt == attempt)
+        let mut count = 0;
+        let mut limit = assignment.tasks_per_gpu;
+        for task in self
+            .by_id
+            .values()
+            .filter(|task| task.gpu_index == assignment.gpu_index)
         {
-            self.by_gpu.remove(&gpu_index);
+            if task.job_id != assignment.job_id {
+                return Some("gpu busy");
+            }
+            limit = limit.min(task.tasks_per_gpu);
+            count += 1;
         }
+        (count >= limit).then_some("gpu busy")
     }
 
-    fn values(&self) -> impl Iterator<Item = &ActiveTask> {
-        self.by_gpu.values()
-    }
-
-    fn drain(&mut self) -> impl Iterator<Item = (u32, ActiveTask)> + '_ {
-        self.by_gpu.drain()
+    fn remove_if_match(&mut self, task_id: TaskId, attempt: u32) {
+        if self
+            .by_id
+            .get(&task_id)
+            .is_some_and(|task| task.attempt == attempt)
+        {
+            self.by_id.remove(&task_id);
+        }
     }
 }
 
@@ -402,8 +394,8 @@ async fn session_loop(
                     TaskEvent::Message(msg) => {
                         send_with_timeout(socket, &msg).await?;
                     }
-                    TaskEvent::Done { gpu_index, task_id, attempt, outcome } => {
-                        active.remove_if_match(gpu_index, task_id, attempt);
+                    TaskEvent::Done { task_id, attempt, outcome } => {
+                        active.remove_if_match(task_id, attempt);
                         if let Some(outcome) = outcome {
                             send_with_timeout(
                                 socket,
@@ -450,7 +442,7 @@ async fn handle_assign(
     }
 
     let whole_host = is_whole_host(&assignment.payload);
-    if let Some(reason) = active.conflict_reason(assignment.gpu_index, whole_host) {
+    if let Some(reason) = active.conflict_reason(&assignment) {
         warn!(
             task = %assignment.task_id.0,
             attempt = assignment.attempt,
@@ -476,6 +468,8 @@ async fn handle_assign(
     let task_id = assignment.task_id;
     let attempt = assignment.attempt;
     let gpu_index = assignment.gpu_index;
+    let job_id = assignment.job_id;
+    let tasks_per_gpu = assignment.tasks_per_gpu;
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let handle = tokio::spawn(runner::run_task(
         assignment,
@@ -485,10 +479,12 @@ async fn handle_assign(
         task_events_tx.clone(),
         cancel_rx,
     ));
-    active.insert(
-        gpu_index,
+    active.by_id.insert(
+        task_id,
         ActiveTask {
-            task_id,
+            gpu_index,
+            job_id,
+            tasks_per_gpu,
             attempt,
             whole_host,
             cancel: cancel_tx,
@@ -528,18 +524,20 @@ async fn engine_changed(
 }
 
 fn handle_cancel(task_id: TaskId, attempt: u32, active: &ActiveTasks) {
-    for task in active.values() {
-        if task.task_id == task_id && task.attempt == attempt {
-            info!(task = %task_id.0, attempt, "cancelling running task");
-            request_cancel(&task.cancel, CancelReason::ImmediateCancel);
-            return;
-        }
+    if let Some(task) = active
+        .by_id
+        .get(&task_id)
+        .filter(|task| task.attempt == attempt)
+    {
+        info!(task = %task_id.0, attempt, "cancelling running task");
+        request_cancel(&task.cancel, CancelReason::ImmediateCancel);
+    } else {
+        debug!(task = %task_id.0, attempt, "ignoring cancel for inactive task");
     }
-    debug!(task = %task_id.0, attempt, "ignoring cancel for inactive task");
 }
 
 fn cancel_all(active: &ActiveTasks, reason: CancelReason) {
-    for task in active.values() {
+    for task in active.by_id.values() {
         request_cancel(&task.cancel, reason);
     }
 }
@@ -561,12 +559,15 @@ fn request_cancel(tx: &watch::Sender<Option<CancelReason>>, reason: CancelReason
 }
 
 async fn shutdown_tasks(active: &mut ActiveTasks) {
-    if active.is_empty() {
+    if active.by_id.is_empty() {
         return;
     }
-    info!(count = active.len(), "stopping active tasks after session end");
+    info!(
+        count = active.by_id.len(),
+        "stopping active tasks after session end"
+    );
     cancel_all(active, CancelReason::Disconnect);
-    for (_, task) in active.drain() {
+    for (_, task) in active.by_id.drain() {
         let _ = task.handle.await;
     }
 }
@@ -736,55 +737,99 @@ mod tests {
         );
     }
 
+    fn command_assignment(job_id: JobId, gpu_index: u32, whole_host: bool) -> TaskAssignment {
+        TaskAssignment {
+            tasks_per_gpu: 1,
+            task_id: TaskId(Uuid::new_v4()),
+            job_id,
+            attempt: 1,
+            gpu_index,
+            inputs: vec![],
+            payload: TaskPayload::Command {
+                script: "echo ok".into(),
+                env: vec![],
+                task_index: 0,
+                task_count: 1,
+                whole_host,
+            },
+        }
+    }
+
+    fn track(
+        active: &mut ActiveTasks,
+        assignment: &TaskAssignment,
+    ) -> watch::Receiver<Option<CancelReason>> {
+        let (cancel, rx) = watch::channel(None);
+        active.by_id.insert(
+            assignment.task_id,
+            ActiveTask {
+                gpu_index: assignment.gpu_index,
+                job_id: assignment.job_id,
+                tasks_per_gpu: assignment.tasks_per_gpu,
+                attempt: assignment.attempt,
+                whole_host: is_whole_host(&assignment.payload),
+                cancel,
+                handle: tokio::spawn(async {}),
+            },
+        );
+        rx
+    }
+
     #[tokio::test]
     async fn whole_host_task_blocks_all_gpus_and_requires_idle_host() {
         let mut active = ActiveTasks::default();
-        let t1 = TaskId(Uuid::new_v4());
-        let (tx1, _rx1) = watch::channel(None);
-        let h1 = tokio::spawn(async {});
+        let job = JobId(Uuid::new_v4());
+        let gpu_task = command_assignment(job, 0, false);
+        let same_gpu = command_assignment(job, 0, false);
+        let other_gpu = command_assignment(job, 1, false);
+        let whole_host = command_assignment(job, 0, true);
 
-        // Single GPU task on GPU 0 blocks GPU 0 and blocks whole_host, but allows GPU 1.
-        assert_eq!(active.conflict_reason(0, false), None);
-        active.insert(
-            0,
-            ActiveTask {
-                task_id: t1,
-                attempt: 1,
-                whole_host: false,
-                cancel: tx1,
-                handle: h1,
-            },
-        );
-        assert_eq!(active.conflict_reason(0, false), Some("gpu busy"));
-        assert_eq!(active.conflict_reason(1, false), None);
-        assert!(active.conflict_reason(0, true).is_some());
-        assert!(active.conflict_reason(1, true).is_some());
+        assert_eq!(active.conflict_reason(&gpu_task), None);
+        track(&mut active, &gpu_task);
+        assert_eq!(active.conflict_reason(&same_gpu), Some("gpu busy"));
+        assert_eq!(active.conflict_reason(&other_gpu), None);
+        assert!(active.conflict_reason(&whole_host).is_some());
 
-        active.remove_if_match(0, t1, 1);
-        assert!(active.is_empty());
+        active.remove_if_match(gpu_task.task_id, 1);
+        assert_eq!(active.conflict_reason(&whole_host), None);
+        track(&mut active, &whole_host);
+        assert!(active.conflict_reason(&same_gpu).is_some());
+        assert!(active.conflict_reason(&other_gpu).is_some());
 
-        // Whole-host task blocks every GPU slot and any other whole-host task.
-        let t2 = TaskId(Uuid::new_v4());
-        let (tx2, _rx2) = watch::channel(None);
-        let h2 = tokio::spawn(async {});
-        assert_eq!(active.conflict_reason(0, true), None);
-        active.insert(
-            0,
-            ActiveTask {
-                task_id: t2,
-                attempt: 1,
-                whole_host: true,
-                cancel: tx2,
-                handle: h2,
-            },
-        );
-        assert!(active.conflict_reason(0, false).is_some());
-        assert!(active.conflict_reason(1, false).is_some());
-        assert!(active.conflict_reason(0, true).is_some());
+        active.remove_if_match(whole_host.task_id, 1);
+        assert_eq!(active.conflict_reason(&same_gpu), None);
+        assert_eq!(active.conflict_reason(&other_gpu), None);
+    }
 
-        active.remove_if_match(0, t2, 1);
-        assert_eq!(active.conflict_reason(0, false), None);
-        assert_eq!(active.conflict_reason(1, false), None);
+    #[tokio::test]
+    async fn shared_gpu_tracks_and_cancels_attempts_individually() {
+        let mut active = ActiveTasks::default();
+        let job = JobId(Uuid::new_v4());
+        let tasks: Vec<_> = (0..4)
+            .map(|_| TaskAssignment {
+                tasks_per_gpu: 3,
+                ..command_assignment(job, 0, false)
+            })
+            .collect();
+        let receivers: Vec<_> = tasks[..3]
+            .iter()
+            .map(|task| {
+                assert_eq!(active.conflict_reason(task), None);
+                track(&mut active, task)
+            })
+            .collect();
+
+        let other_job = command_assignment(JobId(Uuid::new_v4()), 0, false);
+        assert_eq!(active.conflict_reason(&tasks[3]), Some("gpu busy"));
+        handle_cancel(tasks[1].task_id, 1, &active);
+        assert_eq!(*receivers[0].borrow(), None);
+        assert_eq!(*receivers[1].borrow(), Some(CancelReason::ImmediateCancel));
+        assert_eq!(*receivers[2].borrow(), None);
+        active.remove_if_match(tasks[1].task_id, 2);
+        assert_eq!(active.conflict_reason(&tasks[3]), Some("gpu busy"));
+        active.remove_if_match(tasks[1].task_id, 1);
+        assert_eq!(active.conflict_reason(&tasks[3]), None);
+        assert_eq!(active.conflict_reason(&other_job), Some("gpu busy"));
     }
 
     #[test]

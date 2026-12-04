@@ -1241,6 +1241,7 @@ function seedInitialJobs() {
     for (const t of [t0, t1, t2, t3]) tasks.set(t.task.id, t)
     const simJob: SimulatedJob = {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "kitchen_interior.blend", submitter: me.login, spec: baseSpec,
         target_hosts: [], status: "running", tasks_total: 4, tasks_succeeded: 1,
         frames_total: 24, frames_done: 7, error: null, created_at: createdAt, finished_at: null,
@@ -1319,6 +1320,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "product_turntable.blend", submitter: ownerA, spec,
         target_hosts: [], status: "succeeded", tasks_total: 2, tasks_succeeded: 2,
         frames_total: 8, frames_done: 8, error: null, created_at: createdAt, finished_at: createdAt + 110_000,
@@ -1373,6 +1375,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "hero_compositing.blend", submitter: me.login, spec,
         target_hosts: [atlas.id], status: "succeeded", tasks_total: 1, tasks_succeeded: 1,
         frames_total: 4, frames_done: 4, error: null, created_at: createdAt, finished_at: createdAt + 140_000,
@@ -1439,6 +1442,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "broken_shader_test.blend", submitter: ownerB, spec,
         target_hosts: [], status: "failed", tasks_total: 2, tasks_succeeded: 1,
         frames_total: 6, frames_done: 3, error: err, created_at: createdAt, finished_at: createdAt + 92_000,
@@ -1499,6 +1503,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "volumetric_clouds.blend", submitter: me.login, spec,
         target_hosts: [], status: "cancelled", tasks_total: 2, tasks_succeeded: 1,
         frames_total: 8, frames_done: 4, error: null, created_at: createdAt, finished_at: createdAt + 65_000,
@@ -1563,6 +1568,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "PyTorch Eval Shards", submitter: me.login, spec,
         target_hosts: [], status: "succeeded", tasks_total: 2, tasks_succeeded: 2,
         frames_total: 0, frames_done: 0, error: null, created_at: createdAt, finished_at: createdAt + 33_000,
@@ -1607,6 +1613,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId, name: "Cluster GPU Audit", submitter: me.login, spec,
         target_hosts: [], status: "succeeded", tasks_total: 1, tasks_succeeded: 1,
         frames_total: 0, frames_done: 0, error: null, created_at: createdAt, finished_at: createdAt + 4_000,
@@ -1683,6 +1690,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId,
         name: "JupyterLab PyTorch GPU",
         submitter: me.login,
@@ -1818,6 +1826,7 @@ function seedInitialJobs() {
     })
     jobs.set(jobId, {
       job: {
+        tasks_per_gpu: 1,
         id: jobId,
         name: "PyTorch DDP 2-Node Run",
         submitter: me.login,
@@ -2161,6 +2170,10 @@ const server = createServer(async (request, response) => {
       if (!blobs.has(input.hash)) return text(response, 400, `input blob is missing: ${input.hash}`)
     }
 
+    const tasksPerGpu = body.tasks_per_gpu ?? 1
+    if (!Number.isInteger(tasksPerGpu) || tasksPerGpu < 1 || tasksPerGpu > 8) {
+      return text(response, 400, "tasks_per_gpu must be between 1 and 8")
+    }
     const jobId = randomUUID()
     const seed = jobSeedCounter++
     const taskIds: TaskId[] = []
@@ -2319,15 +2332,23 @@ const server = createServer(async (request, response) => {
 
       case "unity": {
         if (!spec.execute_method.trim()) return text(response, 400, "execute_method cannot be empty")
-        pushTask(0, {
-          engine: "unity",
-          project_dir: spec.project_dir || ".",
-          execute_method: spec.execute_method,
-          build_target: spec.build_target ?? null,
-          engine_version: spec.engine_version ?? null,
-          extra_args: spec.extra_args ?? [],
-          no_graphics: Boolean(spec.no_graphics),
-        })
+        const count = spec.task_count ?? 1
+        if (!Number.isInteger(count) || count < 1 || count > 256) {
+          return text(response, 400, "task_count must be between 1 and 256")
+        }
+        for (let index = 0; index < count; index++) {
+          pushTask(index, {
+            task_index: index,
+            task_count: count,
+            engine: "unity",
+            project_dir: spec.project_dir || ".",
+            execute_method: spec.execute_method,
+            build_target: spec.build_target ?? null,
+            engine_version: spec.engine_version ?? null,
+            extra_args: spec.extra_args ?? [],
+            no_graphics: Boolean(spec.no_graphics),
+          })
+        }
         break
       }
 
@@ -2396,6 +2417,7 @@ const server = createServer(async (request, response) => {
     }
 
     const job: Job = {
+      tasks_per_gpu: tasksPerGpu,
       id: jobId,
       name,
       submitter: me.login,

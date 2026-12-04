@@ -876,6 +876,7 @@ async fn main() -> anyhow::Result<()> {
                 bail!("project_dir cannot be empty");
             }
             let spec = JobSpec::Unity {
+                task_count: 1,
                 project_dir,
                 execute_method: execute_method.clone(),
                 build_target,

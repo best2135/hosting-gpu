@@ -356,6 +356,7 @@ fn task_plan(
             )
         }
         JobSpec::Unity {
+            task_count,
             project_dir,
             execute_method,
             build_target,
@@ -363,6 +364,9 @@ fn task_plan(
             extra_args,
             no_graphics,
         } => {
+            if !(1..=256).contains(task_count) {
+                return Err("task_count must be between 1 and 256");
+            }
             if project_dir != "." && !safe_relative(project_dir) {
                 return Err("unsafe project_dir");
             }
@@ -371,6 +375,8 @@ fn task_plan(
             }
             (
                 TaskPayload::Unity {
+                    task_index: *task_count - 1,
+                    task_count: *task_count,
                     project_dir: project_dir.clone(),
                     execute_method: execute_method.clone(),
                     build_target: build_target.clone(),
@@ -378,7 +384,7 @@ fn task_plan(
                     extra_args: extra_args.clone(),
                     no_graphics: *no_graphics,
                 },
-                Split::Single,
+                Split::Batch(*task_count),
             )
         }
     };
@@ -449,6 +455,9 @@ impl RenderJob {
         submitter: UserLogin,
         now: UnixMs,
     ) -> Result<Self, &'static str> {
+        if !(1..=8).contains(&request.tasks_per_gpu) {
+            return Err("tasks_per_gpu must be between 1 and 8");
+        }
         let paths: BTreeSet<_> = request
             .inputs
             .iter()
@@ -478,6 +487,7 @@ impl RenderJob {
         // The template has an empty frame list or the largest batch index.
         // Serialize shared inputs once, reserving space for any attempt and GPU index.
         let sample = TaskAssignment {
+            tasks_per_gpu: request.tasks_per_gpu,
             task_id: TaskId(Uuid::nil()),
             job_id: id,
             attempt: u32::MAX,
@@ -533,7 +543,8 @@ impl RenderJob {
                         let mut payload = template.clone();
                         match &mut payload {
                             TaskPayload::Command { task_index, .. }
-                            | TaskPayload::Container { task_index, .. } => {
+                            | TaskPayload::Container { task_index, .. }
+                            | TaskPayload::Unity { task_index, .. } => {
                                 *task_index = index;
                             }
                             TaskPayload::Distributed { node_rank, .. } => *node_rank = index,
@@ -578,6 +589,7 @@ impl RenderJob {
             })
             .collect();
         let job = Job {
+            tasks_per_gpu: request.tasks_per_gpu,
             id,
             name: request.name,
             submitter,
@@ -652,7 +664,19 @@ pub struct JobChange {
 pub struct Jobs {
     pub entries: BTreeMap<JobKey, RenderJob>,
     tasks: HashMap<TaskId, (JobKey, usize)>,
-    slots: BTreeMap<(HostId, u32), TaskId>,
+    slots: BTreeMap<(HostId, u32), SlotTasks>,
+}
+
+#[derive(Debug)]
+struct SlotTasks {
+    job: JobId,
+    tasks: BTreeSet<TaskId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SlotOccupancy {
+    pub job: JobId,
+    pub count: u32,
 }
 
 fn slot(task: &Task) -> Option<(HostId, u32)> {
@@ -670,7 +694,7 @@ impl Jobs {
         for task in &job.tasks {
             self.tasks.insert(task.id, (key, task.index as usize));
             if let Some(slot) = slot(task) {
-                self.slots.insert(slot, task.id);
+                Self::insert_slot_task(&mut self.slots, slot, task.job_id, task.id);
             }
         }
         self.entries.insert(key, job);
@@ -681,14 +705,31 @@ impl Jobs {
         Some(&self.entries[&key].tasks[index])
     }
 
-    pub fn occupied(&self, host: HostId, gpu: u32) -> bool {
-        self.slots.contains_key(&(host, gpu))
+    fn insert_slot_task(
+        slots: &mut BTreeMap<(HostId, u32), SlotTasks>,
+        slot: (HostId, u32),
+        job: JobId,
+        task: TaskId,
+    ) {
+        let active = slots.entry(slot).or_insert_with(|| SlotTasks {
+            job,
+            tasks: BTreeSet::new(),
+        });
+        debug_assert_eq!(active.job, job);
+        active.tasks.insert(task);
+    }
+
+    pub fn occupancy(&self, host: HostId, gpu: u32) -> Option<SlotOccupancy> {
+        self.slots.get(&(host, gpu)).map(|slot| SlotOccupancy {
+            job: slot.job,
+            count: slot.tasks.len() as u32,
+        })
     }
 
     pub fn host_tasks(&self, host: HostId) -> impl Iterator<Item = TaskId> + '_ {
         self.slots
             .range((host, 0)..=(host, u32::MAX))
-            .map(|(_, &task)| task)
+            .flat_map(|(_, slot)| slot.tasks.iter().copied())
     }
 
     pub fn host_reserved(&self, host: HostId) -> bool {
@@ -701,6 +742,7 @@ impl Jobs {
     pub fn active_tasks(&self) -> impl Iterator<Item = &Task> {
         self.slots
             .values()
+            .flat_map(|slot| &slot.tasks)
             .map(|&id| self.task(id).expect("assigned task"))
     }
 
@@ -721,13 +763,20 @@ impl Jobs {
             task.reclaim_deadline_at = None;
         }
 
-        if let Some(key) = before.2 {
-            self.slots.remove(&key);
-            entry.active -= 1;
-        }
-        if let Some(key) = slot(task) {
-            self.slots.insert(key, id);
-            entry.active += 1;
+        let after_slot = slot(task);
+        if before.2 != after_slot {
+            if let Some(key) = before.2 {
+                let active = self.slots.get_mut(&key).expect("assigned slot");
+                active.tasks.remove(&id);
+                if active.tasks.is_empty() {
+                    self.slots.remove(&key);
+                }
+                entry.active -= 1;
+            }
+            if let Some(key) = after_slot {
+                Self::insert_slot_task(&mut self.slots, key, task.job_id, id);
+                entry.active += 1;
+            }
         }
         if task.status == TaskStatus::Queued {
             entry.queued.insert(index);
@@ -1052,18 +1101,37 @@ mod tests {
         let unity = json!({
             "engine": "unity", "project_dir": ".", "execute_method": "Build.Run",
             "build_target": "Linux64", "engine_version": "6000.3", "extra_args": ["-quit"],
-            "no_graphics": false,
+            "no_graphics": false, "task_count": 3,
         });
         let entry = build(request(unity.clone())).unwrap();
-        assert_eq!((entry.job.frames_total, entry.job.tasks_total), (0, 1));
-        assert_eq!(
-            serde_json::to_value(&entry.tasks[0].payload).unwrap(),
-            unity
-        );
+        assert_eq!((entry.job.frames_total, entry.job.tasks_total), (0, 3));
+        for task in &entry.tasks {
+            let mut expected = unity.clone();
+            expected["task_index"] = json!(task.index);
+            assert_eq!(serde_json::to_value(&task.payload).unwrap(), expected);
+        }
     }
 
     #[test]
     fn invalid_workload_fields_are_rejected_at_submission() {
+        for count in [0, 257] {
+            let invalid = request(json!({
+                "engine": "unity", "project_dir": ".", "execute_method": "Build.Run",
+                "task_count": count,
+            }));
+            assert_eq!(
+                build(invalid).unwrap_err(),
+                "task_count must be between 1 and 256"
+            );
+        }
+        for limit in [0, 9] {
+            let mut invalid = request(json!({"engine": "command", "script": "run"}));
+            invalid.tasks_per_gpu = limit;
+            assert_eq!(
+                build(invalid).unwrap_err(),
+                "tasks_per_gpu must be between 1 and 8"
+            );
+        }
         let blender = blender();
         for (field, value) in [
             ("samples", json!(0)),

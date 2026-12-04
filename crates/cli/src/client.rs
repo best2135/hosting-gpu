@@ -491,6 +491,7 @@ impl CoordinatorClient {
         let inputs = self.upload_inputs(input_paths).await?;
         let job = self
             .create_job(&CreateJob {
+                tasks_per_gpu: 1,
                 name,
                 spec,
                 inputs,
@@ -826,6 +827,7 @@ mod tests {
         let fresh_hash = BlobHash(hex::encode(Sha256::digest(b"new-blob-bytes")));
         let detail = JobDetail {
             job: Job {
+                tasks_per_gpu: 1,
                 id: job_id,
                 name: "test".into(),
                 submitter: UserLogin("u@local".into()),

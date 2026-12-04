@@ -12,6 +12,7 @@ function makeFakeFile(content: string, name = "scene.blend"): Blob & { name: str
 
 function makeCreatedJob(body: CreateJob): Job {
   return {
+    tasks_per_gpu: body.tasks_per_gpu ?? 1,
     id: "job-123",
     name: body.name,
     submitter: "dhruv@github",

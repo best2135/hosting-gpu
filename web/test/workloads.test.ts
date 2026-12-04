@@ -114,6 +114,7 @@ test("hostMatchesWorkload matches engines, Docker GPU, VRAM, CUDA, whole_host, a
 
 test("jobProgress handles 0-frame jobs using tasks_succeeded and running frame_progress", () => {
   const job: Job = {
+    tasks_per_gpu: 1,
     id: "j1",
     name: "Python Fan-Out",
     submitter: "me@dev",
@@ -388,6 +389,7 @@ test("session & distributed summary, detail, payload labels, and whole-host help
   assert.equal(taskReservesWholeHost(rank0Payload), true)
 
   const sessionJob: Job = {
+    tasks_per_gpu: 1,
     id: "j-sess",
     name: "vLLM",
     submitter: "me@dev",
