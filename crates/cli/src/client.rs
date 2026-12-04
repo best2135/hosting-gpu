@@ -486,12 +486,13 @@ impl CoordinatorClient {
         spec: JobSpec,
         input_paths: &[PathBuf],
         target_hosts: Vec<HostId>,
+        tasks_per_gpu: u32,
         options: WaitOptions,
     ) -> anyhow::Result<SubmitOutcome> {
         let inputs = self.upload_inputs(input_paths).await?;
         let job = self
             .create_job(&CreateJob {
-                tasks_per_gpu: 1,
+                tasks_per_gpu,
                 name,
                 spec,
                 inputs,

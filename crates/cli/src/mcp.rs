@@ -282,6 +282,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                 #[serde(default)]
                 env: BTreeMap<String, String>,
                 tasks: Option<u32>,
+                tasks_per_gpu: Option<u32>,
                 min_vram_gb: Option<f64>,
                 min_cuda: Option<String>,
                 #[serde(default)]
@@ -309,6 +310,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &a.inputs,
                     target_hosts,
+                    a.tasks_per_gpu.unwrap_or(1),
                     WaitOptions {
                         wait_completion: a.wait || a.download_to.is_some(),
                         wait_session_ready: false,
@@ -331,6 +333,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                 #[serde(default)]
                 env: BTreeMap<String, String>,
                 tasks: Option<u32>,
+                tasks_per_gpu: Option<u32>,
                 use_gpu: Option<bool>,
                 min_vram_gb: Option<f64>,
                 min_cuda: Option<String>,
@@ -361,6 +364,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &a.inputs,
                     target_hosts,
+                    a.tasks_per_gpu.unwrap_or(1),
                     WaitOptions {
                         wait_completion: a.wait || a.download_to.is_some(),
                         wait_session_ready: false,
@@ -418,6 +422,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &a.inputs,
                     target_hosts,
+                    1,
                     WaitOptions {
                         wait_completion: false,
                         wait_session_ready: a.wait_ready.unwrap_or(true),
@@ -472,6 +477,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &a.inputs,
                     target_hosts,
+                    1,
                     WaitOptions {
                         wait_completion: a.wait || a.download_to.is_some(),
                         wait_session_ready: false,
@@ -542,6 +548,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &input_paths,
                     target_hosts,
+                    1,
                     WaitOptions {
                         wait_completion: a.wait || a.download_to.is_some(),
                         wait_session_ready: false,
@@ -592,6 +599,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &a.inputs,
                     target_hosts,
+                    1,
                     WaitOptions::default(),
                 )
                 .await?;
@@ -601,6 +609,8 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             #[derive(Deserialize)]
             struct Args {
                 execute_method: String,
+                task_count: Option<u32>,
+                tasks_per_gpu: Option<u32>,
                 project_dir: Option<String>,
                 name: Option<String>,
                 build_target: Option<String>,
@@ -617,7 +627,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             let a: Args = serde_json::from_value(args)?;
             let target_hosts = parse_host_ids(&a.target_hosts)?;
             let spec = JobSpec::Unity {
-                task_count: 1,
+                task_count: a.task_count.unwrap_or(1),
                 project_dir: a.project_dir.unwrap_or_else(|| ".".to_string()),
                 execute_method: a.execute_method.clone(),
                 build_target: clean_opt(a.build_target),
@@ -631,6 +641,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                     spec,
                     &a.inputs,
                     target_hosts,
+                    a.tasks_per_gpu.unwrap_or(1),
                     WaitOptions::default(),
                 )
                 .await?;
@@ -754,7 +765,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_script",
-            "description": "Submit a shell or Python script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Files written under `$OUT_DIR` are collected as downloadable artifacts.",
+            "description": "Submit a shell or Python script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Set `tasks_per_gpu` to share a GPU among this job’s tasks. Files under `$OUT_DIR` become artifacts.",
             "inputSchema": {
                 "type": "object",
                 "required": ["script"],
@@ -764,6 +775,7 @@ fn tool_definitions() -> Value {
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "Local file or directory paths to upload into the task working directory." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "tasks": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "tasks_per_gpu": { "type": "integer", "minimum": 1, "maximum": 8, "default": 1, "description": "Maximum concurrent tasks from this job per GPU or CPU slot. Whole-host jobs run one." },
                     "min_vram_gb": { "type": "number", "minimum": 0 },
                     "min_cuda": { "type": "string" },
                     "whole_host": { "type": "boolean" },
@@ -776,7 +788,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_container",
-            "description": "Run a Docker batch container (with GPU passthrough, shared `/cache/huggingface` and `/datasets`, and `/outputs` artifact upload).",
+            "description": "Run a Docker batch job with `TASK_INDEX` / `TASK_COUNT` sharding and optional same-job GPU sharing via `tasks_per_gpu`. Uses shared `/cache/huggingface` and `/datasets` and uploads artifacts from `/outputs`.",
             "inputSchema": {
                 "type": "object",
                 "required": ["image"],
@@ -787,6 +799,7 @@ fn tool_definitions() -> Value {
                     "inputs": { "type": "array", "items": { "type": "string" } },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "tasks": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "tasks_per_gpu": { "type": "integer", "minimum": 1, "maximum": 8, "default": 1, "description": "Maximum concurrent tasks from this job per GPU or CPU slot. Whole-host jobs run one." },
                     "use_gpu": { "type": "boolean" },
                     "min_vram_gb": { "type": "number", "minimum": 0 },
                     "min_cuda": { "type": "string" },
@@ -902,12 +915,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_unity",
-            "description": "Submit a Unity batchmode build or GPU render/lightmap job (`no_graphics` defaults to false so GPU acceleration works).",
+            "description": "Run Unity in batch mode. Set `task_count` for sharding via `TASK_INDEX` / `TASK_COUNT` and `tasks_per_gpu` for same-job GPU sharing. Graphics are enabled by default.",
             "inputSchema": {
                 "type": "object",
                 "required": ["execute_method"],
                 "properties": {
                     "execute_method": { "type": "string" },
+                    "task_count": { "type": "integer", "minimum": 1, "maximum": 256, "default": 1, "description": "Number of Unity shards. The editor receives TASK_INDEX and TASK_COUNT." },
+                    "tasks_per_gpu": { "type": "integer", "minimum": 1, "maximum": 8, "default": 1, "description": "Maximum concurrent Unity tasks from this job per GPU." },
                     "project_dir": { "type": "string" },
                     "name": { "type": "string" },
                     "build_target": { "type": "string" },
