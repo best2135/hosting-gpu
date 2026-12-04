@@ -266,3 +266,13 @@ test("unity jobs shard into tasks that can share a GPU", () => {
   assert.equal(engineError("unity", d), "Parallel tasks must be 1–256.")
   assert.equal(tasksPerGpuFor("blender", d), 1)
 })
+
+test("whole-host jobs never ask to share a GPU", () => {
+  const d = drafts((d) => {
+    d.container = { ...d.container, perGpu: "4", gpu: { ...d.container.gpu, wholeHost: true } }
+  })
+  assert.equal(tasksPerGpuFor("container", d), 1)
+  assert.equal(summaryRows("container", d).some(([label]) => label === "Sharing"), false)
+  d.container.perGpu = "99"
+  assert.equal(engineError("container", d), null)
+})

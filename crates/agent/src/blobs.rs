@@ -24,7 +24,43 @@ pub struct BlobStore {
     base_url: String,
     cache_dir: PathBuf,
     /// One lock per blob being fetched, so tasks sharing a host download each blob once.
-    fetching: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    fetching: FetchLocks,
+}
+
+type FetchLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// A task's hold on one blob's fetch lock. Dropping it, even when the fetch is
+/// cancelled, removes the map entry once no other task holds or waits on it.
+struct FetchClaim {
+    map: FetchLocks,
+    hash: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl FetchClaim {
+    fn new(map: &FetchLocks, hash: &str) -> Self {
+        let lock = map
+            .lock()
+            .expect("blob fetch map poisoned")
+            .entry(hash.to_owned())
+            .or_default()
+            .clone();
+        Self {
+            map: map.clone(),
+            hash: hash.to_owned(),
+            lock,
+        }
+    }
+}
+
+impl Drop for FetchClaim {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().expect("blob fetch map poisoned");
+        // Claims clone the lock under this map lock, so two holders (map and us) means none wait.
+        if Arc::strong_count(&self.lock) == 2 {
+            map.remove(&self.hash);
+        }
+    }
 }
 
 impl BlobStore {
@@ -73,30 +109,15 @@ impl BlobStore {
             return Ok(target);
         }
 
-        let lock = self
-            .fetching
-            .lock()
-            .expect("blob fetch map poisoned")
-            .entry(hash.0.clone())
-            .or_default()
-            .clone();
-        let result = async {
-            let _fetching = lock.lock().await;
-            if tokio::fs::try_exists(&target)
-                .await
-                .with_context(|| format!("checking {}", target.display()))?
-            {
-                return Ok(target.clone());
-            }
-            self.download(hash, &target).await
+        let claim = FetchClaim::new(&self.fetching, &hash.0);
+        let _fetching = claim.lock.lock().await;
+        if tokio::fs::try_exists(&target)
+            .await
+            .with_context(|| format!("checking {}", target.display()))?
+        {
+            return Ok(target);
         }
-        .await;
-        let mut fetching = self.fetching.lock().expect("blob fetch map poisoned");
-        // Waiters clone the lock under this map lock, so two holders (map and us) means none wait.
-        if Arc::strong_count(&lock) == 2 {
-            fetching.remove(&hash.0);
-        }
-        result
+        self.download(hash, &target).await
     }
 
     async fn download(&self, hash: &BlobHash, target: &Path) -> anyhow::Result<PathBuf> {
@@ -440,6 +461,24 @@ mod tests {
 
         assert_eq!(server.get_count.load(Ordering::SeqCst), 1);
         assert!(paths.iter().all(|path| std::fs::read(path).unwrap() == data));
+        assert!(store.fetching.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_fetch_leaves_no_lock_behind() {
+        let server = Arc::new(MockBlobs::default());
+        let hash = sha256(b"project bytes");
+        let ws_url = start_mock_blob_server(server).await;
+        let store = BlobStore::new(&ws_url, temp_dir("cancelled")).unwrap();
+
+        let holder = FetchClaim::new(&store.fetching, &hash.0);
+        let held = holder.lock.lock().await;
+        // The task waits behind the holder, then is cancelled.
+        let waiting = tokio::time::timeout(Duration::from_millis(50), store.ensure_blob(&hash)).await;
+        assert!(waiting.is_err());
+        drop(held);
+        drop(holder);
+
         assert!(store.fetching.lock().unwrap().is_empty());
     }
 

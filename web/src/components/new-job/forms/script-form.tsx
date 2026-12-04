@@ -39,7 +39,7 @@ export function ScriptForm({ draft, patch, disabled }: DraftFormProps<ScriptDraf
           className="min-h-44"
         />
       </Field>
-      <ParallelTaskFields idPrefix="cmd" tasks={draft.tasks} perGpu={draft.perGpu} maxTasks={1000} disabled={disabled} onChange={patch} />
+      <ParallelTaskFields idPrefix="cmd" tasks={draft.tasks} perGpu={draft.perGpu} maxTasks={1000} disabled={disabled} perGpuDisabled={draft.gpu.wholeHost} onChange={patch} />
       <div>
         <Disclosure title="GPU constraints" summary={gpuConstraintsSummary(draft.gpu) ?? "Any host, CPU ok"}>
           <GpuConstraintsFields

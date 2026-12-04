@@ -275,14 +275,14 @@ export function engineError(engine: WorkloadEngine, drafts: Drafts): string | nu
       const draft = drafts.command
       if (!draft.script.trim()) return "Enter a shell script to execute."
       if (parseWholeNumber(draft.tasks, 1, 1000) === null) return "Tasks must be a whole number between 1 and 1000."
-      return perGpuError(draft.perGpu) ?? gpuError(draft.gpu, draft.env)
+      return (draft.gpu.wholeHost ? null : perGpuError(draft.perGpu)) ?? gpuError(draft.gpu, draft.env)
     }
     case "container": {
       const draft = drafts.container
       const imageError = dockerImageError(draft.image)
       if (imageError) return imageError
       if (parseWholeNumber(draft.tasks, 1, 1000) === null) return "Tasks must be a whole number between 1 and 1000."
-      return perGpuError(draft.perGpu) ?? gpuError(draft.gpu, draft.env)
+      return (draft.gpu.wholeHost ? null : perGpuError(draft.perGpu)) ?? gpuError(draft.gpu, draft.env)
     }
     case "session": {
       const draft = drafts.session
@@ -398,8 +398,11 @@ export function perGpuError(raw: string): string | null {
 
 /** How many of this job's tasks may share one GPU (or one CPU-only host). */
 export function tasksPerGpuFor(engine: WorkloadEngine, drafts: Drafts): number {
-  const raw = engine === "command" || engine === "container" || engine === "unity" ? drafts[engine].perGpu : "1"
-  return parseWholeNumber(raw, 1, MAX_TASKS_PER_GPU) ?? 1
+  if (engine === "unity") return parseWholeNumber(drafts.unity.perGpu, 1, MAX_TASKS_PER_GPU) ?? 1
+  if (engine !== "command" && engine !== "container") return 1
+  // A whole-host task already takes every GPU, so it never shares one.
+  if (drafts[engine].gpu.wholeHost) return 1
+  return parseWholeNumber(drafts[engine].perGpu, 1, MAX_TASKS_PER_GPU) ?? 1
 }
 
 /** Builds the wire spec. Only call once `engineError` returns null. */

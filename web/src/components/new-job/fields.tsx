@@ -26,6 +26,7 @@ export function ParallelTaskFields({
   perGpu,
   maxTasks,
   disabled,
+  perGpuDisabled,
   onChange,
 }: {
   idPrefix: string
@@ -33,6 +34,8 @@ export function ParallelTaskFields({
   perGpu: string
   maxTasks: number
   disabled?: boolean
+  /** Whole-host tasks take every GPU, so they can't share one. */
+  perGpuDisabled?: boolean
   onChange: (patch: { tasks?: string; perGpu?: string }) => void
 }) {
   return (
@@ -54,7 +57,11 @@ export function ParallelTaskFields({
         label="Tasks per GPU"
         htmlFor={`${idPrefix}-per-gpu`}
         aside={`1–${MAX_TASKS_PER_GPU}`}
-        hint="Run several of these tasks side by side on one GPU. Use 2–3 for light work such as screenshots or small voice models."
+        hint={
+          perGpuDisabled
+            ? "Whole-host tasks use every GPU, so they run one at a time."
+            : "Run several of these tasks side by side on one GPU. Use 2–3 for light work such as screenshots or small voice models."
+        }
       >
         <Input
           id={`${idPrefix}-per-gpu`}
@@ -62,9 +69,9 @@ export function ParallelTaskFields({
           min={1}
           max={MAX_TASKS_PER_GPU}
           step={1}
-          value={perGpu}
-          disabled={disabled}
-          aria-invalid={parseWholeNumber(perGpu, 1, MAX_TASKS_PER_GPU) === null}
+          value={perGpuDisabled ? "1" : perGpu}
+          disabled={disabled || perGpuDisabled}
+          aria-invalid={!perGpuDisabled && parseWholeNumber(perGpu, 1, MAX_TASKS_PER_GPU) === null}
           onChange={(event) => onChange({ perGpu: event.target.value })}
         />
       </Field>

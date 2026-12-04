@@ -30,7 +30,7 @@ export function ContainerForm({ draft, patch, disabled }: DraftFormProps<Contain
           onChange={(event) => patch({ command: event.target.value })}
         />
       </Field>
-      <ParallelTaskFields idPrefix="ctr" tasks={draft.tasks} perGpu={draft.perGpu} maxTasks={1000} disabled={disabled} onChange={patch} />
+      <ParallelTaskFields idPrefix="ctr" tasks={draft.tasks} perGpu={draft.perGpu} maxTasks={1000} disabled={disabled} perGpuDisabled={draft.gpu.wholeHost} onChange={patch} />
       <div>
         <SwitchField
           id="ctr-use-gpu"
