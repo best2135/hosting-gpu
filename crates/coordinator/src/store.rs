@@ -36,6 +36,20 @@ impl Store {
         Ok(Store { pool })
     }
 
+    pub async fn improve_thread_id(&self) -> sqlx::Result<Option<String>> {
+        sqlx::query_scalar("SELECT thread_id FROM improve_thread WHERE singleton = 1")
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn insert_improve_thread(&self, thread_id: &str) -> sqlx::Result<()> {
+        sqlx::query("INSERT INTO improve_thread (singleton, thread_id) VALUES (1, ?)")
+            .bind(thread_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn insert_job(&self, entry: &RenderJob) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO jobs (id, created_at, record, inputs) VALUES (?, ?, ?, ?)")
