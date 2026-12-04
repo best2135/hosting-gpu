@@ -180,6 +180,19 @@ A device Tailscale cannot tie to a person sees a "Join the tailnet" screen with 
 dashboard. First-time visitors get a short welcome page at `/welcome` that shows the agent installer for this
 coordinator and turns green as soon as their machine connects.
 
+## Improve page
+
+Open **Improve** in the dashboard to send a prompt to the shared T3 Code thread.
+Everyone on the tailnet can see the conversation and send messages. T3 Code
+opens pull requests for changes. The project owner merges them.
+
+Register the hosting-gpu checkout as a project in the coordinator user's T3 Code
+instance. Start the coordinator with `--improve-project /path/to/hosting-gpu` if
+its working directory differs from the checkout. Use `--t3-bin` with the CLI's
+absolute path if the service cannot find `t3` on its PATH. If the project has
+no default model, pass both `--improve-provider` and `--improve-model`.
+The coordinator keeps the shared thread ID in SQLite. T3 Code keeps the history.
+
 ## Develop the dashboard
 
 ```bash

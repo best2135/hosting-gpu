@@ -20,6 +20,8 @@ import type { HostCapabilities } from "../src/gen/HostCapabilities.ts"
 import type { HostId } from "../src/gen/HostId.ts"
 import type { HostSpec } from "../src/gen/HostSpec.ts"
 import type { HostWithRecent } from "../src/gen/HostWithRecent.ts"
+import type { ImproveState } from "../src/gen/ImproveState.ts"
+import type { ImproveThread } from "../src/gen/ImproveThread.ts"
 import type { Job } from "../src/gen/Job.ts"
 import type { JobDetail } from "../src/gen/JobDetail.ts"
 import type { JobId } from "../src/gen/JobId.ts"
@@ -2063,6 +2065,20 @@ function members(): Member[] {
   return [you, ...others].sort((a, b) => b.last_seen_ms - a.last_seen_ms)
 }
 
+const improveThread: ImproveThread = {
+  thread_id: "fake-improve",
+  title: "Improve hosting-gpu",
+  link: "https://app.t3.codes/threads/fake-environment/fake-improve",
+  status: "idle",
+  messages: [
+    { role: "user", text: "[from maya@github] Can we make it easier to see which GPU hosts are taking jobs?", created_at: null },
+    { role: "assistant", text: "I opened a pull request that puts available GPU hosts first. The host list still shows every machine.", created_at: null },
+    { role: "user", text: "[from alex@github] Could the job form also show how much VRAM a host has?", created_at: null },
+    { role: "assistant", text: "The host options now show VRAM beside the GPU model. I opened a separate pull request for that change.", created_at: null },
+  ],
+}
+let improveReplies = 0
+
 const server = createServer(async (request, response) => {
   response.on("finish", () => console.log(`${request.method} ${request.url} ${response.statusCode}`))
   const url = URL.parse(request.url ?? "/", address)
@@ -2100,6 +2116,31 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())
+  if (request.method === "GET" && pathname === "/api/improve") {
+    const thread = { ...improveThread, messages: improveThread.messages.slice(-100) }
+    return json(response, 200, { available: true, thread } satisfies ImproveState)
+  }
+  if (request.method === "POST" && pathname === "/api/improve") {
+    const payload = await readJson<unknown>(request)
+    if (typeof payload !== "object" || payload === null || !("message" in payload)
+      || typeof payload.message !== "string" || !payload.message.trim()) {
+      return text(response, 400, "Enter a message.")
+    }
+    improveThread.messages.push({
+      role: "user", text: `[from ${login}] ${payload.message.trim()}`, created_at: new Date().toISOString(),
+    })
+    improveThread.status = "running"
+    improveReplies += 1
+    setTimeout(() => {
+      improveThread.messages.push({
+        role: "assistant", text: "This is a simulated reply from the fake coordinator.", created_at: new Date().toISOString(),
+      })
+      improveReplies -= 1
+      if (improveReplies === 0) improveThread.status = "idle"
+    }, 4_000)
+    response.writeHead(202).end()
+    return
+  }
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 
   // Blobs API

@@ -20,7 +20,7 @@ export class HttpError extends Error {
   }
 }
 
-async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+export async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal })
   if (!response.ok) throw new HttpError(response)
   return (await response.json()) as T
@@ -82,6 +82,15 @@ export async function setHostPaused(id: HostId, paused: boolean): Promise<void> 
 async function failure(response: Response): Promise<HttpError> {
   const body = (await response.text()).trim()
   return new HttpError(response, body || undefined)
+}
+
+export async function sendImproveMessage(message: string): Promise<void> {
+  const response = await fetch("/api/improve", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message }),
+  })
+  if (!response.ok) throw await failure(response)
 }
 
 /** Resolves once the host's agent has checked and saved the path. */
