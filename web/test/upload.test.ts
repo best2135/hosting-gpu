@@ -97,6 +97,7 @@ test("uploads blob when coordinator reports it missing, then creates the job", a
     },
     inputs: [{ rel_path: "shot01.blend", hash: result.hash, size_bytes: file.size }],
     target_hosts: ["host-a"],
+    tasks_per_gpu: 1,
   })
 })
 

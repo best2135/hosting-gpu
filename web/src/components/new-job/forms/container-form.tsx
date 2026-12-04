@@ -1,10 +1,10 @@
 import { Box } from "lucide-react"
 import { Disclosure } from "@/components/ui/collapsible"
-import { Field, FieldGrid, SwitchField } from "@/components/ui/field"
+import { Field, SwitchField } from "@/components/ui/field"
 import { Input, Textarea } from "@/components/ui/input"
 import { SectionCard } from "@/components/ui/section-card"
-import { ArgvPreview, EnvEditor, GpuConstraintsFields } from "../fields"
-import { gpuConstraintsSummary, parseWholeNumber, type ContainerDraft, type DraftFormProps } from "../model"
+import { ArgvPreview, EnvEditor, GpuConstraintsFields, ParallelTaskFields } from "../fields"
+import { gpuConstraintsSummary, type ContainerDraft, type DraftFormProps } from "../model"
 import { TASK_ENV } from "../presets"
 
 export function ContainerForm({ draft, patch, disabled }: DraftFormProps<ContainerDraft>) {
@@ -30,21 +30,7 @@ export function ContainerForm({ draft, patch, disabled }: DraftFormProps<Contain
           onChange={(event) => patch({ command: event.target.value })}
         />
       </Field>
-      <FieldGrid>
-        <Field label="Parallel tasks" htmlFor="ctr-tasks" aside="1–1000">
-          <Input
-            id="ctr-tasks"
-            type="number"
-            min={1}
-            max={1000}
-            step={1}
-            value={draft.tasks}
-            disabled={disabled}
-            aria-invalid={parseWholeNumber(draft.tasks, 1, 1000) === null}
-            onChange={(event) => patch({ tasks: event.target.value })}
-          />
-        </Field>
-      </FieldGrid>
+      <ParallelTaskFields idPrefix="ctr" tasks={draft.tasks} perGpu={draft.perGpu} maxTasks={1000} disabled={disabled} onChange={patch} />
       <div>
         <SwitchField
           id="ctr-use-gpu"

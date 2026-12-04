@@ -3,7 +3,8 @@ import { Disclosure } from "@/components/ui/collapsible"
 import { Field, FieldGrid, SwitchField } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { SectionCard } from "@/components/ui/section-card"
-import type { DraftFormProps, UnityDraft } from "../model"
+import { ParallelTaskFields } from "../fields"
+import { MAX_UNITY_TASKS, type DraftFormProps, type UnityDraft } from "../model"
 
 export function UnityForm({ draft, patch, disabled }: DraftFormProps<UnityDraft>) {
   const advanced = [
@@ -44,6 +45,20 @@ export function UnityForm({ draft, patch, disabled }: DraftFormProps<UnityDraft>
           />
         </Field>
       </FieldGrid>
+      <div className="flex flex-col gap-2">
+        <ParallelTaskFields
+          idPrefix="unity"
+          tasks={draft.tasks}
+          perGpu={draft.perGpu}
+          maxTasks={MAX_UNITY_TASKS}
+          disabled={disabled}
+          onChange={patch}
+        />
+        <p className="text-xs text-muted-foreground">
+          Each task runs the same method with <code className="font-mono">TASK_INDEX</code> and{" "}
+          <code className="font-mono">TASK_COUNT</code> set, so your script can take its share of scenes or frames.
+        </p>
+      </div>
       <Disclosure title="Advanced" summary={advanced.length > 0 ? advanced.join(" · ") : "GPU on, any Unity version"} className="border-b">
         <FieldGrid>
           <Field label="Unity version prefix" htmlFor="unity-version" optional>

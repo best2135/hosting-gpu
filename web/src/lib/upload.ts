@@ -36,6 +36,8 @@ export type SubmitJobInput = {
   spec: JobSpec
   files: readonly InputBlobCandidate[]
   targetHosts: HostId[]
+  /** How many of the job's tasks may share one GPU. Defaults to 1. */
+  tasksPerGpu?: number
 }
 
 export type SubmitJobResult = {
@@ -269,6 +271,7 @@ export async function submitJob(
     spec: input.spec,
     inputs,
     target_hosts: input.targetHosts,
+    tasks_per_gpu: input.tasksPerGpu ?? 1,
   }
 
   const job = await deps.createJob(body, signal)

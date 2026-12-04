@@ -343,11 +343,11 @@ const gpuFields = (p: GpuPresetFields) => ({
 })
 
 export function scriptFromPreset(p: ScriptPreset): ScriptDraft {
-  return { script: p.script, tasks: String(p.tasks), ...gpuFields(p) }
+  return { script: p.script, tasks: String(p.tasks), perGpu: "1", ...gpuFields(p) }
 }
 
 export function containerFromPreset(p: ContainerPreset): ContainerDraft {
-  return { image: p.image, command: p.command, tasks: String(p.tasks), useGpu: p.useGpu, ...gpuFields(p) }
+  return { image: p.image, command: p.command, tasks: String(p.tasks), perGpu: "1", useGpu: p.useGpu, ...gpuFields(p) }
 }
 
 export function sessionFromPreset(p: SessionPreset): SessionDraft {
@@ -392,11 +392,12 @@ export function initialDrafts(): Drafts {
       resHeight: "",
       video: { encode: false, fps: "24", crf: "18" },
     },
-    command: { script: SCRIPT_PRESETS[0].script, tasks: "1", env: [], gpu: { ...NO_GPU_CONSTRAINTS } },
+    command: { script: SCRIPT_PRESETS[0].script, tasks: "1", perGpu: "1", env: [], gpu: { ...NO_GPU_CONSTRAINTS } },
     container: {
       image: CONTAINER_PRESETS[0].image,
       command: CONTAINER_PRESETS[0].command,
       tasks: "1",
+      perGpu: "1",
       env: [],
       useGpu: true,
       gpu: { ...NO_GPU_CONSTRAINTS },
@@ -420,6 +421,8 @@ export function initialDrafts(): Drafts {
       version: "",
       extraArgs: "",
       noGraphics: false,
+      tasks: "1",
+      perGpu: "1",
     },
   }
 }

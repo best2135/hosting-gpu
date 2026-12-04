@@ -1,10 +1,10 @@
 import { Terminal } from "lucide-react"
 import { Disclosure } from "@/components/ui/collapsible"
-import { Field, FieldGrid } from "@/components/ui/field"
-import { Input, Textarea } from "@/components/ui/input"
+import { Field } from "@/components/ui/field"
+import { Textarea } from "@/components/ui/input"
 import { SectionCard } from "@/components/ui/section-card"
-import { EnvEditor, GpuConstraintsFields } from "../fields"
-import { gpuConstraintsSummary, parseWholeNumber, type DraftFormProps, type ScriptDraft } from "../model"
+import { EnvEditor, GpuConstraintsFields, ParallelTaskFields } from "../fields"
+import { gpuConstraintsSummary, type DraftFormProps, type ScriptDraft } from "../model"
 import { TASK_ENV } from "../presets"
 
 export function ScriptForm({ draft, patch, disabled }: DraftFormProps<ScriptDraft>) {
@@ -39,21 +39,7 @@ export function ScriptForm({ draft, patch, disabled }: DraftFormProps<ScriptDraf
           className="min-h-44"
         />
       </Field>
-      <FieldGrid>
-        <Field label="Parallel tasks" htmlFor="cmd-tasks" aside="1–1000">
-          <Input
-            id="cmd-tasks"
-            type="number"
-            min={1}
-            max={1000}
-            step={1}
-            value={draft.tasks}
-            disabled={disabled}
-            aria-invalid={parseWholeNumber(draft.tasks, 1, 1000) === null}
-            onChange={(event) => patch({ tasks: event.target.value })}
-          />
-        </Field>
-      </FieldGrid>
+      <ParallelTaskFields idPrefix="cmd" tasks={draft.tasks} perGpu={draft.perGpu} maxTasks={1000} disabled={disabled} onChange={patch} />
       <div>
         <Disclosure title="GPU constraints" summary={gpuConstraintsSummary(draft.gpu) ?? "Any host, CPU ok"}>
           <GpuConstraintsFields

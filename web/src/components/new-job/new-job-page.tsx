@@ -22,6 +22,7 @@ import { WorkloadPicker } from "./workload-picker"
 import {
   baseName,
   buildJobSpec,
+  tasksPerGpuFor,
   engineError,
   filesError,
   isBlendPath,
@@ -208,6 +209,7 @@ export function NewJobPage() {
           spec: buildJobSpec(engine, drafts),
           files,
           targetHosts: targetMode === "specific" ? effectiveSelectedHosts : [],
+          tasksPerGpu: tasksPerGpuFor(engine, drafts),
         },
         { signal: controller.signal, onProgress: setUploadProgress },
       )

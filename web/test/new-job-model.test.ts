@@ -10,6 +10,7 @@ import {
   parseWorkloadParam,
   summaryRows,
   taskCountFor,
+  tasksPerGpuFor,
   videoError,
   type Drafts,
 } from "../src/components/new-job/model.ts"
@@ -140,7 +141,7 @@ test("script, container, session, distributed specs carry GPU constraints and en
   ]
   const gpu = { minVramGb: "12", minCuda: " 12.4 ", wholeHost: true }
   const d = drafts((d) => {
-    d.command = { script: "echo hi", tasks: "3", env, gpu }
+    d.command = { script: "echo hi", tasks: "3", perGpu: "1", env, gpu }
     d.container = { ...containerFromPreset(CONTAINER_PRESETS[0]), env, gpu, command: `python3 -c "print('x y')"` }
     d.session = { ...d.session, env, gpu, command: "--model m --port 8000", port: "8000", runtime: "vllm" }
     d.distributed = { ...d.distributed, env, gpu, nodes: "4", masterPort: "29501" }
@@ -234,6 +235,7 @@ test("unreal and unity specs and validation", () => {
   assert.equal(taskCountFor("unreal", d), 12)
   assert.deepEqual(buildJobSpec("unity", d), {
     engine: "unity",
+    task_count: 1,
     project_dir: "Game",
     execute_method: "BuildScript.PerformBuild",
     build_target: "StandaloneLinux64",
@@ -245,4 +247,22 @@ test("unreal and unity specs and validation", () => {
   assert.equal(engineError("unreal", initialDrafts()), "Enter the .uproject path.")
   assert.equal(engineError("unity", drafts((d) => (d.unity.projectDir = "../x"))), "Project dir must be '.' or a safe relative path.")
   assert.equal(engineError("unity", drafts((d) => (d.unity.executeMethod = ""))), "Enter an -executeMethod (e.g. BuildScript.PerformBuild).")
+})
+
+test("unity jobs shard into tasks that can share a GPU", () => {
+  const d = drafts((d) => {
+    d.unity = { ...d.unity, executeMethod: "ScreenshotCapture.Run", tasks: "6", perGpu: "3" }
+  })
+  assert.equal(engineError("unity", d), null)
+  assert.equal(taskCountFor("unity", d), 6)
+  assert.equal(tasksPerGpuFor("unity", d), 3)
+  const spec = buildJobSpec("unity", d)
+  assert.equal(spec.engine === "unity" && spec.task_count, 6)
+  assert.deepEqual(summaryRows("unity", d).at(-1), ["Sharing", "Up to 3 tasks per GPU"])
+
+  d.unity.perGpu = "9"
+  assert.equal(engineError("unity", d), "Tasks per GPU must be 1–8.")
+  d.unity = { ...d.unity, perGpu: "1", tasks: "257" }
+  assert.equal(engineError("unity", d), "Parallel tasks must be 1–256.")
+  assert.equal(tasksPerGpuFor("blender", d), 1)
 })
