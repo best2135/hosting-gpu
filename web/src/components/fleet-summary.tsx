@@ -1,5 +1,6 @@
 import { Activity, Cpu, Layers3, Server } from "lucide-react"
 import type { ReactNode } from "react"
+import { RollingNumber } from "@/components/ui/rolling-number"
 import { surface } from "@/components/ui/section-card"
 import type { FleetStats } from "@/lib/fleet"
 import { formatBytes } from "@/lib/format"
@@ -52,7 +53,7 @@ export function FleetSummary({ stats, sessions }: { stats: FleetStats; sessions:
         label="Hosts online"
         value={
           <>
-            {stats.hostsOnline}
+            <RollingNumber value={stats.hostsOnline} />
             <span className="text-base font-medium text-muted-foreground">/{stats.hostsTotal}</span>
           </>
         }
@@ -63,7 +64,7 @@ export function FleetSummary({ stats, sessions }: { stats: FleetStats; sessions:
         label="GPUs in use"
         value={
           <>
-            {stats.gpusInUse}
+            <RollingNumber value={stats.gpusInUse} />
             <span className="text-base font-medium text-muted-foreground">/{stats.gpusOnline}</span>
           </>
         }
@@ -80,7 +81,7 @@ export function FleetSummary({ stats, sessions }: { stats: FleetStats; sessions:
       <Kpi
         icon={<Activity />}
         label="Active work"
-        value={stats.jobsRunning}
+        value={<RollingNumber value={stats.jobsRunning} />}
         detail={[
           `${batchJobs} ${batchJobs === 1 ? "job" : "jobs"}`,
           `${sessions} ${sessions === 1 ? "session" : "sessions"}`,
