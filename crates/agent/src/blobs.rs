@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -22,6 +23,8 @@ pub struct BlobStore {
     client: reqwest::Client,
     base_url: String,
     cache_dir: PathBuf,
+    /// One lock per blob being fetched, so tasks sharing a host download each blob once.
+    fetching: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl BlobStore {
@@ -35,6 +38,7 @@ impl BlobStore {
             client,
             base_url,
             cache_dir,
+            fetching: Arc::default(),
         })
     }
 
@@ -69,6 +73,34 @@ impl BlobStore {
             return Ok(target);
         }
 
+        let lock = self
+            .fetching
+            .lock()
+            .expect("blob fetch map poisoned")
+            .entry(hash.0.clone())
+            .or_default()
+            .clone();
+        let result = async {
+            let _fetching = lock.lock().await;
+            if tokio::fs::try_exists(&target)
+                .await
+                .with_context(|| format!("checking {}", target.display()))?
+            {
+                return Ok(target.clone());
+            }
+            self.download(hash, &target).await
+        }
+        .await;
+        let mut fetching = self.fetching.lock().expect("blob fetch map poisoned");
+        // Waiters clone the lock under this map lock, so two holders (map and us) means none wait.
+        if Arc::strong_count(&lock) == 2 {
+            fetching.remove(&hash.0);
+        }
+        result
+    }
+
+    async fn download(&self, hash: &BlobHash, target: &Path) -> anyhow::Result<PathBuf> {
+        let target = target.to_path_buf();
         let parent = target.parent().context("blob path has no parent")?;
         tokio::fs::create_dir_all(parent)
             .await
@@ -113,9 +145,15 @@ impl BlobStore {
             anyhow::bail!("blob {} hash mismatch: got {}", hash.0, actual);
         }
 
-        tokio::fs::rename(&tmp, &target)
-            .await
-            .with_context(|| format!("renaming {} to {}", tmp.display(), target.display()))?;
+        if let Err(err) = tokio::fs::rename(&tmp, &target).await {
+            // Another agent process may have placed the same verified blob first.
+            if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                return Err(err).with_context(|| {
+                    format!("renaming {} to {}", tmp.display(), target.display())
+                });
+            }
+            return Ok(target);
+        }
         guard.defuse();
         Ok(target)
     }
@@ -382,6 +420,27 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn concurrent_tasks_download_a_blob_once() {
+        let server = Arc::new(MockBlobs::default());
+        let data = vec![7u8; 4 * 1024 * 1024];
+        let hash = sha256(&data);
+        server.blobs.lock().await.insert(hash.0.clone(), data.clone());
+        let ws_url = start_mock_blob_server(server.clone()).await;
+        let store = BlobStore::new(&ws_url, temp_dir("concurrent")).unwrap();
+
+        let paths = futures_util::future::join_all((0..4).map(|_| {
+            let store = store.clone();
+            let hash = hash.clone();
+            async move { store.ensure_blob(&hash).await.unwrap() }
+        }))
+        .await;
+
+        assert_eq!(server.get_count.load(Ordering::SeqCst), 1);
+        assert!(paths.iter().all(|path| std::fs::read(path).unwrap() == data));
+        assert!(store.fetching.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

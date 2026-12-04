@@ -47,7 +47,8 @@ pub struct ConnId(pub u64);
 /// Messages waiting for an agent's socket. Full means the agent is not reading,
 /// and a message that does not fit is dropped.
 pub type AgentTx = mpsc::Sender<CoordinatorMessage>;
-pub const AGENT_QUEUE: usize = 8;
+/// Room for an 8-GPU host running 8 tasks per GPU.
+pub const AGENT_QUEUE: usize = 64;
 
 #[derive(Debug)]
 enum Presence {
@@ -443,6 +444,8 @@ impl Registry {
                     .retain(|_, answer| !answer.is_closed());
             }
         }
+        // Cancels that found an agent's queue full go out as soon as it drains.
+        self.flush_cancels();
         effects.events.extend(
             std::mem::take(&mut self.log_batches)
                 .into_iter()

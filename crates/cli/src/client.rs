@@ -489,6 +489,17 @@ impl CoordinatorClient {
         tasks_per_gpu: u32,
         options: WaitOptions,
     ) -> anyhow::Result<SubmitOutcome> {
+        // Reject what the coordinator would refuse before uploading a whole project.
+        anyhow::ensure!(
+            (1..=8).contains(&tasks_per_gpu),
+            "tasks_per_gpu must be between 1 and 8"
+        );
+        if let JobSpec::Unity { task_count, .. } = &spec {
+            anyhow::ensure!(
+                (1..=256).contains(task_count),
+                "task_count must be between 1 and 256"
+            );
+        }
         let inputs = self.upload_inputs(input_paths).await?;
         let job = self
             .create_job(&CreateJob {

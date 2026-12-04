@@ -86,8 +86,9 @@ synthesize = KPipeline(lang_code="a", device="cuda")
 for number in range(index, len(lines), count):
     text = lines[number].strip()
     if text:
-        segments = [audio.cpu().numpy() for _, _, audio in synthesize(text, voice="af_heart")]
-        sf.write(f"/outputs/line-{number + 1:06d}.wav", np.concatenate(segments), 24000)
+        segments = [audio.cpu().numpy() for _, _, audio in synthesize(text, voice="af_heart") if audio is not None]
+        if segments:  # punctuation-only lines produce no audio
+            sf.write(f"/outputs/line-{number + 1:06d}.wav", np.concatenate(segments), 24000)
 ```
 
 Call `run_container` with the image, `inputs: ["lines.txt", "voice_clips.py"]`, `command: ["python", "/work/voice_clips.py"]`, `use_gpu: true`, `tasks: 8`, and `tasks_per_gpu: 2`. The line number keeps artifact names unique across shards. For Whisper, upload a manifest of audio paths together with the audio. Use the same shard loop with a Whisper image, and write each transcript to its own file in `/outputs`. A [faster-whisper](https://github.com/SYSTRAN/faster-whisper#model-download) image can fetch its model through the same Hugging Face cache.

@@ -29,7 +29,8 @@ public static class ScreenshotCapture
                 throw new InvalidOperationException("Screenshots require a graphics device.");
 
             string[] scenes = EditorBuildSettings.scenes
-                .Where(scene => scene.enabled)
+                // Build settings keep deleted or moved scenes as stale entries.
+                .Where(scene => scene.enabled && !string.IsNullOrWhiteSpace(scene.path) && File.Exists(scene.path))
                 .Select(scene => scene.path)
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
