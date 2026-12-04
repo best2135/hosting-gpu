@@ -144,8 +144,9 @@ impl Improve {
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
+            // Without stderr, stdout may hold a whole stack trace; its first line names the error.
             let detail = if stderr.trim().is_empty() {
-                stdout.trim()
+                stdout.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("")
             } else {
                 stderr.trim()
             };
@@ -182,9 +183,10 @@ impl Improve {
     async fn read(&self, available: Option<bool>) -> StateResult {
         let mut command = self.command();
         let Some(id) = self.store.improve_thread_id().await.map_err(internal)? else {
+            // Only a working CLI is remembered, so installing t3 later takes effect without a restart.
             let available = match available {
-                Some(available) => available,
-                None => {
+                Some(true) => true,
+                _ => {
                     command.arg("--version");
                     Self::cli(command, None, CLI_TIMEOUT).await?;
                     true
@@ -245,53 +247,64 @@ impl Improve {
     }
 
     async fn send(&self, message: String) -> Result<(), ApiError> {
-        let mut command = self.command();
-        let mut created = self.creating.lock().await;
-        let id = match created.as_deref() {
-            Some(id) => {
-                self.store
-                    .insert_improve_thread(id)
-                    .await
-                    .map_err(internal)?;
-                created.take()
-            }
-            None => self.store.improve_thread_id().await.map_err(internal)?,
-        };
-        if let Some(id) = id {
+        // A thread deleted in T3 is replaced, and the message goes to the new one.
+        for _ in 0..2 {
+            let mut created = self.creating.lock().await;
+            let Some(id) = self.thread_id(&mut created).await? else {
+                return self.start(&mut created, &message).await;
+            };
             drop(created);
+            let mut command = self.command();
             command.args(["thread", "send", "--json", &id, "-"]);
-            if let Err(error) = Self::cli(command, Some(&message), CLI_TIMEOUT).await {
-                self.clear_stale_thread(&id, &error).await?;
-                return Err(error.into());
+            match Self::cli(command, Some(&message), CLI_TIMEOUT).await {
+                Ok(_) => return Ok(()),
+                Err(error) if self.clear_stale_thread(&id, &error).await? => {}
+                Err(error) => return Err(error.into()),
             }
-        } else {
-            let branch = format!("improve/shared-{}", uuid::Uuid::new_v4());
-            command.args([
-                "thread",
-                "start",
-                "--json",
-                "--title",
-                TITLE,
-                "--worktree",
-                "origin/main",
-                "--branch",
-                &branch,
-            ]);
-            if let Some((provider, model)) = &self.model {
-                command.args(["--provider", provider, "--model", model]);
-            }
-            command.arg(&self.project).arg("-");
-            let first = format!("{PREAMBLE}\n\n{message}");
-            let output = Self::cli(command, Some(&first), START_TIMEOUT).await?;
-            let Started { thread_id } = parse_json(&output).map_err(bad_gateway)?;
-            // Retain the ID if SQLite rejects the write so a retry cannot start a second thread.
-            *created = Some(thread_id.clone());
+        }
+        Err(bad_gateway("the T3 thread disappeared twice; try again"))
+    }
+
+    /// The shared thread's ID, saving one a previous start could not store.
+    async fn thread_id(&self, created: &mut Option<String>) -> Result<Option<String>, ApiError> {
+        if let Some(id) = created.as_deref() {
             self.store
-                .insert_improve_thread(&thread_id)
+                .insert_improve_thread(id)
                 .await
                 .map_err(internal)?;
-            *created = None;
+            return Ok(created.take());
         }
+        self.store.improve_thread_id().await.map_err(internal)
+    }
+
+    async fn start(&self, created: &mut Option<String>, message: &str) -> Result<(), ApiError> {
+        let mut command = self.command();
+        let branch = format!("improve/shared-{}", uuid::Uuid::new_v4());
+        command.args([
+            "thread",
+            "start",
+            "--json",
+            "--title",
+            TITLE,
+            "--worktree",
+            "origin/main",
+            "--branch",
+            &branch,
+        ]);
+        if let Some((provider, model)) = &self.model {
+            command.args(["--provider", provider, "--model", model]);
+        }
+        command.arg(&self.project).arg("-");
+        let first = format!("{PREAMBLE}\n\n{message}");
+        let output = Self::cli(command, Some(&first), START_TIMEOUT).await?;
+        let Started { thread_id } = parse_json(&output).map_err(bad_gateway)?;
+        // Retain the ID if SQLite rejects the write so a retry cannot start a second thread.
+        *created = Some(thread_id.clone());
+        self.store
+            .insert_improve_thread(&thread_id)
+            .await
+            .map_err(internal)?;
+        *created = None;
         Ok(())
     }
 }
@@ -538,20 +551,18 @@ esac
                 .insert_improve_thread(MISSING_ID)
                 .await
                 .unwrap();
-            if command == "show" {
+            // A stale poll clears the thread, and the next message starts a new one.
+            // A stale send starts the new thread itself, with the same message.
+            let message = if command == "show" {
                 let state = improve.state().await.unwrap();
                 assert!(state.available);
                 assert!(state.thread.is_none());
+                assert!(improve.store.improve_thread_id().await.unwrap().is_none());
+                "hello replacement"
             } else {
-                let (status, message) = improve.submit("first attempt".into()).await.unwrap_err();
-                assert_eq!(status, StatusCode::BAD_GATEWAY);
-                assert_eq!(
-                    message,
-                    format!("T3 CLI: Thread {MISSING_ID} was not found.")
-                );
-            }
-            assert!(improve.store.improve_thread_id().await.unwrap().is_none());
-            improve.submit("hello replacement".into()).await.unwrap();
+                "first attempt"
+            };
+            improve.submit(message.into()).await.unwrap();
             assert_eq!(
                 improve.store.improve_thread_id().await.unwrap().as_deref(),
                 Some("replacement"),
@@ -559,7 +570,7 @@ esac
             assert!(
                 std::fs::read_to_string(bin.with_extension("first"))
                     .unwrap()
-                    .ends_with("\n\nhello replacement"),
+                    .ends_with(&format!("\n\n{message}")),
             );
         }
     }
@@ -604,23 +615,26 @@ esac
     }
 
     #[tokio::test]
-    async fn unavailable_wrapper_is_checked_once() {
+    async fn unavailable_cli_is_rechecked_until_it_is_installed() {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_cli(
             dir.path(),
             r#"
 test "$1" = '--version'
 echo version >> "$0.calls"
-exit 127
+test -e "$0.installed" || exit 127
 "#,
         );
         let improve = test_improve(bin.clone()).await;
         assert!(!improve.state().await.unwrap().available);
+        std::fs::write(bin.with_extension("installed"), "").unwrap();
         tokio::time::sleep(CACHE_TTL).await;
-        assert!(!improve.state().await.unwrap().available);
+        assert!(improve.state().await.unwrap().available);
+        tokio::time::sleep(CACHE_TTL).await;
+        assert!(improve.state().await.unwrap().available);
         assert_eq!(
             std::fs::read_to_string(bin.with_extension("calls")).unwrap(),
-            "version\n",
+            "version\nversion\n",
         );
     }
 

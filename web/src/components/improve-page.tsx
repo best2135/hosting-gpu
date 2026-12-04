@@ -90,6 +90,8 @@ export function ImprovePage() {
   const log = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const lastThreadId = useRef<string | undefined>(undefined)
+  // T3 may still report idle right after a send, so keep polling fast for a while.
+  const fastUntil = useRef(0)
   const thread = state?.thread
   const status = posting ? "Working" : threadStatus(thread?.status)
   const busy = status === "Working"
@@ -113,7 +115,7 @@ export function ImprovePage() {
           setPending((current) => current.filter(({ message, occurrence }) => countPrompt(messages, message.text) < occurrence))
         }
         lastThreadId.current = nextThreadId
-        if (threadStatus(next.thread?.status) === "Working") delay = 3_000
+        if (threadStatus(next.thread?.status) === "Working" || Date.now() < fastUntil.current) delay = 3_000
       } catch (error) {
         if (controller.signal.aborted) return
         setLoadError(error instanceof Error ? error.message : String(error))
@@ -151,6 +153,7 @@ export function ImprovePage() {
     setPosting(true)
     try {
       await sendImproveMessage(text)
+      fastUntil.current = Date.now() + 30_000
     } catch (error) {
       setPending((current) => current.filter((item) => item !== entry))
       setDraft(text)
