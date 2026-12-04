@@ -1,0 +1,244 @@
+package dev.hostinggpu.app
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.io.IOException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+
+@Composable
+fun JobsScreen(api: Api, contentPadding: PaddingValues, onOpen: (String) -> Unit) {
+    val jobs = rememberPolled(api) { api.jobs() }
+    JobsContent(jobs.data, jobs.error, jobs.refreshing, jobs::refresh, contentPadding, System.currentTimeMillis(), onOpen)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun JobsContent(
+    jobs: List<Job>?,
+    error: String?,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    contentPadding: PaddingValues,
+    now: Long,
+    onOpen: (String) -> Unit,
+) {
+    PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(contentPadding)) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item { ScreenTitle("Jobs", "Renders, scripts and sessions from the last week") }
+            if (error != null) item { ErrorNote("Couldn't load jobs. $error") }
+            when {
+                jobs == null -> if (error == null) item { Muted("Loading jobs…") }
+                jobs.isEmpty() -> item { Muted("No jobs yet.") }
+                else -> items(jobs.sortedByDescending { it.createdAt }, key = { it.id }) { job ->
+                    JobRow(job, now) { onOpen(job.id) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JobRow(job: Job, now: Long, onClick: () -> Unit) {
+    val progress = jobProgress(job)
+    FarmCard(onClick = onClick) {
+        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(job.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Muted("${job.submitter} · ${formatAgo(job.createdAt, now)}")
+            }
+            JobStatusPill(job.status)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            EngineBadge(job.spec.engine)
+            Bar(progress.pct / 100f, jobProgressColor(job.status), Modifier.weight(1f))
+            Text(progress.shortLabel, fontSize = 12.sp, color = farmColors.mutedForeground)
+        }
+    }
+}
+
+data class JobView(val detail: JobDetail, val hostnames: Map<String, String>)
+
+@Composable
+fun JobDetailScreen(api: Api, id: String, contentPadding: PaddingValues, onBack: () -> Unit) {
+    val view = rememberPolled(api to id) {
+        coroutineScope {
+            val hosts = async { api.hosts() }
+            val detail = async { api.job(id) }
+            JobView(detail.await(), hosts.await().associate { it.host.id to it.host.spec.hostname })
+        }
+    }
+    val scope = rememberCoroutineScope()
+    var cancelling by remember { mutableStateOf(false) }
+    var cancelError by remember { mutableStateOf<String?>(null) }
+    val active = view.data?.detail?.job?.status?.active != false
+    JobDetailContent(
+        view.data,
+        view.error ?: cancelError?.takeIf { active },
+        view.refreshing,
+        onRefresh = {
+            cancelError = null
+            view.refresh()
+        },
+        contentPadding,
+        System.currentTimeMillis(),
+        onBack,
+        cancelling,
+        onCancel = cancel@{
+            if (cancelling) return@cancel
+            cancelling = true
+            cancelError = null
+            scope.launch {
+                try {
+                    api.cancelJob(id)
+                } catch (failure: IOException) {
+                    cancelError = failure.message ?: failure.toString()
+                } finally {
+                    cancelling = false
+                    view.refresh()
+                }
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun JobDetailContent(
+    view: JobView?,
+    error: String?,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    contentPadding: PaddingValues,
+    now: Long,
+    onBack: () -> Unit,
+    cancelling: Boolean,
+    onCancel: () -> Unit,
+) {
+    var confirming by remember { mutableStateOf(false) }
+    PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(contentPadding)) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onBack) {
+                        Icon(painterResource(R.drawable.ic_arrow_left), "Back to jobs")
+                    }
+                    Text(
+                        view?.detail?.job?.name ?: "Job",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (error != null) item { ErrorNote(error) }
+            if (view == null) {
+                if (error == null) item { Muted("Loading job…") }
+                return@LazyColumn
+            }
+            val (job, tasks) = view.detail
+            item { JobSummary(job, tasks, now, cancelling) { confirming = true } }
+            item { Text("Tasks", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp)) }
+            items(tasks.sortedBy { it.index }, key = { it.id }) { TaskRow(it, view.hostnames) }
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Cancel this job?") },
+            text = { Text("Running tasks stop and queued tasks never start.") },
+            confirmButton = {
+                TextButton({ confirming = false; onCancel() }) { Text("Cancel job", color = farmColors.failed) }
+            },
+            dismissButton = { TextButton({ confirming = false }) { Text("Keep running") } },
+        )
+    }
+}
+
+@Composable
+private fun JobSummary(job: Job, tasks: List<Task>, now: Long, cancelling: Boolean, onCancel: () -> Unit) {
+    val progress = jobProgress(job, tasks)
+    FarmCard {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            EngineBadge(job.spec.engine)
+            JobStatusPill(job.status)
+        }
+        Muted("Submitted by ${job.submitter} · ${formatAgo(job.createdAt, now)}")
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Muted("Progress", Modifier.weight(1f))
+                Text("${progress.label} · ${progress.pct}%", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+            Bar(progress.pct / 100f, jobProgressColor(job.status))
+        }
+        job.error?.let { ErrorNote(it) }
+        if (job.status.active) {
+            OutlinedButton(
+                onCancel,
+                Modifier.fillMaxWidth(),
+                enabled = !cancelling,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = farmColors.failed),
+                border = BorderStroke(1.dp, farmColors.failed.copy(alpha = if (cancelling) 0.2f else 0.4f)),
+            ) { Text(if (cancelling) "Cancelling…" else "Cancel job") }
+        }
+    }
+}
+
+@Composable
+private fun TaskRow(task: Task, hostnames: Map<String, String>) {
+    FarmCard {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Task ${task.index + 1}", style = MaterialTheme.typography.titleSmall)
+                val attempt = if (task.attempt > 1) " · attempt ${task.attempt}" else ""
+                Muted((task.host?.let { hostnames[it] ?: it.take(8) } ?: "Unassigned") + attempt)
+            }
+            TaskStatusPill(task.status)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Bar(taskProgressPct(task) / 100f, taskProgressColor(task.status), Modifier.weight(1f))
+            Text(taskProgressText(task), fontSize = 12.sp, color = farmColors.mutedForeground)
+        }
+        task.error?.let { ErrorNote(it) }
+    }
+}

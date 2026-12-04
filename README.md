@@ -193,6 +193,32 @@ absolute path if the service cannot find `t3` on its PATH. If the project has
 no default model, pass both `--improve-provider` and `--improve-model`.
 The coordinator keeps the shared thread ID in SQLite. T3 Code keeps the history.
 
+## Android app
+
+`android/` holds a small Kotlin app with the dashboard's Hosts, Jobs and Improve
+screens. Install the Tailscale app on the phone and join the tailnet; the
+coordinator identifies you by tailnet IP, so there is no login. On first launch,
+enter the coordinator URL, such as `http://omarchy.tailb93eae.ts.net:7420`.
+
+Every pull request that touches `android/` builds a debug APK. Download the
+`hosting-gpu-debug` artifact from the **android** workflow run and open it on the
+phone to install. To build it yourself, you need JDK 21 and the Android SDK
+(platform 37.2, build-tools 37):
+
+```bash
+cd android
+echo "sdk.dir=$HOME/Android/Sdk" > local.properties
+./gradlew assembleDebug testDebugUnitTest
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+`./gradlew recordRoborazziDebug` renders each screen in light and dark to
+`android/app/screenshots/`. The unit tests decode coordinator responses saved
+in `android/app/src/test/resources/fixtures/`. To refresh them, run the fake
+coordinator (`cd web && pnpm fake --port 7492`) and then
+`node android/scripts/capture-fixtures.ts`. The script also records the fleet
+stats and job progress the web computes, which the tests compare against.
+
 ## Develop the dashboard
 
 ```bash
