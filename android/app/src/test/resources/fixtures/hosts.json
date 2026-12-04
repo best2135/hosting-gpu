@@ -1,0 +1,1296 @@
+[
+  {
+    "host": {
+      "id": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+      "owner": "dhruv@github",
+      "status": "busy",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Ubuntu 24.04.2 LTS",
+        "kernel": "6.8.0-57-generic",
+        "hostname": "atlas",
+        "cpu": {
+          "model": "AMD Ryzen 9 7950X",
+          "physical_cores": 16,
+          "threads": 32,
+          "max_mhz": 5700
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 1099511627776
+          },
+          {
+            "mount": "/renders",
+            "total_bytes": 4398046511104
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.5.1",
+            "path": "/opt/blender-4.5.1/blender",
+            "source": "detected"
+          },
+          {
+            "engine": "unreal",
+            "version": "5.5.4",
+            "path": "/opt/UnrealEngine/Engine/Binaries/Linux/UnrealEditor",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": true,
+          "ffmpeg": true,
+          "python": "3.12.3",
+          "tailscale_ip": "100.64.0.11"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 137438953472,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 4090",
+            "vendor": "nvidia",
+            "vram_bytes": 25769803776,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 450,
+            "index": 0,
+            "uuid": "9711a2df-de8c-4eef-9c56-5e267ca32e10"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 82,
+            "vram_used_bytes": 19441523482,
+            "temp_c": 80,
+            "power_w": 370,
+            "sm_clock_mhz": 2179,
+            "mem_clock_mhz": 1952,
+            "fan_pct": 69
+          }
+        ],
+        "cpu_util_pct": 64,
+        "ram_used_bytes": 96992586145,
+        "disk_free_bytes": 1731502833781,
+        "net_rx_bytes_per_s": 12346634,
+        "net_tx_bytes_per_s": 2408724
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 81,
+            "vram_used_bytes": 19312305806,
+            "temp_c": 79.7,
+            "power_w": 367,
+            "sm_clock_mhz": 2165,
+            "mem_clock_mhz": 1941,
+            "fan_pct": 69
+          }
+        ],
+        "cpu_util_pct": 63,
+        "ram_used_bytes": 94984937714,
+        "disk_free_bytes": 1731500254471,
+        "net_rx_bytes_per_s": 10082224,
+        "net_tx_bytes_per_s": 4142561
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 81,
+            "vram_used_bytes": 19256158794,
+            "temp_c": 79.4,
+            "power_w": 366,
+            "sm_clock_mhz": 2160,
+            "mem_clock_mhz": 1936,
+            "fan_pct": 68
+          }
+        ],
+        "cpu_util_pct": 65,
+        "ram_used_bytes": 94283362928,
+        "disk_free_bytes": 1731499286082,
+        "net_rx_bytes_per_s": 73810,
+        "net_tx_bytes_per_s": 4849195
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "82c6023f-61e5-4a87-a8bc-65e426c74922",
+      "owner": "maya@github",
+      "status": "busy",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Windows 11 Pro 24H2",
+        "kernel": "10.0.26100",
+        "hostname": "ember",
+        "cpu": {
+          "model": "Intel Core i7-14700K",
+          "physical_cores": 20,
+          "threads": 28,
+          "max_mhz": 5600
+        },
+        "disks": [
+          {
+            "mount": "C:/",
+            "total_bytes": 1099511627776
+          },
+          {
+            "mount": "D:/",
+            "total_bytes": 2199023255552
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.3.2",
+            "path": "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe",
+            "source": "detected"
+          },
+          {
+            "engine": "unreal",
+            "version": "5.4.4",
+            "path": "C:/Program Files/Epic Games/UE_5.4/Engine/Binaries/Win64/UnrealEditor.exe",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": false,
+          "docker_gpu": false,
+          "ffmpeg": true,
+          "python": "3.11.9",
+          "tailscale_ip": "100.64.0.12"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 68719476736,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 4080 SUPER",
+            "vendor": "nvidia",
+            "vram_bytes": 17179869184,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 320,
+            "index": 0,
+            "uuid": "92c6023f-61e5-4a87-a8bc-65e426c74920"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 87,
+            "vram_used_bytes": 13786568123,
+            "temp_c": 78.4,
+            "power_w": 280,
+            "sm_clock_mhz": 2309,
+            "mem_clock_mhz": 2060,
+            "fan_pct": 67
+          }
+        ],
+        "cpu_util_pct": 72,
+        "ram_used_bytes": 50892953424,
+        "disk_free_bytes": 1154284300057,
+        "net_rx_bytes_per_s": 230842,
+        "net_tx_bytes_per_s": 4255217
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 86,
+            "vram_used_bytes": 13566243348,
+            "temp_c": 78.4,
+            "power_w": 275,
+            "sm_clock_mhz": 2274,
+            "mem_clock_mhz": 2031,
+            "fan_pct": 67
+          }
+        ],
+        "cpu_util_pct": 69,
+        "ram_used_bytes": 50576816085,
+        "disk_free_bytes": 1154282099160,
+        "net_rx_bytes_per_s": 18283978,
+        "net_tx_bytes_per_s": 4576319
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 85,
+            "vram_used_bytes": 13460788510,
+            "temp_c": 78.4,
+            "power_w": 273,
+            "sm_clock_mhz": 2258,
+            "mem_clock_mhz": 2017,
+            "fan_pct": 67
+          }
+        ],
+        "cpu_util_pct": 71,
+        "ram_used_bytes": 50614649333,
+        "disk_free_bytes": 1154278985148,
+        "net_rx_bytes_per_s": 17691628,
+        "net_tx_bytes_per_s": 5554937
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "18f745c8-9901-44c0-bae0-476103a86933",
+      "owner": "dhruv@github",
+      "status": "busy",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Ubuntu 24.04.2 LTS",
+        "kernel": "6.8.0-57-generic",
+        "hostname": "twin-peaks",
+        "cpu": {
+          "model": "AMD Threadripper PRO 5975WX",
+          "physical_cores": 32,
+          "threads": 64,
+          "max_mhz": 4500
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 549755813888
+          },
+          {
+            "mount": "/renders",
+            "total_bytes": 8796093022208
+          }
+        ],
+        "engines": [
+          {
+            "engine": "unreal",
+            "version": "5.6",
+            "path": "/srv/UnrealEngine-5.6/Engine/Binaries/Linux/UnrealEditor-Cmd",
+            "source": "flag"
+          },
+          {
+            "engine": "blender",
+            "version": "4.5.1",
+            "path": "/opt/blender-4.5.1/blender",
+            "source": "detected"
+          },
+          {
+            "engine": "unreal",
+            "version": "5.5.4",
+            "path": "/opt/UnrealEngine/Engine/Binaries/Linux/UnrealEditor",
+            "source": "detected"
+          },
+          {
+            "engine": "unity",
+            "version": "6000.0.42f1",
+            "path": "/opt/Unity/Hub/Editor/6000.0.42f1/Editor/Unity",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": true,
+          "ffmpeg": true,
+          "python": "3.12.3",
+          "tailscale_ip": "100.64.0.13"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 274877906944,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 3090",
+            "vendor": "nvidia",
+            "vram_bytes": 25769803776,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 350,
+            "index": 0,
+            "uuid": "98f745c8-9901-44c0-bae0-476103a86930"
+          },
+          {
+            "name": "NVIDIA GeForce RTX 3090",
+            "vendor": "nvidia",
+            "vram_bytes": 25769803776,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 350,
+            "index": 1,
+            "uuid": "98f745c8-9901-44c0-bae0-476103a86931"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 100,
+            "vram_used_bytes": 23450521436,
+            "temp_c": 81,
+            "power_w": 347,
+            "sm_clock_mhz": 2600,
+            "mem_clock_mhz": 2300,
+            "fan_pct": 71
+          },
+          {
+            "index": 1,
+            "util_pct": 100,
+            "vram_used_bytes": 23450521436,
+            "temp_c": 80.6,
+            "power_w": 347,
+            "sm_clock_mhz": 2600,
+            "mem_clock_mhz": 2300,
+            "fan_pct": 70
+          }
+        ],
+        "cpu_util_pct": 80,
+        "ram_used_bytes": 221694306268,
+        "disk_free_bytes": 3597935798127,
+        "net_rx_bytes_per_s": 15756801,
+        "net_tx_bytes_per_s": 7177016
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 94,
+            "vram_used_bytes": 22077486104,
+            "temp_c": 81.1,
+            "power_w": 326,
+            "sm_clock_mhz": 2456,
+            "mem_clock_mhz": 2181,
+            "fan_pct": 71
+          },
+          {
+            "index": 1,
+            "util_pct": 97,
+            "vram_used_bytes": 22786049146,
+            "temp_c": 80.8,
+            "power_w": 337,
+            "sm_clock_mhz": 2530,
+            "mem_clock_mhz": 2242,
+            "fan_pct": 71
+          }
+        ],
+        "cpu_util_pct": 78,
+        "ram_used_bytes": 224342802105,
+        "disk_free_bytes": 3597934001798,
+        "net_rx_bytes_per_s": 4074587,
+        "net_tx_bytes_per_s": 1766972
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 95,
+            "vram_used_bytes": 22429637819,
+            "temp_c": 81.2,
+            "power_w": 331,
+            "sm_clock_mhz": 2493,
+            "mem_clock_mhz": 2211,
+            "fan_pct": 71
+          },
+          {
+            "index": 1,
+            "util_pct": 91,
+            "vram_used_bytes": 21472696789,
+            "temp_c": 80.8,
+            "power_w": 317,
+            "sm_clock_mhz": 2392,
+            "mem_clock_mhz": 2128,
+            "fan_pct": 71
+          }
+        ],
+        "cpu_util_pct": 74,
+        "ram_used_bytes": 219477725835,
+        "disk_free_bytes": 3597932525416,
+        "net_rx_bytes_per_s": 5302305,
+        "net_tx_bytes_per_s": 7572356
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "981cd889-1a10-4e99-9424-b99eb151d244",
+      "owner": "alex@github",
+      "status": "idle",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "macOS Sequoia 15.4",
+        "kernel": "Darwin 24.4.0",
+        "hostname": "juniper",
+        "cpu": {
+          "model": "Apple M3 Max",
+          "physical_cores": 16,
+          "threads": 16,
+          "max_mhz": 4050
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 2199023255552
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.4.3",
+            "path": "/Applications/Blender.app/Contents/MacOS/Blender",
+            "source": "detected"
+          },
+          {
+            "engine": "unity",
+            "version": "6000.0.40f1",
+            "path": "/Applications/Unity/Hub/Editor/6000.0.40f1/Unity.app/Contents/MacOS/Unity",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": false,
+          "ffmpeg": true,
+          "python": "3.12.4",
+          "tailscale_ip": "100.64.0.14"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 68719476736,
+        "gpus": [
+          {
+            "name": "Apple M3 Max (40-core GPU)",
+            "vendor": "apple",
+            "vram_bytes": 68719476736,
+            "driver_version": "Metal 3",
+            "cuda_version": null,
+            "power_limit_w": null,
+            "index": 0,
+            "uuid": "981cd889-1a10-4e99-9424-b99eb151d240"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 46,
+            "vram_used_bytes": 31186748859,
+            "temp_c": 72.1,
+            "power_w": null,
+            "sm_clock_mhz": 1366,
+            "mem_clock_mhz": 1280,
+            "fan_pct": null
+          }
+        ],
+        "cpu_util_pct": 39,
+        "ram_used_bytes": 31264824612,
+        "disk_free_bytes": 923419702649,
+        "net_rx_bytes_per_s": 9778867,
+        "net_tx_bytes_per_s": 3011520
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 40,
+            "vram_used_bytes": 27525570985,
+            "temp_c": 70.8,
+            "power_w": null,
+            "sm_clock_mhz": 1221,
+            "mem_clock_mhz": 1161,
+            "fan_pct": null
+          }
+        ],
+        "cpu_util_pct": 38,
+        "ram_used_bytes": 29406446226,
+        "disk_free_bytes": 923418876297,
+        "net_rx_bytes_per_s": 3880929,
+        "net_tx_bytes_per_s": 2448803
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 33,
+            "vram_used_bytes": 23175755866,
+            "temp_c": 69.3,
+            "power_w": null,
+            "sm_clock_mhz": 1050,
+            "mem_clock_mhz": 1020,
+            "fan_pct": null
+          }
+        ],
+        "cpu_util_pct": 33,
+        "ram_used_bytes": 26506624542,
+        "disk_free_bytes": 923418536669,
+        "net_rx_bytes_per_s": 4787751,
+        "net_tx_bytes_per_s": 294764
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "e35ee021-3674-4d23-9fb4-da7c46742a55",
+      "owner": "nina@github",
+      "status": "idle",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Fedora Linux 42",
+        "kernel": "6.14.5-300.fc42.x86_64",
+        "hostname": "redwood",
+        "cpu": {
+          "model": "AMD Ryzen 9 7900X",
+          "physical_cores": 12,
+          "threads": 24,
+          "max_mhz": 5600
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 2199023255552
+          },
+          {
+            "mount": "/scratch",
+            "total_bytes": 2199023255552
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.5.1",
+            "path": "/opt/blender-4.5.1/blender",
+            "source": "detected"
+          },
+          {
+            "engine": "unity",
+            "version": "6000.0.42f1",
+            "path": "/opt/Unity/Hub/Editor/6000.0.42f1/Editor/Unity",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": false,
+          "ffmpeg": true,
+          "python": "3.13.1",
+          "tailscale_ip": "100.64.0.15"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 68719476736,
+        "gpus": [
+          {
+            "name": "AMD Radeon RX 7900 XTX",
+            "vendor": "amd",
+            "vram_bytes": 25769803776,
+            "driver_version": "Mesa 25.0.3",
+            "cuda_version": null,
+            "power_limit_w": 355,
+            "index": 0,
+            "uuid": "935ee021-3674-4d23-9fb4-da7c46742a50"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 94,
+            "vram_used_bytes": 22034119951,
+            "temp_c": 80.3,
+            "power_w": 330,
+            "sm_clock_mhz": 2451,
+            "mem_clock_mhz": 2177,
+            "fan_pct": 70
+          }
+        ],
+        "cpu_util_pct": 76,
+        "ram_used_bytes": 53579875675,
+        "disk_free_bytes": 2000880307609,
+        "net_rx_bytes_per_s": 6499809,
+        "net_tx_bytes_per_s": 6595498
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 97,
+            "vram_used_bytes": 22833144881,
+            "temp_c": 80.6,
+            "power_w": 342,
+            "sm_clock_mhz": 2535,
+            "mem_clock_mhz": 2246,
+            "fan_pct": 70
+          }
+        ],
+        "cpu_util_pct": 74,
+        "ram_used_bytes": 54377442829,
+        "disk_free_bytes": 2000879279300,
+        "net_rx_bytes_per_s": 20500746,
+        "net_tx_bytes_per_s": 752199
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 94,
+            "vram_used_bytes": 22054929752,
+            "temp_c": 80.7,
+            "power_w": 331,
+            "sm_clock_mhz": 2453,
+            "mem_clock_mhz": 2179,
+            "fan_pct": 70
+          }
+        ],
+        "cpu_util_pct": 74,
+        "ram_used_bytes": 54288361643,
+        "disk_free_bytes": 2000877420666,
+        "net_rx_bytes_per_s": 2026259,
+        "net_tx_bytes_per_s": 5103427
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "3dab9184-ac6e-4644-8fb4-20c14545c566",
+      "owner": "dhruv@github",
+      "status": "paused",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Ubuntu 24.04.2 LTS",
+        "kernel": "6.8.0-57-generic",
+        "hostname": "sparrow",
+        "cpu": {
+          "model": "AMD Ryzen 5 5600X",
+          "physical_cores": 6,
+          "threads": 12,
+          "max_mhz": 4600
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 549755813888
+          },
+          {
+            "mount": "/renders",
+            "total_bytes": 1099511627776
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.5.1",
+            "path": "/opt/blender-4.5.1/blender",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": true,
+          "ffmpeg": false,
+          "python": "3.12.3",
+          "tailscale_ip": "100.64.0.16"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 34359738368,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 3060",
+            "vendor": "nvidia",
+            "vram_bytes": 12884901888,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 170,
+            "index": 0,
+            "uuid": "9dab9184-ac6e-4644-8fb4-20c14545c560"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 0,
+            "vram_used_bytes": 773094113,
+            "temp_c": 38.6,
+            "power_w": 12,
+            "sm_clock_mhz": 300,
+            "mem_clock_mhz": 400,
+            "fan_pct": 1
+          }
+        ],
+        "cpu_util_pct": 9,
+        "ram_used_bytes": 5836964327,
+        "disk_free_bytes": 808129792140,
+        "net_rx_bytes_per_s": 10000,
+        "net_tx_bytes_per_s": 4000
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 6,
+            "vram_used_bytes": 1427228402,
+            "temp_c": 38.7,
+            "power_w": 21,
+            "sm_clock_mhz": 437,
+            "mem_clock_mhz": 513,
+            "fan_pct": 1
+          }
+        ],
+        "cpu_util_pct": 15,
+        "ram_used_bytes": 7596693609,
+        "disk_free_bytes": 808129781918,
+        "net_rx_bytes_per_s": 923418,
+        "net_tx_bytes_per_s": 273104
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 8,
+            "vram_used_bytes": 1659671510,
+            "temp_c": 38.9,
+            "power_w": 25,
+            "sm_clock_mhz": 486,
+            "mem_clock_mhz": 554,
+            "fan_pct": 1
+          }
+        ],
+        "cpu_util_pct": 16,
+        "ram_used_bytes": 8544351302,
+        "disk_free_bytes": 808129534626,
+        "net_rx_bytes_per_s": 10067,
+        "net_tx_bytes_per_s": 200454
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "c22c3fd5-ccf2-4ab3-9efc-fbeda44ae777",
+      "owner": "dhruv@github",
+      "status": "idle",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Windows 11 Pro 24H2",
+        "kernel": "10.0.26100",
+        "hostname": "kestrel",
+        "cpu": {
+          "model": "Intel Core i9-10900K",
+          "physical_cores": 10,
+          "threads": 20,
+          "max_mhz": 5300
+        },
+        "disks": [
+          {
+            "mount": "C:/",
+            "total_bytes": 1099511627776
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.5.3",
+            "path": "D:/Tools/Blender 4.5/blender.exe",
+            "source": "custom"
+          },
+          {
+            "engine": "blender",
+            "version": "4.3.2",
+            "path": "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe",
+            "source": "detected"
+          },
+          {
+            "engine": "unreal",
+            "version": "5.4.4",
+            "path": "C:/Program Files/Epic Games/UE_5.4/Engine/Binaries/Win64/UnrealEditor.exe",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": false,
+          "docker_gpu": false,
+          "ffmpeg": true,
+          "python": null,
+          "tailscale_ip": "100.64.0.17"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 34359738368,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 3080",
+            "vendor": "nvidia",
+            "vram_bytes": 10737418240,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 320,
+            "index": 0,
+            "uuid": "922c3fd5-ccf2-4ab3-9efc-fbeda44ae770"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 26,
+            "vram_used_bytes": 3057879808,
+            "temp_c": 50.5,
+            "power_w": 100,
+            "sm_clock_mhz": 908,
+            "mem_clock_mhz": 902,
+            "fan_pct": 21
+          }
+        ],
+        "cpu_util_pct": 29,
+        "ram_used_bytes": 11519631575,
+        "disk_free_bytes": 577118593908,
+        "net_rx_bytes_per_s": 4404485,
+        "net_tx_bytes_per_s": 955086
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 26,
+            "vram_used_bytes": 3032449985,
+            "temp_c": 50.4,
+            "power_w": 99,
+            "sm_clock_mhz": 902,
+            "mem_clock_mhz": 897,
+            "fan_pct": 21
+          }
+        ],
+        "cpu_util_pct": 27,
+        "ram_used_bytes": 11501975350,
+        "disk_free_bytes": 577118228356,
+        "net_rx_bytes_per_s": 4535988,
+        "net_tx_bytes_per_s": 136128
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 30,
+            "vram_used_bytes": 3388783750,
+            "temp_c": 50.5,
+            "power_w": 111,
+            "sm_clock_mhz": 992,
+            "mem_clock_mhz": 971,
+            "fan_pct": 21
+          }
+        ],
+        "cpu_util_pct": 29,
+        "ram_used_bytes": 12964154239,
+        "disk_free_bytes": 577118191417,
+        "net_rx_bytes_per_s": 4000002,
+        "net_tx_bytes_per_s": 2143883
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "73f4b944-d156-43ed-a9f1-689b06cb4888",
+      "owner": "alex@github",
+      "status": "idle",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Ubuntu 24.04.2 LTS",
+        "kernel": "6.8.0-57-generic",
+        "hostname": "forge",
+        "cpu": {
+          "model": "Intel Xeon W-2245",
+          "physical_cores": 8,
+          "threads": 16,
+          "max_mhz": 4700
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 1099511627776
+          },
+          {
+            "mount": "/projects",
+            "total_bytes": 4398046511104
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.5.1",
+            "path": "/opt/blender-4.5.1/blender",
+            "source": "detected"
+          },
+          {
+            "engine": "unreal",
+            "version": "5.5.4",
+            "path": "/opt/UnrealEngine/Engine/Binaries/Linux/UnrealEditor",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": true,
+          "ffmpeg": true,
+          "python": "3.11.8",
+          "tailscale_ip": "100.64.0.18"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 103079215104,
+        "gpus": [
+          {
+            "name": "NVIDIA RTX A4000",
+            "vendor": "nvidia",
+            "vram_bytes": 17179869184,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 140,
+            "index": 0,
+            "uuid": "93f4b944-d156-43ed-a9f1-689b06cb4880"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 99,
+            "vram_used_bytes": 15446052876,
+            "temp_c": 82.4,
+            "power_w": 137,
+            "sm_clock_mhz": 2570,
+            "mem_clock_mhz": 2276,
+            "fan_pct": 73
+          }
+        ],
+        "cpu_util_pct": 78,
+        "ram_used_bytes": 84240275254,
+        "disk_free_bytes": 3078464272189,
+        "net_rx_bytes_per_s": 22425099,
+        "net_tx_bytes_per_s": 4661889
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 93,
+            "vram_used_bytes": 14550282938,
+            "temp_c": 82.3,
+            "power_w": 129,
+            "sm_clock_mhz": 2429,
+            "mem_clock_mhz": 2159,
+            "fan_pct": 73
+          }
+        ],
+        "cpu_util_pct": 77,
+        "ram_used_bytes": 81459366461,
+        "disk_free_bytes": 3078462548224,
+        "net_rx_bytes_per_s": 8354705,
+        "net_tx_bytes_per_s": 4948315
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 93,
+            "vram_used_bytes": 14643695819,
+            "temp_c": 82.3,
+            "power_w": 130,
+            "sm_clock_mhz": 2444,
+            "mem_clock_mhz": 2171,
+            "fan_pct": 73
+          }
+        ],
+        "cpu_util_pct": 78,
+        "ram_used_bytes": 81575508887,
+        "disk_free_bytes": 3078462159178,
+        "net_rx_bytes_per_s": 9358315,
+        "net_tx_bytes_per_s": 2337499
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "b7163bd5-141b-438e-b850-f9323c154499",
+      "owner": "nina@github",
+      "status": "idle",
+      "last_seen": 1796423187467,
+      "spec": {
+        "os": "Fedora Linux 42",
+        "kernel": "6.14.5-300.fc42.x86_64",
+        "hostname": "mistral",
+        "cpu": {
+          "model": "AMD Ryzen 7 7700X",
+          "physical_cores": 8,
+          "threads": 16,
+          "max_mhz": 5400
+        },
+        "disks": [
+          {
+            "mount": "/",
+            "total_bytes": 2199023255552
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.5.1",
+            "path": "/opt/blender-4.5.1/blender",
+            "source": "detected"
+          },
+          {
+            "engine": "unity",
+            "version": "6000.0.42f1",
+            "path": "/opt/Unity/Hub/Editor/6000.0.42f1/Editor/Unity",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": true,
+          "docker_gpu": true,
+          "ffmpeg": true,
+          "python": "3.13.1",
+          "tailscale_ip": "100.64.0.19"
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 51539607552,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 4080 SUPER",
+            "vendor": "nvidia",
+            "vram_bytes": 17179869184,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 320,
+            "index": 0,
+            "uuid": "97163bd5-141b-438e-b850-f9323c154490"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796423185466,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 32,
+            "vram_used_bytes": 5656005854,
+            "temp_c": 59.3,
+            "power_w": 116,
+            "sm_clock_mhz": 1028,
+            "mem_clock_mhz": 1002,
+            "fan_pct": 35
+          }
+        ],
+        "cpu_util_pct": 27,
+        "ram_used_bytes": 20169700416,
+        "disk_free_bytes": 1308207223269,
+        "net_rx_bytes_per_s": 5349763,
+        "net_tx_bytes_per_s": 1794822
+      },
+      {
+        "at": 1796423186467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 33,
+            "vram_used_bytes": 5906962350,
+            "temp_c": 58.8,
+            "power_w": 121,
+            "sm_clock_mhz": 1068,
+            "mem_clock_mhz": 1034,
+            "fan_pct": 34
+          }
+        ],
+        "cpu_util_pct": 32,
+        "ram_used_bytes": 19306125606,
+        "disk_free_bytes": 1308206560922,
+        "net_rx_bytes_per_s": 3045239,
+        "net_tx_bytes_per_s": 664458
+      },
+      {
+        "at": 1796423187467,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 28,
+            "vram_used_bytes": 5173405730,
+            "temp_c": 58.1,
+            "power_w": 106,
+            "sm_clock_mhz": 952,
+            "mem_clock_mhz": 939,
+            "fan_pct": 33
+          }
+        ],
+        "cpu_util_pct": 26,
+        "ram_used_bytes": 18196594816,
+        "disk_free_bytes": 1308205655715,
+        "net_rx_bytes_per_s": 3915348,
+        "net_tx_bytes_per_s": 1283979
+      }
+    ]
+  },
+  {
+    "host": {
+      "id": "508ed26a-fa39-4002-a551-4714addd3baa",
+      "owner": "nina@github",
+      "status": "offline",
+      "last_seen": 1796412359433,
+      "spec": {
+        "os": "Windows 11 Pro 24H2",
+        "kernel": "10.0.26100",
+        "hostname": "waypoint",
+        "cpu": {
+          "model": "Intel Core i5-12600K",
+          "physical_cores": 10,
+          "threads": 16,
+          "max_mhz": 4900
+        },
+        "disks": [
+          {
+            "mount": "C:/",
+            "total_bytes": 549755813888
+          },
+          {
+            "mount": "D:/",
+            "total_bytes": 2199023255552
+          }
+        ],
+        "engines": [
+          {
+            "engine": "blender",
+            "version": "4.3.2",
+            "path": "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe",
+            "source": "detected"
+          }
+        ],
+        "capabilities": {
+          "docker": false,
+          "docker_gpu": false,
+          "ffmpeg": false,
+          "python": null,
+          "tailscale_ip": null
+        },
+        "agent_version": "0.1.0",
+        "ram_bytes": 34359738368,
+        "gpus": [
+          {
+            "name": "NVIDIA GeForce RTX 3060",
+            "vendor": "nvidia",
+            "vram_bytes": 12884901888,
+            "driver_version": "570.133.07",
+            "cuda_version": "12.8",
+            "power_limit_w": 170,
+            "index": 0,
+            "uuid": "908ed26a-fa39-4002-a551-4714addd3ba0"
+          }
+        ]
+      }
+    },
+    "recent": [
+      {
+        "at": 1796412357433,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 39,
+            "vram_used_bytes": 5000214616,
+            "temp_c": 67.9,
+            "power_w": 72,
+            "sm_clock_mhz": 1188,
+            "mem_clock_mhz": 1133,
+            "fan_pct": 49
+          }
+        ],
+        "cpu_util_pct": 35,
+        "ram_used_bytes": 14895999874,
+        "disk_free_bytes": 1731561637843,
+        "net_rx_bytes_per_s": 168737,
+        "net_tx_bytes_per_s": 169942
+      },
+      {
+        "at": 1796412358433,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 41,
+            "vram_used_bytes": 5248004192,
+            "temp_c": 67,
+            "power_w": 76,
+            "sm_clock_mhz": 1240,
+            "mem_clock_mhz": 1176,
+            "fan_pct": 48
+          }
+        ],
+        "cpu_util_pct": 37,
+        "ram_used_bytes": 15103917184,
+        "disk_free_bytes": 1731560296789,
+        "net_rx_bytes_per_s": 3613646,
+        "net_tx_bytes_per_s": 451459
+      },
+      {
+        "at": 1796412359433,
+        "gpus": [
+          {
+            "index": 0,
+            "util_pct": 40,
+            "vram_used_bytes": 5168455953,
+            "temp_c": 66.1,
+            "power_w": 75,
+            "sm_clock_mhz": 1223,
+            "mem_clock_mhz": 1163,
+            "fan_pct": 46
+          }
+        ],
+        "cpu_util_pct": 35,
+        "ram_used_bytes": 14665578817,
+        "disk_free_bytes": 1731559354854,
+        "net_rx_bytes_per_s": 2504362,
+        "net_tx_bytes_per_s": 1698198
+      }
+    ]
+  }
+]

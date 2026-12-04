@@ -1,0 +1,1166 @@
+{
+  "00000000-0000-4000-8000-000000000101": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000101",
+      "name": "kitchen_interior.blend",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "blender",
+        "blend_file": "kitchen_interior.blend",
+        "scene": "MainCamera",
+        "frames": "1-24",
+        "chunk_size": 6,
+        "format": "PNG",
+        "device": "optix",
+        "render_engine": "CYCLES",
+        "samples": 64,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "python_script": null,
+        "encode_video": true,
+        "video_fps": 24,
+        "video_crf": 18
+      },
+      "target_hosts": [],
+      "status": "running",
+      "tasks_total": 4,
+      "tasks_succeeded": 1,
+      "frames_total": 24,
+      "frames_done": 17,
+      "error": null,
+      "created_at": 1796422799433,
+      "finished_at": null
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000110",
+        "job_id": "00000000-0000-4000-8000-000000000101",
+        "index": 0,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "kitchen_interior.blend",
+          "scene": "MainCamera",
+          "frames": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "format": "PNG",
+          "device": "optix",
+          "render_engine": "CYCLES",
+          "samples": 64,
+          "resolution": [
+            1920,
+            1080
+          ],
+          "python_script": null
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 6,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796422801433,
+        "finished_at": 1796422894433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000111",
+        "job_id": "00000000-0000-4000-8000-000000000101",
+        "index": 1,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "kitchen_interior.blend",
+          "scene": "MainCamera",
+          "frames": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "format": "PNG",
+          "device": "optix",
+          "render_engine": "CYCLES",
+          "samples": 64,
+          "resolution": [
+            1920,
+            1080
+          ],
+          "python_script": null
+        },
+        "status": "running",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "82c6023f-61e5-4a87-a8bc-65e426c74922",
+        "gpu_index": 0,
+        "frames_done": 5,
+        "frame_progress": 0.32,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796422814433,
+        "finished_at": null,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000112",
+        "job_id": "00000000-0000-4000-8000-000000000101",
+        "index": 2,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "kitchen_interior.blend",
+          "scene": "MainCamera",
+          "frames": [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          "format": "PNG",
+          "device": "optix",
+          "render_engine": "CYCLES",
+          "samples": 64,
+          "resolution": [
+            1920,
+            1080
+          ],
+          "python_script": null
+        },
+        "status": "running",
+        "attempt": 2,
+        "max_attempts": 3,
+        "host": "18f745c8-9901-44c0-bae0-476103a86933",
+        "gpu_index": 1,
+        "frames_done": 3,
+        "frame_progress": 0.96,
+        "failed_on": [
+          "d711a2df-de8c-4eef-9c56-5e267ca32e11"
+        ],
+        "error": null,
+        "started_at": 1796423160444,
+        "finished_at": null,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000113",
+        "job_id": "00000000-0000-4000-8000-000000000101",
+        "index": 3,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "kitchen_interior.blend",
+          "scene": "MainCamera",
+          "frames": [
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ],
+          "format": "PNG",
+          "device": "optix",
+          "render_engine": "CYCLES",
+          "samples": 64,
+          "resolution": [
+            1920,
+            1080
+          ],
+          "python_script": null
+        },
+        "status": "running",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 3,
+        "frame_progress": 0.96,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796423160445,
+        "finished_at": null,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000110",
+        "rel_path": "out/frame_00001.png",
+        "frame": 1,
+        "hash": "f1dcfe82aff6eca024f823110393989831afe64538c279e5612ad9b179241d8e",
+        "size_bytes": 535
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000110",
+        "rel_path": "out/frame_00002.png",
+        "frame": 2,
+        "hash": "154a3c50f2925aa19a68e2462022f8e28332c7abdef95e689b1544a15aeb5516",
+        "size_bytes": 559
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000110",
+        "rel_path": "out/frame_00003.png",
+        "frame": 3,
+        "hash": "6a750e8fe5c579014ad23a3358ecd7a70547ed515dd567ff3d6747dbf3a1d72d",
+        "size_bytes": 570
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000110",
+        "rel_path": "out/frame_00004.png",
+        "frame": 4,
+        "hash": "43823bcdc1d430c461627a6d6c70e3ec6a0cf537f8118f04621016bd08a6a550",
+        "size_bytes": 567
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000110",
+        "rel_path": "out/frame_00005.png",
+        "frame": 5,
+        "hash": "f2a727c842c8205d1dc4fd002540fffdb4c01d5d270ce02efb6ec167c9ee6d40",
+        "size_bytes": 567
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000110",
+        "rel_path": "out/frame_00006.png",
+        "frame": 6,
+        "hash": "20f5ec6ab2778793982e5c8656b0d5235a74a706e62c2c187036fe8e810799c4",
+        "size_bytes": 545
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000108": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000108",
+      "name": "JupyterLab PyTorch GPU",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "session",
+        "runtime": "jupyter",
+        "image": "quay.io/jupyter/pytorch-notebook:cuda12-latest",
+        "command": [],
+        "env": [],
+        "port": 8888,
+        "persist_workspace": true,
+        "use_gpu": true,
+        "min_vram_bytes": 8589934592,
+        "min_cuda": "12.0",
+        "whole_host": false
+      },
+      "target_hosts": [],
+      "status": "running",
+      "tasks_total": 1,
+      "tasks_succeeded": 0,
+      "frames_total": 0,
+      "frames_done": 0,
+      "error": null,
+      "created_at": 1796422619433,
+      "finished_at": null
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000180",
+        "job_id": "00000000-0000-4000-8000-000000000108",
+        "index": 0,
+        "payload": {
+          "engine": "session",
+          "runtime": "jupyter",
+          "image": "quay.io/jupyter/pytorch-notebook:cuda12-latest",
+          "command": [],
+          "env": [],
+          "port": 8888,
+          "persist_workspace": true,
+          "owner": "dhruv@github",
+          "base_path": "/sessions/00000000-0000-4000-9000-000000000180",
+          "auth_token": "fixture-token",
+          "use_gpu": true,
+          "whole_host": false
+        },
+        "status": "running",
+        "attempt": 1,
+        "max_attempts": 1,
+        "host": "18f745c8-9901-44c0-bae0-476103a86933",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796422620933,
+        "finished_at": null,
+        "endpoint_url": "/sessions/00000000-0000-4000-9000-000000000180/?token=fixture-token",
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": []
+  },
+  "00000000-0000-4000-8000-000000000107": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000107",
+      "name": "Cluster GPU Audit",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "command",
+        "script": "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv > \"$OUT_DIR/gpu_report.csv\"\necho PROGRESS: 100",
+        "env": [],
+        "tasks": 1,
+        "min_vram_bytes": 0,
+        "min_cuda": null,
+        "whole_host": false
+      },
+      "target_hosts": [],
+      "status": "succeeded",
+      "tasks_total": 1,
+      "tasks_succeeded": 1,
+      "frames_total": 0,
+      "frames_done": 0,
+      "error": null,
+      "created_at": 1796422499433,
+      "finished_at": 1796422503433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000170",
+        "job_id": "00000000-0000-4000-8000-000000000107",
+        "index": 0,
+        "payload": {
+          "engine": "command",
+          "script": "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv > \"$OUT_DIR/gpu_report.csv\"\necho PROGRESS: 100",
+          "env": [],
+          "task_index": 0,
+          "task_count": 1,
+          "whole_host": false
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": 1,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796422499933,
+        "finished_at": 1796422503433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000170",
+        "rel_path": "out/gpu_report.csv",
+        "frame": null,
+        "hash": "7477099b82812e97cd9d17a289b23cae4e7a50fd07edba09a4237ce6dcf151ec",
+        "size_bytes": 88
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000106": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000106",
+      "name": "PyTorch Eval Shards",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "container",
+        "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+        "command": [
+          "python3",
+          "eval_shard.py"
+        ],
+        "env": [
+          {
+            "key": "BATCH_SIZE",
+            "value": "32"
+          }
+        ],
+        "tasks": 2,
+        "use_gpu": true,
+        "min_vram_bytes": 17179869184,
+        "min_cuda": "12.0",
+        "whole_host": false
+      },
+      "target_hosts": [],
+      "status": "succeeded",
+      "tasks_total": 2,
+      "tasks_succeeded": 2,
+      "frames_total": 0,
+      "frames_done": 0,
+      "error": null,
+      "created_at": 1796422079433,
+      "finished_at": 1796422112433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000160",
+        "job_id": "00000000-0000-4000-8000-000000000106",
+        "index": 0,
+        "payload": {
+          "engine": "container",
+          "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+          "command": [
+            "python3",
+            "eval_shard.py"
+          ],
+          "env": [
+            {
+              "key": "BATCH_SIZE",
+              "value": "32"
+            }
+          ],
+          "task_index": 0,
+          "task_count": 2,
+          "use_gpu": true,
+          "whole_host": false
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": 1,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796422080433,
+        "finished_at": 1796422107433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000161",
+        "job_id": "00000000-0000-4000-8000-000000000106",
+        "index": 1,
+        "payload": {
+          "engine": "container",
+          "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+          "command": [
+            "python3",
+            "eval_shard.py"
+          ],
+          "env": [
+            {
+              "key": "BATCH_SIZE",
+              "value": "32"
+            }
+          ],
+          "task_index": 1,
+          "task_count": 2,
+          "use_gpu": true,
+          "whole_host": false
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "18f745c8-9901-44c0-bae0-476103a86933",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": 1,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796422080933,
+        "finished_at": 1796422112433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000160",
+        "rel_path": "out/shard_0_metrics.json",
+        "frame": null,
+        "hash": "eccfbdb6e50031e90cfe7cdd91637de10d27aed64ff2f650c2bbbb729bba5b48",
+        "size_bytes": 88
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000161",
+        "rel_path": "out/shard_1_metrics.json",
+        "frame": null,
+        "hash": "50d81ebdb18eeb00f8ce1ceca896f15b20cb9dac7c296a25d1c15463e930eb9c",
+        "size_bytes": 88
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000109": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000109",
+      "name": "PyTorch DDP 2-Node Run",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "distributed",
+        "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+        "command": [
+          "sh",
+          "-c",
+          "torchrun --nnodes=$WORLD_SIZE --node_rank=$NODE_RANK /work/train_ddp.py"
+        ],
+        "env": [
+          {
+            "key": "NCCL_DEBUG",
+            "value": "INFO"
+          }
+        ],
+        "nodes": 2,
+        "master_port": 29500,
+        "use_gpu": true,
+        "min_vram_bytes": 17179869184,
+        "min_cuda": "12.0",
+        "whole_host": true
+      },
+      "target_hosts": [],
+      "status": "succeeded",
+      "tasks_total": 2,
+      "tasks_succeeded": 2,
+      "frames_total": 0,
+      "frames_done": 0,
+      "error": null,
+      "created_at": 1796421599433,
+      "finished_at": 1796421648433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000190",
+        "job_id": "00000000-0000-4000-8000-000000000109",
+        "index": 0,
+        "payload": {
+          "engine": "distributed",
+          "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+          "command": [
+            "sh",
+            "-c",
+            "torchrun --nnodes=$WORLD_SIZE --node_rank=$NODE_RANK /work/train_ddp.py"
+          ],
+          "env": [
+            {
+              "key": "NCCL_DEBUG",
+              "value": "INFO"
+            }
+          ],
+          "node_rank": 0,
+          "world_size": 2,
+          "master_addr": "100.64.0.11",
+          "master_port": 29500,
+          "use_gpu": true,
+          "whole_host": true
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 1,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": 1,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796421600433,
+        "finished_at": 1796421647433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000191",
+        "job_id": "00000000-0000-4000-8000-000000000109",
+        "index": 1,
+        "payload": {
+          "engine": "distributed",
+          "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+          "command": [
+            "sh",
+            "-c",
+            "torchrun --nnodes=$WORLD_SIZE --node_rank=$NODE_RANK /work/train_ddp.py"
+          ],
+          "env": [
+            {
+              "key": "NCCL_DEBUG",
+              "value": "INFO"
+            }
+          ],
+          "node_rank": 1,
+          "world_size": 2,
+          "master_addr": "100.64.0.11",
+          "master_port": 29500,
+          "use_gpu": true,
+          "whole_host": true
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 1,
+        "host": "18f745c8-9901-44c0-bae0-476103a86933",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": 1,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796421600433,
+        "finished_at": 1796421648433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000190",
+        "rel_path": "out/rank_0_summary.json",
+        "frame": null,
+        "hash": "74300d8efed11d57299e5603f58efa6aa3e422728305c9a733368d506d98d346",
+        "size_bytes": 112
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000191",
+        "rel_path": "out/rank_1_summary.json",
+        "frame": null,
+        "hash": "b7b864699f176b3668516b75c00060497553000e5c5e55088984e05ae353ba70",
+        "size_bytes": 112
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000102": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000102",
+      "name": "product_turntable.blend",
+      "submitter": "maya@github",
+      "spec": {
+        "engine": "blender",
+        "blend_file": "product_turntable.blend",
+        "scene": null,
+        "frames": "1-8",
+        "chunk_size": 4,
+        "format": "PNG",
+        "device": "auto",
+        "render_engine": null,
+        "samples": null,
+        "resolution": null,
+        "python_script": null,
+        "encode_video": false,
+        "video_fps": null,
+        "video_crf": null
+      },
+      "target_hosts": [],
+      "status": "succeeded",
+      "tasks_total": 2,
+      "tasks_succeeded": 2,
+      "frames_total": 8,
+      "frames_done": 8,
+      "error": null,
+      "created_at": 1796420639433,
+      "finished_at": 1796420749433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000120",
+        "job_id": "00000000-0000-4000-8000-000000000102",
+        "index": 0,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "product_turntable.blend",
+          "scene": null,
+          "frames": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "format": "PNG",
+          "device": "auto",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "18f745c8-9901-44c0-bae0-476103a86933",
+        "gpu_index": 0,
+        "frames_done": 4,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796420640433,
+        "finished_at": 1796420714433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000121",
+        "job_id": "00000000-0000-4000-8000-000000000102",
+        "index": 1,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "product_turntable.blend",
+          "scene": null,
+          "frames": [
+            5,
+            6,
+            7,
+            8
+          ],
+          "format": "PNG",
+          "device": "auto",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "succeeded",
+        "attempt": 2,
+        "max_attempts": 3,
+        "host": "82c6023f-61e5-4a87-a8bc-65e426c74922",
+        "gpu_index": 0,
+        "frames_done": 4,
+        "frame_progress": null,
+        "failed_on": [
+          "d711a2df-de8c-4eef-9c56-5e267ca32e11"
+        ],
+        "error": null,
+        "started_at": 1796420674433,
+        "finished_at": 1796420749433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000120",
+        "rel_path": "out/frame_00001.png",
+        "frame": 1,
+        "hash": "d01a2ab43cc54598a2842df689a0b6a6273698eb8cc2efc80b3b6e53c957d350",
+        "size_bytes": 568
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000120",
+        "rel_path": "out/frame_00002.png",
+        "frame": 2,
+        "hash": "dbcb21d60adbb7acefaeb00a5251d82e54a38e269a4a1064d424738dc773de3c",
+        "size_bytes": 558
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000120",
+        "rel_path": "out/frame_00003.png",
+        "frame": 3,
+        "hash": "8fa7526eb98b9121d6812ba7d57f5e329357c47c89c5a3eb5f1b35f30c68618b",
+        "size_bytes": 537
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000120",
+        "rel_path": "out/frame_00004.png",
+        "frame": 4,
+        "hash": "7a4642c5f5466d3755e39103fc40a5b223297aa20c36ed36b736103313213d42",
+        "size_bytes": 534
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000121",
+        "rel_path": "out/frame_00005.png",
+        "frame": 5,
+        "hash": "b0ebcb51fbc99f75a15612fd18416f3fa7f867e93e6382898dcf0be9ede2eeb0",
+        "size_bytes": 568
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000121",
+        "rel_path": "out/frame_00006.png",
+        "frame": 6,
+        "hash": "cf0fde61965bb354021fb37a4d0b69dd0a91a2ca8721f6757289d9466552753c",
+        "size_bytes": 569
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000121",
+        "rel_path": "out/frame_00007.png",
+        "frame": 7,
+        "hash": "7b7cef801516fbabeb05c8f4f36a3d4f6c872ce290f73eaf58afc4cdbfc5c619",
+        "size_bytes": 567
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000121",
+        "rel_path": "out/frame_00008.png",
+        "frame": 8,
+        "hash": "dd420a37b1b3d22ab83f792ed2e484c2eeceb30b56738f78c829d51e7ad1b9cc",
+        "size_bytes": 567
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000103": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000103",
+      "name": "hero_compositing.blend",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "blender",
+        "blend_file": "hero_compositing.blend",
+        "scene": "CompPass",
+        "frames": "1-4",
+        "chunk_size": 4,
+        "format": "OPEN_EXR",
+        "device": "cuda",
+        "render_engine": null,
+        "samples": null,
+        "resolution": null,
+        "python_script": null,
+        "encode_video": false,
+        "video_fps": null,
+        "video_crf": null
+      },
+      "target_hosts": [
+        "d711a2df-de8c-4eef-9c56-5e267ca32e11"
+      ],
+      "status": "succeeded",
+      "tasks_total": 1,
+      "tasks_succeeded": 1,
+      "frames_total": 4,
+      "frames_done": 4,
+      "error": null,
+      "created_at": 1796417459433,
+      "finished_at": 1796417599433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000130",
+        "job_id": "00000000-0000-4000-8000-000000000103",
+        "index": 0,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "hero_compositing.blend",
+          "scene": "CompPass",
+          "frames": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "format": "OPEN_EXR",
+          "device": "cuda",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 4,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796417461433,
+        "finished_at": 1796417599433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000130",
+        "rel_path": "out/frame_00001.exr",
+        "frame": 1,
+        "hash": "6cfd4fac30b19150b6745ef71bd3d7dc387a810a9747a4d817a45da53668b48e",
+        "size_bytes": 20
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000130",
+        "rel_path": "out/frame_00002.exr",
+        "frame": 2,
+        "hash": "ee95290ee2a0292124a0183fa25d1e193b25e19d29a85fb1ef02306c29f5f2d7",
+        "size_bytes": 20
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000130",
+        "rel_path": "out/frame_00003.exr",
+        "frame": 3,
+        "hash": "51092816f32785f0d827cb7a2c0b530d1390449a1963f8370a24b7bbeee8bd55",
+        "size_bytes": 20
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000130",
+        "rel_path": "out/frame_00004.exr",
+        "frame": 4,
+        "hash": "6944c2430db8b408809314d5fbe1cf3e9ade99d4a61ba8ff72e14f2d4083e633",
+        "size_bytes": 20
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000104": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000104",
+      "name": "broken_shader_test.blend",
+      "submitter": "alex@github",
+      "spec": {
+        "engine": "blender",
+        "blend_file": "broken_shader_test.blend",
+        "scene": null,
+        "frames": "1-6",
+        "chunk_size": 3,
+        "format": "PNG",
+        "device": "optix",
+        "render_engine": null,
+        "samples": null,
+        "resolution": null,
+        "python_script": null,
+        "encode_video": false,
+        "video_fps": null,
+        "video_crf": null
+      },
+      "target_hosts": [],
+      "status": "failed",
+      "tasks_total": 2,
+      "tasks_succeeded": 1,
+      "frames_total": 6,
+      "frames_done": 3,
+      "error": "Cycles: Illegal address in CUDA queue copy_from_device (integrator_shade_surface)",
+      "created_at": 1796412359433,
+      "finished_at": 1796412451433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000140",
+        "job_id": "00000000-0000-4000-8000-000000000104",
+        "index": 0,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "broken_shader_test.blend",
+          "scene": null,
+          "frames": [
+            1,
+            2,
+            3
+          ],
+          "format": "PNG",
+          "device": "optix",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 3,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796412361433,
+        "finished_at": 1796412401433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000141",
+        "job_id": "00000000-0000-4000-8000-000000000104",
+        "index": 1,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "broken_shader_test.blend",
+          "scene": null,
+          "frames": [
+            4,
+            5,
+            6
+          ],
+          "format": "PNG",
+          "device": "optix",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "failed",
+        "attempt": 3,
+        "max_attempts": 3,
+        "host": "18f745c8-9901-44c0-bae0-476103a86933",
+        "gpu_index": 0,
+        "frames_done": 0,
+        "frame_progress": null,
+        "failed_on": [
+          "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+          "82c6023f-61e5-4a87-a8bc-65e426c74922",
+          "18f745c8-9901-44c0-bae0-476103a86933"
+        ],
+        "error": "Cycles: Illegal address in CUDA queue copy_from_device (integrator_shade_surface)",
+        "started_at": 1796412439433,
+        "finished_at": 1796412451433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000140",
+        "rel_path": "out/frame_00001.png",
+        "frame": 1,
+        "hash": "4f8872348b825a041d156489bb877b6b829fd70371ecba977177afa8230c9b34",
+        "size_bytes": 563
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000140",
+        "rel_path": "out/frame_00002.png",
+        "frame": 2,
+        "hash": "8a558c8df52ed23c26b28d494af840d185cdcbb29c35102ee335fb1bfe3bd6cf",
+        "size_bytes": 550
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000140",
+        "rel_path": "out/frame_00003.png",
+        "frame": 3,
+        "hash": "a21268c681ab8b009fd3b8959dce5e0ba8bebeb8119d559227c36dd94fe13c97",
+        "size_bytes": 528
+      }
+    ]
+  },
+  "00000000-0000-4000-8000-000000000105": {
+    "job": {
+      "tasks_per_gpu": 1,
+      "id": "00000000-0000-4000-8000-000000000105",
+      "name": "volumetric_clouds.blend",
+      "submitter": "dhruv@github",
+      "spec": {
+        "engine": "blender",
+        "blend_file": "volumetric_clouds.blend",
+        "scene": null,
+        "frames": "1-8",
+        "chunk_size": 4,
+        "format": "PNG",
+        "device": "auto",
+        "render_engine": null,
+        "samples": null,
+        "resolution": null,
+        "python_script": null,
+        "encode_video": false,
+        "video_fps": null,
+        "video_crf": null
+      },
+      "target_hosts": [],
+      "status": "cancelled",
+      "tasks_total": 2,
+      "tasks_succeeded": 1,
+      "frames_total": 8,
+      "frames_done": 4,
+      "error": null,
+      "created_at": 1796403959433,
+      "finished_at": 1796404024433
+    },
+    "tasks": [
+      {
+        "id": "00000000-0000-4000-9000-000000000150",
+        "job_id": "00000000-0000-4000-8000-000000000105",
+        "index": 0,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "volumetric_clouds.blend",
+          "scene": null,
+          "frames": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "format": "PNG",
+          "device": "auto",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "succeeded",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "82c6023f-61e5-4a87-a8bc-65e426c74922",
+        "gpu_index": 0,
+        "frames_done": 4,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796403961433,
+        "finished_at": 1796404019433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      },
+      {
+        "id": "00000000-0000-4000-9000-000000000151",
+        "job_id": "00000000-0000-4000-8000-000000000105",
+        "index": 1,
+        "payload": {
+          "engine": "blender",
+          "blend_file": "volumetric_clouds.blend",
+          "scene": null,
+          "frames": [
+            5,
+            6,
+            7,
+            8
+          ],
+          "format": "PNG",
+          "device": "auto",
+          "render_engine": null,
+          "samples": null,
+          "resolution": null,
+          "python_script": null
+        },
+        "status": "cancelled",
+        "attempt": 1,
+        "max_attempts": 3,
+        "host": "d711a2df-de8c-4eef-9c56-5e267ca32e11",
+        "gpu_index": 0,
+        "frames_done": 1,
+        "frame_progress": null,
+        "failed_on": [],
+        "error": null,
+        "started_at": 1796403963433,
+        "finished_at": 1796404024433,
+        "endpoint_url": null,
+        "reclaim_deadline_at": null
+      }
+    ],
+    "artifacts": [
+      {
+        "task_id": "00000000-0000-4000-9000-000000000150",
+        "rel_path": "out/frame_00001.png",
+        "frame": 1,
+        "hash": "86a50e26a556b98e8fd617d3b5d1236601def853ca53db9f381b08507b858fcf",
+        "size_bytes": 569
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000150",
+        "rel_path": "out/frame_00002.png",
+        "frame": 2,
+        "hash": "2c2e4709dc8d7c9f9d64765fa1b24bbc130bb7013b9829a7ffa1ea22fd7a985b",
+        "size_bytes": 569
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000150",
+        "rel_path": "out/frame_00003.png",
+        "frame": 3,
+        "hash": "c309b2a68bc8a8a3ac491dd193d1d6c1eaae0ad0db1983652ffb2ee429ed7171",
+        "size_bytes": 568
+      },
+      {
+        "task_id": "00000000-0000-4000-9000-000000000150",
+        "rel_path": "out/frame_00004.png",
+        "frame": 4,
+        "hash": "560078d44a7df2c14cff1392f3c7aaff852ad26a04f2a12450116fbdb0eef62f",
+        "size_bytes": 563
+      }
+    ]
+  }
+}
