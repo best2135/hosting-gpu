@@ -40,12 +40,13 @@ export type BlenderDraft = {
   video: VideoDraft
 }
 
-export type ScriptDraft = { script: string; tasks: string; env: EnvRow[]; gpu: GpuConstraintsDraft }
+export type ScriptDraft = { script: string; tasks: string; perGpu: string; env: EnvRow[]; gpu: GpuConstraintsDraft }
 
 export type ContainerDraft = {
   image: string
   command: string
   tasks: string
+  perGpu: string
   env: EnvRow[]
   useGpu: boolean
   gpu: GpuConstraintsDraft
@@ -90,6 +91,8 @@ export type UnityDraft = {
   version: string
   extraArgs: string
   noGraphics: boolean
+  tasks: string
+  perGpu: string
 }
 
 export type Drafts = {
@@ -272,14 +275,14 @@ export function engineError(engine: WorkloadEngine, drafts: Drafts): string | nu
       const draft = drafts.command
       if (!draft.script.trim()) return "Enter a shell script to execute."
       if (parseWholeNumber(draft.tasks, 1, 1000) === null) return "Tasks must be a whole number between 1 and 1000."
-      return gpuError(draft.gpu, draft.env)
+      return (draft.gpu.wholeHost ? null : perGpuError(draft.perGpu)) ?? gpuError(draft.gpu, draft.env)
     }
     case "container": {
       const draft = drafts.container
       const imageError = dockerImageError(draft.image)
       if (imageError) return imageError
       if (parseWholeNumber(draft.tasks, 1, 1000) === null) return "Tasks must be a whole number between 1 and 1000."
-      return gpuError(draft.gpu, draft.env)
+      return (draft.gpu.wholeHost ? null : perGpuError(draft.perGpu)) ?? gpuError(draft.gpu, draft.env)
     }
     case "session": {
       const draft = drafts.session
@@ -316,7 +319,8 @@ export function engineError(engine: WorkloadEngine, drafts: Drafts): string | nu
       const dir = draft.projectDir.trim()
       if (!dir || (dir !== "." && !isSafeRelPath(dir))) return "Project dir must be '.' or a safe relative path."
       if (!draft.executeMethod.trim()) return "Enter an -executeMethod (e.g. BuildScript.PerformBuild)."
-      return null
+      if (parseWholeNumber(draft.tasks, 1, MAX_UNITY_TASKS) === null) return `Parallel tasks must be 1–${MAX_UNITY_TASKS}.`
+      return perGpuError(draft.perGpu)
     }
   }
 }
@@ -378,10 +382,27 @@ export function taskCountFor(engine: WorkloadEngine, drafts: Drafts): number | n
       return parseWholeNumber(drafts.container.tasks, 1, 1000)
     case "distributed":
       return parseWholeNumber(drafts.distributed.nodes, 1, 64)
-    case "session":
     case "unity":
+      return parseWholeNumber(drafts.unity.tasks, 1, MAX_UNITY_TASKS)
+    case "session":
       return 1
   }
+}
+
+export const MAX_UNITY_TASKS = 256
+export const MAX_TASKS_PER_GPU = 8
+
+export function perGpuError(raw: string): string | null {
+  return parseWholeNumber(raw, 1, MAX_TASKS_PER_GPU) === null ? `Tasks per GPU must be 1–${MAX_TASKS_PER_GPU}.` : null
+}
+
+/** How many of this job's tasks may share one GPU (or one CPU-only host). */
+export function tasksPerGpuFor(engine: WorkloadEngine, drafts: Drafts): number {
+  if (engine === "unity") return parseWholeNumber(drafts.unity.perGpu, 1, MAX_TASKS_PER_GPU) ?? 1
+  if (engine !== "command" && engine !== "container") return 1
+  // A whole-host task already takes every GPU, so it never shares one.
+  if (drafts[engine].gpu.wholeHost) return 1
+  return parseWholeNumber(drafts[engine].perGpu, 1, MAX_TASKS_PER_GPU) ?? 1
 }
 
 /** Builds the wire spec. Only call once `engineError` returns null. */
@@ -484,6 +505,7 @@ export function buildJobSpec(engine: WorkloadEngine, drafts: Drafts): JobSpec {
       const draft = drafts.unity
       return {
         engine: "unity",
+        task_count: parseWholeNumber(draft.tasks, 1, MAX_UNITY_TASKS) ?? 1,
         project_dir: draft.projectDir.trim() || ".",
         execute_method: draft.executeMethod.trim(),
         build_target: draft.buildTarget.trim() || null,
@@ -497,6 +519,8 @@ export function buildJobSpec(engine: WorkloadEngine, drafts: Drafts): JobSpec {
 
 /** Engine-specific lines for the pre-flight summary, in reading order. */
 export function summaryRows(engine: WorkloadEngine, drafts: Drafts): Array<[label: string, value: string]> {
+  const perGpu = tasksPerGpuFor(engine, drafts)
+  const sharing: Array<[string, string]> = perGpu > 1 ? [["Sharing", `Up to ${perGpu} tasks per GPU`]] : []
   const gpuLine = (gpu: GpuConstraintsDraft): Array<[string, string]> => {
     const parsed = parseGpuConstraints(gpu)
     const parts = [
@@ -522,15 +546,20 @@ export function summaryRows(engine: WorkloadEngine, drafts: Drafts): Array<[labe
     case "unreal":
       return drafts.unreal.video.encode ? [["Post-process", videoSummary(drafts.unreal.video)]] : []
     case "unity":
-      return [["Graphics", drafts.unity.noGraphics ? "Disabled (-nographics)" : "GPU enabled"]]
+      return [["Graphics", drafts.unity.noGraphics ? "Disabled (-nographics)" : "GPU enabled"], ...sharing]
     case "command":
-      return [...(drafts.command.gpu.wholeHost ? [["Compute", "Whole host"] as [string, string]] : []), ...gpuLine(drafts.command.gpu)]
+      return [
+        ...(drafts.command.gpu.wholeHost ? [["Compute", "Whole host"] as [string, string]] : []),
+        ...gpuLine(drafts.command.gpu),
+        ...sharing,
+      ]
     case "container": {
       const draft = drafts.container
       return [
         ["Image", draft.image.trim() || "—"],
         ["Compute", compute(draft.useGpu, draft.gpu.wholeHost, " / task")],
         ...gpuLine(draft.gpu),
+        ...sharing,
       ]
     }
     case "session": {

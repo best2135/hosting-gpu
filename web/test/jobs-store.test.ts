@@ -16,6 +16,7 @@ import {
 
 function makeJob(overrides: Partial<Job> & { id: string }): Job {
   return {
+    tasks_per_gpu: 1,
     name: "scene.blend",
     submitter: "dhruv@github",
     spec: {

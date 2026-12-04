@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     jobs::{
-        JobChange, JobKey, Jobs, RenderJob, TaskUpdate, cuda_version, live, progress, requeue,
-        single_attempt, whole_host,
+        JobChange, JobKey, Jobs, RenderJob, SlotOccupancy, TaskUpdate, cuda_version, live,
+        progress, requeue, single_attempt, whole_host,
     },
     rollup::MinuteFold,
 };
@@ -47,7 +47,8 @@ pub struct ConnId(pub u64);
 /// Messages waiting for an agent's socket. Full means the agent is not reading,
 /// and a message that does not fit is dropped.
 pub type AgentTx = mpsc::Sender<CoordinatorMessage>;
-pub const AGENT_QUEUE: usize = 8;
+/// Room for an 8-GPU host running 8 tasks per GPU.
+pub const AGENT_QUEUE: usize = 64;
 
 #[derive(Debug)]
 enum Presence {
@@ -133,6 +134,27 @@ pub enum LogWrite {
 pub struct Dispatch {
     pub permit: mpsc::OwnedPermit<CoordinatorMessage>,
     pub assignment: TaskAssignment,
+}
+
+struct ScheduleSlot<'a> {
+    host: HostId,
+    index: u32,
+    gpu: Option<&'a GpuSpec>,
+    agent: &'a AgentTx,
+    occupancy: Option<SlotOccupancy>,
+}
+
+impl ScheduleSlot<'_> {
+    fn allows(&self, job: JobId, limit: u32) -> bool {
+        self.occupancy
+            .is_none_or(|active| active.job == job && active.count < limit)
+    }
+
+    fn reserve(&mut self, job: JobId) {
+        self.occupancy
+            .get_or_insert(SlotOccupancy { job, count: 0 })
+            .count += 1;
+    }
 }
 
 struct Reservation {
@@ -422,6 +444,8 @@ impl Registry {
                     .retain(|_, answer| !answer.is_closed());
             }
         }
+        // Cancels that found an agent's queue full go out as soon as it drains.
+        self.flush_cancels();
         effects.events.extend(
             std::mem::take(&mut self.log_batches)
                 .into_iter()
@@ -653,7 +677,7 @@ impl Registry {
 
     pub fn schedule(&mut self, now: UnixMs) -> (Effects, Vec<Dispatch>) {
         self.flush_cancels();
-        let mut free = Vec::new();
+        let mut slots = Vec::new();
         let mut idle = BTreeSet::new();
         for (&host, entry) in &self.hosts {
             let Presence::Online(online) = &entry.presence else {
@@ -670,44 +694,61 @@ impl Registry {
                 idle.insert(host);
             }
             let mut seen = BTreeSet::new();
+            let mut add_slot = |index, gpu| {
+                slots.push(ScheduleSlot {
+                    host,
+                    index,
+                    gpu,
+                    agent: &online.agent,
+                    occupancy: self.jobs.occupancy(host, index),
+                });
+            };
             for gpu in &entry.spec.gpus {
-                if seen.insert(gpu.index) && !self.jobs.occupied(host, gpu.index) {
-                    free.push((host, gpu.index, Some(gpu), &online.agent));
+                if seen.insert(gpu.index) {
+                    add_slot(gpu.index, Some(gpu));
                 }
             }
-            if entry.spec.gpus.is_empty() && !self.jobs.occupied(host, 0) {
-                free.push((host, 0, None, &online.agent));
+            if entry.spec.gpus.is_empty() {
+                add_slot(0, None);
             }
         }
-        free.sort_unstable_by_key(|&(host, index, _, _)| (host, index));
+        slots.sort_unstable_by_key(|slot| (slot.host, slot.index));
 
         let mut reservations = Vec::new();
         for entry in self.jobs.entries.values() {
-            if free.is_empty() {
+            if slots.is_empty() {
                 break;
             }
             let spec = &entry.job.spec;
             let reserve_host = whole_host(spec);
-            let mut eligible: BTreeSet<_> = free
+            let limit = if reserve_host || matches!(spec, JobSpec::Distributed { .. }) {
+                1
+            } else {
+                entry.job.tasks_per_gpu
+            };
+            let mut eligible: BTreeSet<_> = slots
                 .iter()
-                .filter(|(host, _, gpu, _)| {
-                    if !entry.job.target_hosts.is_empty() && !entry.job.target_hosts.contains(host)
+                .filter(|slot| {
+                    let host = &slot.host;
+                    if !slot.allows(entry.job.id, limit)
+                        || (!entry.job.target_hosts.is_empty()
+                            && !entry.job.target_hosts.contains(host))
                     {
                         return false;
                     }
                     let host_spec = &self.hosts[host].spec;
                     if reserve_host {
                         idle.contains(host)
-                            && gpu.is_some()
+                            && slot.gpu.is_some()
                             && host_spec
                                 .gpus
                                 .iter()
                                 .all(|gpu| eligible_slot(spec, host_spec, Some(gpu)))
                     } else {
-                        eligible_slot(spec, host_spec, *gpu)
+                        eligible_slot(spec, host_spec, slot.gpu)
                     }
                 })
-                .map(|&(host, index, _, _)| (host, index))
+                .map(|slot| (slot.host, slot.index))
                 .collect();
             if eligible.is_empty() {
                 continue;
@@ -716,17 +757,18 @@ impl Registry {
             if let JobSpec::Distributed { nodes, .. } = spec {
                 let mut selected = BTreeSet::new();
                 let mut gang = Vec::new();
-                let slots = free
+                let ranks = slots
                     .iter()
-                    .filter(|(host, gpu, _, _)| eligible.contains(&(*host, *gpu)))
-                    .filter(|(host, _, _, _)| selected.insert(*host))
-                    .filter_map(|&(host, gpu, _, tx)| {
-                        tx.clone()
+                    .filter(|slot| eligible.contains(&(slot.host, slot.index)))
+                    .filter(|slot| selected.insert(slot.host))
+                    .filter_map(|slot| {
+                        slot.agent
+                            .clone()
                             .try_reserve_owned()
                             .ok()
-                            .map(|permit| (host, gpu, permit))
+                            .map(|permit| (slot.host, slot.index, permit))
                     });
-                for (task, (host, gpu, permit)) in entry.queued().zip(slots) {
+                for (task, (host, gpu, permit)) in entry.queued().zip(ranks) {
                     gang.push(Reservation {
                         task: task.id,
                         host,
@@ -743,22 +785,23 @@ impl Registry {
                     reservation.master_addr = Some(master_addr);
                     idle.remove(&reservation.host);
                 }
-                free.retain(|(host, gpu, _, _)| {
-                    !gang
-                        .iter()
-                        .any(|rank| rank.host == *host && (reserve_host || rank.gpu == *gpu))
+                slots.retain(|slot| {
+                    !gang.iter().any(|rank| {
+                        rank.host == slot.host && (reserve_host || rank.gpu == slot.index)
+                    })
                 });
                 reservations.extend(gang);
                 continue;
             }
 
             for task in entry.queued() {
-                while let Some(index) = free.iter().position(|(host, gpu, _, _)| {
-                    eligible.contains(&(*host, *gpu)) && !task.failed_on.contains(host)
+                while let Some(index) = slots.iter().position(|slot| {
+                    eligible.contains(&(slot.host, slot.index))
+                        && !task.failed_on.contains(&slot.host)
                 }) {
-                    let (host, gpu, _, tx) = free.swap_remove(index);
-                    eligible.remove(&(host, gpu));
-                    match tx.clone().try_reserve_owned() {
+                    let slot = &mut slots[index];
+                    let (host, gpu) = (slot.host, slot.index);
+                    match slot.agent.clone().try_reserve_owned() {
                         Ok(permit) => {
                             reservations.push(Reservation {
                                 task: task.id,
@@ -769,13 +812,19 @@ impl Registry {
                             });
                             idle.remove(&host);
                             if reserve_host {
-                                free.retain(|(other, _, _, _)| *other != host);
+                                slots.retain(|other| other.host != host);
                                 eligible.retain(|(other, _)| *other != host);
+                            } else {
+                                slot.reserve(entry.job.id);
+                                if !slot.allows(entry.job.id, limit) {
+                                    slots.swap_remove(index);
+                                    eligible.remove(&(host, gpu));
+                                }
                             }
                             break;
                         }
                         Err(_) => {
-                            free.retain(|(other, _, _, _)| *other != host);
+                            slots.retain(|other| other.host != host);
                             eligible.retain(|(other, _)| *other != host);
                         }
                     }
@@ -818,6 +867,7 @@ impl Registry {
             dispatches.push(Dispatch {
                 permit,
                 assignment: TaskAssignment {
+                    tasks_per_gpu: entry.job.tasks_per_gpu,
                     task_id: id,
                     job_id: task.job_id,
                     attempt: task.attempt,

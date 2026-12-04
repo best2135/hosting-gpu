@@ -251,9 +251,13 @@ pub enum AgentMessage {
 pub enum CoordinatorMessage {
     Welcome { owner: UserLogin },
     /// The owner paused or resumed the host from the dashboard.
-    SetPaused { paused: bool },
-    /// Run this task on `assignment.gpu_index`. One task per GPU.
-    AssignTask { assignment: TaskAssignment },
+    SetPaused {
+        paused: bool,
+    },
+    /// Run this task on `assignment.gpu_index`.
+    AssignTask {
+        assignment: TaskAssignment,
+    },
     /// Kill the engine for this attempt and send `TaskFinished` with `Cancelled`.
     CancelTask { task_id: TaskId, attempt: u32 },
     /// The owner added an engine from the dashboard. `path` is the executable
@@ -522,6 +526,7 @@ mod tests {
                 video_crf: Some(18),
             },
             JobSpec::Unity {
+                task_count: 3,
                 project_dir: ".".into(),
                 execute_method: "BuildTool.Run".into(),
                 build_target: Some("Linux64".into()),
@@ -574,6 +579,8 @@ mod tests {
                 frames: vec![1, 2, 3],
             },
             TaskPayload::Unity {
+                task_index: 1,
+                task_count: 3,
                 project_dir: "Proj".into(),
                 execute_method: "Bake.Run".into(),
                 build_target: None,
@@ -639,6 +646,18 @@ mod tests {
         assert!(matches!(
             unity_spec,
             JobSpec::Unity {
+                task_count: 1,
+                no_graphics: false,
+                ..
+            }
+        ));
+
+        let unity_payload: TaskPayload = serde_json::from_str(old_unity_spec).unwrap();
+        assert!(matches!(
+            unity_payload,
+            TaskPayload::Unity {
+                task_index: 0,
+                task_count: 1,
                 no_graphics: false,
                 ..
             }
@@ -752,6 +771,49 @@ mod tests {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn older_job_records_requests_and_assignments_default_to_one_task_per_gpu() {
+        use serde_json::json;
+
+        let spec = json!({"engine": "unity", "project_dir": ".", "execute_method": "Build.Run"});
+        let request: CreateJob = serde_json::from_value(json!({
+            "name": "Unity",
+            "spec": spec,
+            "inputs": [],
+            "target_hosts": []
+        }))
+        .unwrap();
+        assert_eq!(request.tasks_per_gpu, 1);
+
+        let job_id = JobId(Uuid::nil());
+        let job: Job = serde_json::from_value(json!({
+            "id": job_id,
+            "name": "Unity",
+            "submitter": "alice",
+            "spec": spec,
+            "target_hosts": [],
+            "status": "queued",
+            "tasks_total": 1,
+            "tasks_succeeded": 0,
+            "frames_total": 0,
+            "frames_done": 0,
+            "created_at": 42,
+        }))
+        .unwrap();
+        assert_eq!(job.tasks_per_gpu, 1);
+
+        let assignment: TaskAssignment = serde_json::from_value(json!({
+            "task_id": TaskId(Uuid::nil()),
+            "job_id": job_id,
+            "attempt": 1,
+            "gpu_index": 0,
+            "inputs": [],
+            "payload": spec,
+        }))
+        .unwrap();
+        assert_eq!(assignment.tasks_per_gpu, 1);
     }
 
     #[test]
@@ -1008,6 +1070,9 @@ pub enum JobSpec {
         video_crf: Option<u8>,
     },
     Unity {
+        #[serde(default = "default_one")]
+        #[ts(as = "Option<u32>", optional)]
+        task_count: u32,
         project_dir: String,
         execute_method: String,
         #[serde(default)]
@@ -1072,6 +1137,10 @@ pub enum JobSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CreateJob {
+    /// Maximum concurrent tasks from the same job on one GPU or CPU slot.
+    #[serde(default = "default_one")]
+    #[ts(as = "Option<u32>", optional)]
+    pub tasks_per_gpu: u32,
     pub name: String,
     pub spec: JobSpec,
     pub inputs: Vec<InputFile>,
@@ -1082,6 +1151,9 @@ pub struct CreateJob {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Job {
+    /// Maximum concurrent tasks from the same job on one GPU or CPU slot.
+    #[serde(default = "default_one")]
+    pub tasks_per_gpu: u32,
     pub id: JobId,
     pub name: String,
     pub submitter: UserLogin,
@@ -1149,6 +1221,10 @@ pub enum TaskPayload {
         frames: Vec<i32>,
     },
     Unity {
+        #[serde(default)]
+        task_index: u32,
+        #[serde(default = "default_one")]
+        task_count: u32,
         project_dir: String,
         execute_method: String,
         #[serde(default)]
@@ -1231,6 +1307,9 @@ pub struct Task {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TaskAssignment {
+    /// Maximum concurrent tasks from the same job on one GPU or CPU slot.
+    #[serde(default = "default_one")]
+    pub tasks_per_gpu: u32,
     pub task_id: TaskId,
     pub job_id: JobId,
     pub attempt: u32,

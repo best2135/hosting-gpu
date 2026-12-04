@@ -486,11 +486,24 @@ impl CoordinatorClient {
         spec: JobSpec,
         input_paths: &[PathBuf],
         target_hosts: Vec<HostId>,
+        tasks_per_gpu: u32,
         options: WaitOptions,
     ) -> anyhow::Result<SubmitOutcome> {
+        // Reject what the coordinator would refuse before uploading a whole project.
+        anyhow::ensure!(
+            (1..=8).contains(&tasks_per_gpu),
+            "tasks_per_gpu must be between 1 and 8"
+        );
+        if let JobSpec::Unity { task_count, .. } = &spec {
+            anyhow::ensure!(
+                (1..=256).contains(task_count),
+                "task_count must be between 1 and 256"
+            );
+        }
         let inputs = self.upload_inputs(input_paths).await?;
         let job = self
             .create_job(&CreateJob {
+                tasks_per_gpu,
                 name,
                 spec,
                 inputs,
@@ -826,6 +839,7 @@ mod tests {
         let fresh_hash = BlobHash(hex::encode(Sha256::digest(b"new-blob-bytes")));
         let detail = JobDetail {
             job: Job {
+                tasks_per_gpu: 1,
                 id: job_id,
                 name: "test".into(),
                 submitter: UserLogin("u@local".into()),

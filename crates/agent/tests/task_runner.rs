@@ -445,6 +445,7 @@ fn make_assignment(
     frames: Vec<i32>,
 ) -> TaskAssignment {
     TaskAssignment {
+        tasks_per_gpu: 1,
         task_id: TaskId(Uuid::new_v4()),
         job_id: JobId(Uuid::new_v4()),
         attempt: 1,
@@ -1041,6 +1042,7 @@ PY
     let job_id = JobId(Uuid::new_v4());
     let task_id = TaskId(Uuid::new_v4());
     let assignment = TaskAssignment {
+        tasks_per_gpu: 1,
         task_id,
         job_id,
         attempt: 1,
@@ -1173,6 +1175,7 @@ async fn blender_overrides_samples_and_resolution() {
 
     let task_id = TaskId(Uuid::new_v4());
     let assignment = TaskAssignment {
+        tasks_per_gpu: 1,
         task_id,
         job_id: JobId(Uuid::new_v4()),
         attempt: 1,
@@ -1235,6 +1238,7 @@ async fn whole_host_task_refuses_other_gpu_slot_and_cancels_cleanly() {
     let whole_id = TaskId(Uuid::new_v4());
     coord.send(CoordinatorMessage::AssignTask {
         assignment: TaskAssignment {
+            tasks_per_gpu: 1,
             task_id: whole_id,
             job_id: JobId(Uuid::new_v4()),
             attempt: 1,
@@ -1262,6 +1266,7 @@ async fn whole_host_task_refuses_other_gpu_slot_and_cancels_cleanly() {
     let other_id = TaskId(Uuid::new_v4());
     coord.send(CoordinatorMessage::AssignTask {
         assignment: TaskAssignment {
+            tasks_per_gpu: 1,
             task_id: other_id,
             job_id: JobId(Uuid::new_v4()),
             attempt: 1,

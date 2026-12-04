@@ -122,6 +122,9 @@ enum Cmd {
         env: Vec<String>,
         #[arg(long, default_value_t = 1)]
         tasks: u32,
+        /// Maximum concurrent tasks from this job per GPU or CPU slot. Whole-host jobs run one.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
+        tasks_per_gpu: u32,
         #[arg(long)]
         min_vram_gb: Option<f64>,
         #[arg(long)]
@@ -148,6 +151,9 @@ enum Cmd {
         env: Vec<String>,
         #[arg(long, default_value_t = 1)]
         tasks: u32,
+        /// Maximum concurrent tasks from this job per GPU or CPU slot. Whole-host jobs run one.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
+        tasks_per_gpu: u32,
         #[arg(long)]
         cpu: bool,
         #[arg(long)]
@@ -302,6 +308,12 @@ enum Cmd {
     },
     /// Submit a Unity batchmode build or GPU render/lightmap job.
     RunUnity {
+        /// Number of Unity tasks. Use TASK_INDEX and TASK_COUNT to split the work.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=256))]
+        task_count: u32,
+        /// Maximum concurrent Unity tasks from this job per GPU.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
+        tasks_per_gpu: u32,
         #[arg(long)]
         execute_method: String,
         #[arg(long, default_value = ".")]
@@ -588,6 +600,7 @@ async fn main() -> anyhow::Result<()> {
             inputs,
             env,
             tasks,
+            tasks_per_gpu,
             min_vram_gb,
             min_cuda,
             whole_host,
@@ -610,6 +623,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &inputs,
                     parse_hosts(&target_hosts)?,
+                    tasks_per_gpu,
                     WaitOptions {
                         wait_completion: wait || out_dir.is_some(),
                         wait_session_ready: false,
@@ -626,6 +640,7 @@ async fn main() -> anyhow::Result<()> {
             inputs,
             env,
             tasks,
+            tasks_per_gpu,
             cpu,
             min_vram_gb,
             min_cuda,
@@ -652,6 +667,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &inputs,
                     parse_hosts(&target_hosts)?,
+                    tasks_per_gpu,
                     WaitOptions {
                         wait_completion: wait || out_dir.is_some(),
                         wait_session_ready: false,
@@ -699,6 +715,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &inputs,
                     parse_hosts(&target_hosts)?,
+                    1,
                     WaitOptions {
                         wait_completion: false,
                         wait_session_ready: !no_wait,
@@ -743,6 +760,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &inputs,
                     parse_hosts(&target_hosts)?,
+                    1,
                     WaitOptions {
                         wait_completion: wait || out_dir.is_some(),
                         wait_session_ready: false,
@@ -813,6 +831,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &all_inputs,
                     parse_hosts(&target_hosts)?,
+                    1,
                     WaitOptions {
                         wait_completion: wait || out_dir.is_some(),
                         wait_session_ready: false,
@@ -856,6 +875,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &inputs,
                     parse_hosts(&target_hosts)?,
+                    1,
                     WaitOptions::default(),
                 )
                 .await?;
@@ -863,6 +883,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::RunUnity {
             execute_method,
+            task_count,
+            tasks_per_gpu,
             project_dir,
             name,
             build_target,
@@ -876,6 +898,7 @@ async fn main() -> anyhow::Result<()> {
                 bail!("project_dir cannot be empty");
             }
             let spec = JobSpec::Unity {
+                task_count,
                 project_dir,
                 execute_method: execute_method.clone(),
                 build_target,
@@ -889,6 +912,7 @@ async fn main() -> anyhow::Result<()> {
                     spec,
                     &inputs,
                     parse_hosts(&target_hosts)?,
+                    tasks_per_gpu,
                     WaitOptions::default(),
                 )
                 .await?;

@@ -7,7 +7,9 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { cn } from "@/lib/utils"
 import { parseShellArgs } from "@/lib/workloads"
 import {
+  MAX_TASKS_PER_GPU,
   isEnvKeyInvalid,
+  parseWholeNumber,
   parseGpuConstraints,
   parseVideoCrf,
   parseVideoFps,
@@ -16,6 +18,66 @@ import {
   type VideoDraft,
 } from "./model"
 import { VIDEO_CRF_PRESETS, VIDEO_FPS_PRESETS, type Preset } from "./presets"
+
+/** Task count plus how many of those tasks may share one GPU. */
+export function ParallelTaskFields({
+  idPrefix,
+  tasks,
+  perGpu,
+  maxTasks,
+  disabled,
+  perGpuDisabled,
+  onChange,
+}: {
+  idPrefix: string
+  tasks: string
+  perGpu: string
+  maxTasks: number
+  disabled?: boolean
+  /** Whole-host tasks take every GPU, so they can't share one. */
+  perGpuDisabled?: boolean
+  onChange: (patch: { tasks?: string; perGpu?: string }) => void
+}) {
+  return (
+    <FieldGrid>
+      <Field label="Parallel tasks" htmlFor={`${idPrefix}-tasks`} aside={`1–${maxTasks}`}>
+        <Input
+          id={`${idPrefix}-tasks`}
+          type="number"
+          min={1}
+          max={maxTasks}
+          step={1}
+          value={tasks}
+          disabled={disabled}
+          aria-invalid={parseWholeNumber(tasks, 1, maxTasks) === null}
+          onChange={(event) => onChange({ tasks: event.target.value })}
+        />
+      </Field>
+      <Field
+        label="Tasks per GPU"
+        htmlFor={`${idPrefix}-per-gpu`}
+        aside={`1–${MAX_TASKS_PER_GPU}`}
+        hint={
+          perGpuDisabled
+            ? "Whole-host tasks use every GPU, so they run one at a time."
+            : "Run several of these tasks side by side on one GPU. Use 2–3 for light work such as screenshots or small voice models."
+        }
+      >
+        <Input
+          id={`${idPrefix}-per-gpu`}
+          type="number"
+          min={1}
+          max={MAX_TASKS_PER_GPU}
+          step={1}
+          value={perGpuDisabled ? "1" : perGpu}
+          disabled={disabled || perGpuDisabled}
+          aria-invalid={!perGpuDisabled && parseWholeNumber(perGpu, 1, MAX_TASKS_PER_GPU) === null}
+          onChange={(event) => onChange({ perGpu: event.target.value })}
+        />
+      </Field>
+    </FieldGrid>
+  )
+}
 
 export function Segmented<T extends string>({
   value,

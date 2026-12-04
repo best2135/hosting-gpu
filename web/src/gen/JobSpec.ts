@@ -62,7 +62,7 @@ video_fps: number | null,
 /**
  * Optional H.264 CRF quality (0 lossless - 51 worst). Defaults to 18 when omitted.
  */
-video_crf: number | null, } | { "engine": "unity", project_dir: string, execute_method: string, build_target: string | null, engine_version: string | null, extra_args: Array<string>, 
+video_crf: number | null, } | { "engine": "unity", task_count?: number, project_dir: string, execute_method: string, build_target: string | null, engine_version: string | null, extra_args: Array<string>, 
 /**
  * Pass `-nographics` (disables GPU; false by default so GPU lightmaps/renders work).
  */

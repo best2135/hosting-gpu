@@ -7,4 +7,8 @@ import type { TaskPayload } from "./TaskPayload";
 /**
  * Everything an agent needs to run one attempt.
  */
-export type TaskAssignment = { task_id: TaskId, job_id: JobId, attempt: number, gpu_index: number, inputs: Array<InputFile>, payload: TaskPayload, };
+export type TaskAssignment = { 
+/**
+ * Maximum concurrent tasks from the same job on one GPU or CPU slot.
+ */
+tasks_per_gpu: number, task_id: TaskId, job_id: JobId, attempt: number, gpu_index: number, inputs: Array<InputFile>, payload: TaskPayload, };

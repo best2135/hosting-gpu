@@ -64,6 +64,7 @@ export const sampleEntries: HostEntry[] = Array.from({ length: 6 }, (_, i) => ({
 }))
 
 export const sampleJob: Job = {
+  tasks_per_gpu: 1,
   id: "00000000-0000-0000-0000-000000000100",
   name: "kitchen_interior.blend",
   submitter: "friend@github",

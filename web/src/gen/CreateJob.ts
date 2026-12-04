@@ -6,7 +6,11 @@ import type { JobSpec } from "./JobSpec";
 /**
  * `POST /api/jobs`. Every input blob must already be uploaded.
  */
-export type CreateJob = { name: string, spec: JobSpec, inputs: Array<InputFile>, 
+export type CreateJob = { 
+/**
+ * Maximum concurrent tasks from the same job on one GPU or CPU slot.
+ */
+tasks_per_gpu?: number, name: string, spec: JobSpec, inputs: Array<InputFile>, 
 /**
  * Empty means any host with the engine.
  */

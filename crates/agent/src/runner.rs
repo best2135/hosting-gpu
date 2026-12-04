@@ -18,8 +18,8 @@ use std::{
 
 use anyhow::Context;
 use protocol::{
-    AgentMessage, BlobHash, CyclesDevice, Engine, EngineInstall, EnvVar, HostCapabilities,
-    InputFile, JobId, OutputFile, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload,
+    AgentMessage, BlobHash, CyclesDevice, Engine, EngineInstall, EnvVar, HostCapabilities, JobId,
+    OutputFile, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -75,7 +75,6 @@ pub enum CancelReason {
 pub enum TaskEvent {
     Message(Box<AgentMessage>),
     Done {
-        gpu_index: u32,
         task_id: TaskId,
         attempt: u32,
         outcome: Option<TaskOutcome>,
@@ -123,12 +122,10 @@ pub async fn run_task(
 ) {
     let task_id = assignment.task_id;
     let attempt = assignment.attempt;
-    let gpu_index = assignment.gpu_index;
 
     let outcome = run_attempt(&assignment, &env, &blobs, &state, &events, &mut cancel_rx).await;
 
     let _ = events.send(TaskEvent::Done {
-        gpu_index,
         task_id,
         attempt,
         outcome,
@@ -162,7 +159,7 @@ async fn run_attempt(
         }
     };
 
-    if let Err(outcome) = stage_inputs(&assignment.inputs, blobs, work.path(), cancel_rx).await {
+    if let Err(outcome) = stage_inputs(assignment, blobs, work.path(), cancel_rx).await {
         work.remove().await;
         return outcome;
     }
@@ -504,6 +501,8 @@ fn prepare_run(
         }
 
         TaskPayload::Unity {
+            task_index,
+            task_count,
             project_dir,
             execute_method,
             build_target,
@@ -533,23 +532,16 @@ fn prepare_run(
                 *no_graphics,
             );
 
-            let mut envs = vec![
-                (
-                    OsString::from("OUT_DIR"),
-                    work_dir.join("out").into_os_string(),
-                ),
-                (OsString::from("WORK_DIR"), work_dir.as_os_str().to_owned()),
-                (
-                    OsString::from("JOB_ID"),
-                    OsString::from(assignment.job_id.0.to_string()),
-                ),
-            ];
-            if env.gpu_count > 0 {
-                envs.push((
-                    OsString::from("CUDA_VISIBLE_DEVICES"),
-                    OsString::from(assignment.gpu_index.to_string()),
-                ));
-            }
+            let envs = command_env(
+                work_dir,
+                assignment.job_id,
+                *task_index,
+                *task_count,
+                &[],
+                assignment.gpu_index,
+                env.gpu_count,
+                false,
+            );
 
             Ok(PreparedRun {
                 label: "unity",
@@ -1028,12 +1020,14 @@ fn outcome_for_cancel(reason: CancelReason) -> Option<TaskOutcome> {
 }
 
 async fn stage_inputs(
-    inputs: &[InputFile],
+    assignment: &TaskAssignment,
     blobs: &BlobStore,
     work_dir: &Path,
     cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
 ) -> Result<(), Option<TaskOutcome>> {
-    for input in inputs {
+    // Unity may rewrite project files on import. Keep the staged inputs private to the attempt.
+    let allow_hard_links = !matches!(assignment.payload, TaskPayload::Unity { .. });
+    for input in &assignment.inputs {
         let rel = validate_rel_path(&input.rel_path).map_err(|e| {
             Some(TaskOutcome::Failed {
                 error: format!("invalid input path {:?}: {e:#}", input.rel_path),
@@ -1051,22 +1045,24 @@ async fn stage_inputs(
         };
 
         let dest = work_dir.join(&rel);
-        stage_file(&cached, &dest).await.map_err(|e| {
-            Some(TaskOutcome::Failed {
-                error: format!("staging input {}: {e:#}", input.rel_path),
-            })
-        })?;
+        stage_file(&cached, &dest, allow_hard_links)
+            .await
+            .map_err(|e| {
+                Some(TaskOutcome::Failed {
+                    error: format!("staging input {}: {e:#}", input.rel_path),
+                })
+            })?;
     }
     Ok(())
 }
 
-async fn stage_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
+async fn stage_file(src: &Path, dest: &Path, allow_hard_links: bool) -> anyhow::Result<()> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    if tokio::fs::hard_link(src, dest).await.is_ok() {
+    if allow_hard_links && tokio::fs::hard_link(src, dest).await.is_ok() {
         return Ok(());
     }
     tokio::fs::copy(src, dest)
@@ -2807,6 +2803,7 @@ mod tests {
 
     fn assignment(payload: TaskPayload) -> TaskAssignment {
         TaskAssignment {
+            tasks_per_gpu: 1,
             task_id: TaskId(Uuid::new_v4()),
             job_id: JobId(Uuid::nil()),
             attempt: 3,
@@ -2814,6 +2811,33 @@ mod tests {
             inputs: vec![],
             payload,
         }
+    }
+
+    #[test]
+    fn unity_receives_the_same_shard_environment_as_a_script() {
+        let (base, state) = temp_state();
+        let a = assignment(TaskPayload::Unity {
+            task_index: 2,
+            task_count: 4,
+            project_dir: ".".into(),
+            execute_method: "ScreenshotCapture.Run".into(),
+            build_target: None,
+            engine_version: Some("6000.0".into()),
+            extra_args: vec![],
+            no_graphics: false,
+        });
+        let work = state.work_dir(a.task_id, a.attempt);
+        let mut env = docker_env(false, false);
+        env.engines.push(EngineInstall {
+            engine: Engine::Unity,
+            path: "/opt/6000.0.42f1/Editor/Unity".into(),
+            version: "6000.0.42f1".into(),
+            source: Default::default(),
+        });
+        let prepared = prepare_run(&a, &env, &work, &base.join("cache"), &state).unwrap();
+        assert!(prepared.envs.contains(&("TASK_INDEX".into(), "2".into())));
+        assert!(prepared.envs.contains(&("TASK_COUNT".into(), "4".into())));
+        assert!(!prepared.args.contains(&"-nographics".into()));
     }
 
     fn session_payload(persist_workspace: bool, use_gpu: bool) -> TaskPayload {
