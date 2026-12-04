@@ -46,6 +46,52 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
    - Fetch outputs locally: `download_outputs` / `hosting-gpu download <job_id> <out_dir>` (or pass `download_to` / `--out-dir`).
    - Stop a running session or job when done: `cancel_job` / `hosting-gpu cancel <job_id>`.
 
+## Unity screenshots across many projects or scenes
+
+1. Stage each project without `Library/`, `Temp/`, `Logs/`, or `obj/`. Copy [ScreenshotCapture.cs](assets/ScreenshotCapture.cs) into `Assets/Editor/ScreenshotCapture.cs` inside the staged project.
+2. Upload the staged project directory as one input. Set `project_dir` to its basename and `engine_version` to the `m_EditorVersion` in `ProjectSettings/ProjectVersion.txt`. For example, call `run_unity` with these arguments, substituting your project path and version.
+
+   ```json
+   {
+     "inputs": ["/tmp/staged/MyGame"],
+     "project_dir": "MyGame",
+     "engine_version": "6000.2.15f1",
+     "execute_method": "ScreenshotCapture.Run",
+     "no_graphics": false,
+     "task_count": 8,
+     "tasks_per_gpu": 2
+   }
+   ```
+
+3. Submit one job per project. Within a project, each shard captures the scenes where `scene_index % TASK_COUNT == TASK_INDEX`. The script uses enabled build settings scenes, or all scenes under `Assets/` if the list is empty. It writes one 1920×1080 PNG per enabled camera to `$OUT_DIR/<scene>/<camera>.png`. Use `get_job` and `download_outputs` to collect the files.
+
+## Voice clips and local model batches
+
+Use `list_hosts` to find a host with `capabilities.docker_gpu`. Start with `tasks_per_gpu: 2` or `3` for small models that fit together in VRAM. Models fetched through Hugging Face Hub use the shared `HF_HOME=/cache/huggingface` on each host, so the host can reuse the first download across shards and jobs.
+
+For Kokoro voice clips, put one line of text per clip in `lines.txt`. Save this as `voice_clips.py`. Use a CUDA image with Kokoro, NumPy, SoundFile, and eSpeak NG installed. See the [Kokoro device examples](https://github.com/hexgrad/kokoro/blob/main/examples/device_examples.py).
+
+```python
+import os
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from kokoro import KPipeline
+
+index = int(os.environ["TASK_INDEX"])
+count = int(os.environ["TASK_COUNT"])
+lines = Path("/work/lines.txt").read_text(encoding="utf-8").splitlines()
+synthesize = KPipeline(lang_code="a", device="cuda")
+for number in range(index, len(lines), count):
+    text = lines[number].strip()
+    if text:
+        segments = [audio.cpu().numpy() for _, _, audio in synthesize(text, voice="af_heart")]
+        sf.write(f"/outputs/line-{number + 1:06d}.wav", np.concatenate(segments), 24000)
+```
+
+Call `run_container` with the image, `inputs: ["lines.txt", "voice_clips.py"]`, `command: ["python", "/work/voice_clips.py"]`, `use_gpu: true`, `tasks: 8`, and `tasks_per_gpu: 2`. The line number keeps artifact names unique across shards. For Whisper, upload a manifest of audio paths together with the audio. Use the same shard loop with a Whisper image, and write each transcript to its own file in `/outputs`. A [faster-whisper](https://github.com/SYSTRAN/faster-whisper#model-download) image can fetch its model through the same Hugging Face cache.
+
 ## Coordinator Resolution Order
 
 Both the MCP server and CLI resolve the coordinator URL in this order:

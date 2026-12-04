@@ -16,7 +16,7 @@ Source: a read of Flamenco at commit `76806d0` (projects.blender.org/studio/flam
 ## Change
 
 - Push, not poll. Flamenco workers poll every 20 s. We already hold a WebSocket per agent, so the coordinator sends `AssignTask` and `CancelTask` the moment a host goes idle or a job arrives, plus a 10 s reconciliation sweep.
-- Schedule per `(host_id, gpu_index)`, one task per GPU.
+- Schedule one task per GPU by default. A job can set `tasks_per_gpu` to run more of its own tasks on that GPU or on a CPU-only host’s single slot.
 - Each dispatch increments `Task.attempt`. Agent reports and uploads carry the attempt, and the coordinator drops any that are stale. This stops a reconnecting zombie agent from committing output twice.
 - Pausing a host kills the task and requeues it immediately with no retry penalty. Flamenco waits for the task to finish.
 - Typed Rust `JobSpec` enum per engine instead of Flamenco's JavaScript job compiler scripts.

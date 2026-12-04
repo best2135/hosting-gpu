@@ -40,7 +40,7 @@ Every input and output file is a blob named by the lowercase hex SHA-256 of its 
 
 ## Agent protocol
 
-1. The coordinator sends `AssignTask` to a host that is online, not paused, has Blender, and has a free GPU. One task per GPU. A host is `busy` while any of its GPUs runs a task.
+1. The coordinator sends `AssignTask` to a host that is online, not paused, has Blender, and has a GPU with capacity for the job. By default each GPU runs one task. A job can set `tasks_per_gpu` to let its own tasks share a GPU. A host is `busy` while any of its GPUs runs a task.
 2. The agent downloads missing input blobs into its cache (`~/.cache/hosting-gpu-agent/blobs`), builds a fresh work dir per attempt, and starts Blender with `CUDA_VISIBLE_DEVICES=<gpu_index>`. It sends `TaskStarted`.
 3. While Blender runs, the agent sends `TaskProgress` and batched `TaskLog`.
 4. On exit 0, the agent uploads every output (`POST /api/blobs/missing`, then `PUT` each missing one) and sends `TaskFinished` with `Succeeded { outputs }`. Otherwise it sends `Failed { error }` with the last log lines.
