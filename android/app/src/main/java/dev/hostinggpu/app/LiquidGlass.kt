@@ -326,7 +326,7 @@ fun LiquidGlassSurface(
             Box(Modifier.matchParentSize().background(fallbackFill))
         }
 
-        // Crisp 0.85dp diagonal specular border only — zero hazy interior fill.
+        // Crisp 0.85dp diagonal specular border only, no hazy interior fill.
         Box(
             Modifier
                 .matchParentSize()

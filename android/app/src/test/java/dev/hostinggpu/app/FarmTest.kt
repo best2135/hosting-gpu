@@ -112,4 +112,11 @@ class FarmTest {
         assertTrue(isImageArtifact("out/frame_00001.png"))
         assertTrue(!isImageArtifact("out/output.mp4"))
     }
+
+    @Test
+    fun decodesFloatPowerLimitFromRustCoordinator() {
+        val raw = """{"index":0,"name":"NVIDIA GeForce RTX 3080","vendor":"nvidia","vram_bytes":12884901888,"driver_version":"610.62","cuda_version":"13.3","power_limit_w":250.0}"""
+        val gpu = CoordinatorJson.decodeFromString<GpuSpec>(raw)
+        assertEquals(250.0, gpu.powerLimitW)
+    }
 }
