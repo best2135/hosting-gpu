@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,10 +48,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -222,27 +227,30 @@ fun ChatContent(
 
     Box(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         Column(Modifier.fillMaxSize()) {
-            Box(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp)) {
+            Box(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 4.dp)) {
                 TopBar(topBar) {
-                    if (bot != null) {
-                        val working = bot == ChatBot.Working
-                        val label = when (bot) {
-                            ChatBot.Unavailable -> "Bot not set up"
-                            ChatBot.Working -> "$BOT_NAME is working"
-                            ChatBot.Idle -> "$BOT_NAME is idle"
-                        }
-                        Pill(
-                            Tone(
-                                label,
-                                if (working) farmColors.busy else farmColors.mutedForeground,
-                                if (working) farmColors.busyFg else farmColors.mutedForeground,
-                            ),
-                        )
+                    // The status sits beside the title, and drops under it when both don't fit between the corners.
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Chat", style = MaterialTheme.typography.headlineSmall, maxLines = 1)
+                        if (bot != null) BotStatus(bot)
                     }
                 }
             }
             LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    // Older messages fade out at the header's edge instead of being cut off under it.
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        val fade = 16.dp.toPx() / size.height
+                        drawRect(Brush.verticalGradient(0f to Color.Transparent, fade to Color.Black), blendMode = BlendMode.DstIn)
+                    },
                 list,
                 PaddingValues(
                     start = 16.dp,
@@ -306,6 +314,23 @@ fun ChatContent(
             }
         }
     }
+}
+
+@Composable
+private fun BotStatus(bot: ChatBot) {
+    val working = bot == ChatBot.Working
+    val label = when (bot) {
+        ChatBot.Unavailable -> "Bot not set up"
+        ChatBot.Working -> "$BOT_NAME is working"
+        ChatBot.Idle -> "$BOT_NAME is idle"
+    }
+    Pill(
+        Tone(
+            label,
+            if (working) farmColors.busy else farmColors.mutedForeground,
+            if (working) farmColors.busyFg else farmColors.mutedForeground,
+        ),
+    )
 }
 
 /** Offers the bot's handle while the `@` word at the caret could still become it. */
