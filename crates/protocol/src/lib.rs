@@ -211,22 +211,50 @@ pub struct Host {
 pub enum AgentMessage {
     /// `host_id` is generated once by the agent and kept in its state file,
     /// so a reconnect updates the same host instead of adding a new one.
-    Hello { host_id: HostId, spec: HostSpec, paused: bool },
-    Telemetry { sample: Telemetry },
+    Hello {
+        host_id: HostId,
+        spec: HostSpec,
+        paused: bool,
+    },
+    Telemetry {
+        sample: Telemetry,
+    },
     /// The owner paused or resumed the host locally.
-    PausedChanged { paused: bool },
+    PausedChanged {
+        paused: bool,
+    },
     /// The engine process for this attempt has started.
-    TaskStarted { task_id: TaskId, attempt: u32 },
+    TaskStarted {
+        task_id: TaskId,
+        attempt: u32,
+    },
     /// `frames_done` counts finished frames in this task. `frame_progress`
     /// is how far through the current frame the engine is, from 0 to 1.
-    TaskProgress { task_id: TaskId, attempt: u32, frames_done: u32, frame_progress: Option<f32> },
+    TaskProgress {
+        task_id: TaskId,
+        attempt: u32,
+        frames_done: u32,
+        frame_progress: Option<f32>,
+    },
     /// New engine output lines, stdout and stderr merged, oldest first.
-    TaskLog { task_id: TaskId, attempt: u32, lines: Vec<String> },
+    TaskLog {
+        task_id: TaskId,
+        attempt: u32,
+        lines: Vec<String>,
+    },
     /// Sent once per attempt. On success every output blob is already uploaded.
-    TaskFinished { task_id: TaskId, attempt: u32, outcome: TaskOutcome },
+    TaskFinished {
+        task_id: TaskId,
+        attempt: u32,
+        outcome: TaskOutcome,
+    },
     /// Interactive session container is listening and ready to receive proxied traffic.
     /// `upstream_url` is the host-reachable HTTP base URL (e.g. `http://100.64.0.12:41234` or `http://127.0.0.1:41234`).
-    TaskEndpoint { task_id: TaskId, attempt: u32, upstream_url: String },
+    TaskEndpoint {
+        task_id: TaskId,
+        attempt: u32,
+        upstream_url: String,
+    },
     /// Owner paused a host running an AI/session workload; agent sent SIGTERM and is waiting
     /// until `deadline_at` (e.g. 60s grace) before SIGKILL.
     TaskReclaiming {
@@ -237,10 +265,15 @@ pub enum AgentMessage {
     },
     /// The engine list after an owner added or removed one. Sent before the
     /// `EngineChangeResult` it belongs to.
-    EnginesChanged { engines: Vec<EngineInstall> },
+    EnginesChanged {
+        engines: Vec<EngineInstall>,
+    },
     /// Answers the `AddEngine` or `RemoveEngine` with the same `request_id`,
     /// with the install added or removed, or why the agent refused.
-    EngineChangeResult { request_id: Uuid, result: Result<EngineInstall, String> },
+    EngineChangeResult {
+        request_id: Uuid,
+        result: Result<EngineInstall, String>,
+    },
 }
 
 /// Coordinator to agent.
@@ -249,7 +282,9 @@ pub enum AgentMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
 pub enum CoordinatorMessage {
-    Welcome { owner: UserLogin },
+    Welcome {
+        owner: UserLogin,
+    },
     /// The owner paused or resumed the host from the dashboard.
     SetPaused {
         paused: bool,
@@ -259,7 +294,10 @@ pub enum CoordinatorMessage {
         assignment: TaskAssignment,
     },
     /// Kill the engine for this attempt and send `TaskFinished` with `Cancelled`.
-    CancelTask { task_id: TaskId, attempt: u32 },
+    CancelTask {
+        task_id: TaskId,
+        attempt: u32,
+    },
     /// The owner added an engine from the dashboard. `path` is the executable
     /// or a folder that holds it, as typed on the host's OS.
     AddEngine {
@@ -271,7 +309,10 @@ pub enum CoordinatorMessage {
         version: Option<String>,
     },
     /// The owner removed an engine they added from the dashboard.
-    RemoveEngine { request_id: Uuid, path: String },
+    RemoveEngine {
+        request_id: Uuid,
+        path: String,
+    },
 }
 
 /// Coordinator to browser, over `/api/events`.
@@ -288,12 +329,24 @@ pub enum BrowserEvent {
         #[serde(default)]
         active_tasks: Vec<Task>,
     },
-    HostUpserted { host: Host },
-    HostTelemetry { host_id: HostId, sample: Telemetry },
-    JobUpserted { job: Job },
-    TaskUpserted { task: Task },
+    HostUpserted {
+        host: Host,
+    },
+    HostTelemetry {
+        host_id: HostId,
+        sample: Telemetry,
+    },
+    JobUpserted {
+        job: Job,
+    },
+    TaskUpserted {
+        task: Task,
+    },
     /// New log lines for a running task, for anyone watching its job.
-    TaskLog { task_id: TaskId, lines: Vec<String> },
+    TaskLog {
+        task_id: TaskId,
+        lines: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -350,38 +403,40 @@ pub struct Member {
     pub last_seen_ms: UnixMs,
 }
 
+/// `GET /api/chat`: one message in the group chat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct ImproveThread {
-    pub thread_id: String,
-    pub link: String,
-    pub title: String,
-    pub status: String,
-    pub messages: Vec<ImproveMessage>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct ImproveMessage {
-    pub role: ImproveRole,
+pub struct ChatMessage {
+    /// Increases with each message, so `?after=<id>` asks for newer ones.
+    #[ts(type = "number")]
+    pub id: i64,
+    /// `None` for the bot.
+    pub author: Option<UserLogin>,
+    pub display_name: String,
     pub text: String,
-    pub created_at: Option<String>,
+    #[ts(type = "number")]
+    pub created_at_ms: UnixMs,
+    /// The message tagged the bot, so it went to T3 Code too.
+    pub to_bot: bool,
 }
 
+/// The T3 Code bot that answers chat messages tagging it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
-pub enum ImproveRole {
-    User,
-    Assistant,
-    System,
+pub enum ChatBot {
+    /// The coordinator cannot run the T3 Code CLI.
+    Unavailable,
+    Idle,
+    Working,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct ImproveState {
-    pub thread: Option<ImproveThread>,
-    pub available: bool,
+pub struct ChatState {
+    /// Oldest first.
+    pub messages: Vec<ChatMessage>,
+    pub bot: ChatBot,
 }
 
 /// `GET /api/coordinator`: how people outside the browser's own tailnet reach
@@ -493,7 +548,10 @@ mod tests {
             serde_json::from_value::<CoordinatorMessage>(old_add).unwrap(),
             CoordinatorMessage::AddEngine { version: None, .. }
         ));
-        assert_eq!(serde_json::from_value::<CoordinatorMessage>(json).unwrap(), add);
+        assert_eq!(
+            serde_json::from_value::<CoordinatorMessage>(json).unwrap(),
+            add
+        );
 
         let install = EngineInstall {
             source: EngineSource::Custom,

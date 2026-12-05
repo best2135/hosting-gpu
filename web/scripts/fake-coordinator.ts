@@ -21,8 +21,10 @@ import type { HostCapabilities } from "../src/gen/HostCapabilities.ts"
 import type { HostId } from "../src/gen/HostId.ts"
 import type { HostSpec } from "../src/gen/HostSpec.ts"
 import type { HostWithRecent } from "../src/gen/HostWithRecent.ts"
-import type { ImproveState } from "../src/gen/ImproveState.ts"
-import type { ImproveThread } from "../src/gen/ImproveThread.ts"
+import type { ChatBot } from "../src/gen/ChatBot.ts"
+import type { ChatMessage } from "../src/gen/ChatMessage.ts"
+import type { ChatState } from "../src/gen/ChatState.ts"
+import { mentionsBot } from "../src/lib/chat.ts"
 import type { Job } from "../src/gen/Job.ts"
 import type { JobDetail } from "../src/gen/JobDetail.ts"
 import type { JobId } from "../src/gen/JobId.ts"
@@ -2081,19 +2083,27 @@ function members(): Member[] {
   return [you, ...others].sort((a, b) => b.last_seen_ms - a.last_seen_ms)
 }
 
-const improveThread: ImproveThread = {
-  thread_id: "fake-improve",
-  title: "Improve hosting-gpu",
-  link: "https://app.t3.codes/threads/fake-environment/fake-improve",
-  status: "completed",
-  messages: [
-    { role: "user", text: "[from maya@github] Can we make it easier to see which GPU hosts are taking jobs?", created_at: null },
-    { role: "assistant", text: "I opened a pull request that puts available GPU hosts first. The host list still shows every machine.", created_at: null },
-    { role: "user", text: "[from alex@github] Could the job form also show how much VRAM a host has?", created_at: null },
-    { role: "assistant", text: "The host options now show VRAM beside the GPU model. I opened a separate pull request for that change.", created_at: null },
-  ],
+const chatMessages: ChatMessage[] = []
+function chat(author: string | null, display_name: string, text: string, minutesAgo: number): ChatMessage {
+  const message: ChatMessage = {
+    id: chatMessages.length + 1,
+    author,
+    display_name,
+    text,
+    created_at_ms: Date.now() - minutesAgo * MINUTE,
+    to_bot: author !== null && mentionsBot(text),
+  }
+  chatMessages.push(message)
+  return message
 }
-let improveReplies = 0
+chat("maya@github", "Maya Chen", "Anyone else seeing the 4090 box drop off overnight?", 52)
+chat("alex@github", "Alex Rivera", "Yeah, I think it's the power-saving setting. I'll flip it tonight.", 49)
+chat("maya@github", "Maya Chen", "@t3 can the host list show which GPUs are free to take jobs first?", 48)
+chat(null, "T3 Code", "Done. Free hosts now sort first and the rest keep their order: https://github.com/example/hosting-gpu/pull/42", 41)
+chat(login, me.display_name, "Nice, that's much easier to scan.", 40)
+chat("nina@github", "Nina Okafor", "Thanks! Could the job form also say how much VRAM each host has? @t3", 12)
+chat(null, "T3 Code", "Opened https://github.com/example/hosting-gpu/pull/43. The host picker now shows VRAM next to the GPU model.", 6)
+let botRuns = 0
 
 const server = createServer(async (request, response) => {
   response.on("finish", () => console.log(`${request.method} ${request.url} ${response.statusCode}`))
@@ -2143,30 +2153,27 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === "GET" && pathname === "/api/me") return json(response, 200, me)
   if (request.method === "GET" && pathname === "/api/members") return json(response, 200, members())
-  if (request.method === "GET" && pathname === "/api/improve") {
-    const thread = { ...improveThread, messages: improveThread.messages.slice(-100) }
-    return json(response, 200, { available: true, thread } satisfies ImproveState)
+  if (request.method === "GET" && pathname === "/api/chat") {
+    const after = Number(searchParams.get("after") ?? Number.NaN)
+    const messages = Number.isNaN(after) ? chatMessages.slice(-200) : chatMessages.filter((m) => m.id > after).slice(0, 200)
+    const bot: ChatBot = botRuns > 0 ? "working" : "idle"
+    return json(response, 200, { messages, bot } satisfies ChatState)
   }
-  if (request.method === "POST" && pathname === "/api/improve") {
+  if (request.method === "POST" && pathname === "/api/chat") {
     const payload = await readJson<unknown>(request)
-    if (typeof payload !== "object" || payload === null || !("message" in payload)
-      || typeof payload.message !== "string" || !payload.message.trim()) {
+    if (typeof payload !== "object" || payload === null || !("text" in payload)
+      || typeof payload.text !== "string" || !payload.text.trim()) {
       return text(response, 400, "Enter a message.")
     }
-    improveThread.messages.push({
-      role: "user", text: `[from ${login}] ${payload.message.trim()}`, created_at: new Date().toISOString(),
-    })
-    improveThread.status = "running"
-    improveReplies += 1
-    setTimeout(() => {
-      improveThread.messages.push({
-        role: "assistant", text: "This is a simulated reply from the fake coordinator.", created_at: new Date().toISOString(),
-      })
-      improveReplies -= 1
-      if (improveReplies === 0) improveThread.status = "completed"
-    }, 4_000)
-    response.writeHead(202).end()
-    return
+    const message = chat(login, me.display_name, payload.text.trim(), 0)
+    if (message.to_bot) {
+      botRuns += 1
+      setTimeout(() => {
+        chat(null, "T3 Code", "This is a simulated reply from the fake coordinator.", 0)
+        botRuns -= 1
+      }, 4_000)
+    }
+    return json(response, 201, message)
   }
   if (request.method === "GET" && pathname === "/api/hosts") return json(response, 200, hostsWithRecent())
 

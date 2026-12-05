@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use anyhow::Context;
 use protocol::{
-    Artifact, BlobHash, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Me, Member,
-    Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
+    Artifact, BlobHash, ChatMessage, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Me,
+    Member, Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
 };
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
@@ -14,10 +14,35 @@ use sqlx::{
 };
 
 use crate::{
+    chat::BOT_NAME,
     jobs::{JobChange, RenderJob},
     registry::Write,
     rollup::{GpuFold, MinuteFold},
 };
+
+/// The most chat messages one read returns.
+const CHAT_PAGE: i64 = 200;
+/// The most earlier messages forwarded with one that tags the bot.
+const CHAT_CONTEXT: i64 = 10;
+
+/// How far the chat has copied the bot's replies from its T3 thread: the run of
+/// the last copied reply, and how many of that run's replies were copied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplyCursor {
+    pub run: Option<String>,
+    pub in_run: i64,
+}
+
+fn chat_message(row: &sqlx::sqlite::SqliteRow) -> ChatMessage {
+    ChatMessage {
+        id: row.get("id"),
+        author: row.get::<Option<String>, _>("author").map(UserLogin),
+        display_name: row.get("display_name"),
+        text: row.get("text"),
+        created_at_ms: row.get("created_at_ms"),
+        to_bot: row.get("to_bot"),
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -36,26 +61,150 @@ impl Store {
         Ok(Store { pool })
     }
 
-    pub async fn improve_thread_id(&self) -> sqlx::Result<Option<String>> {
-        sqlx::query_scalar("SELECT thread_id FROM improve_thread WHERE singleton = 1")
-            .fetch_optional(&self.pool)
-            .await
+    pub async fn chat_thread(&self) -> sqlx::Result<Option<(String, ReplyCursor)>> {
+        let row = sqlx::query(
+            "SELECT thread_id, ingested_run, ingested_in_run FROM chat_thread WHERE singleton = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| {
+            let cursor = ReplyCursor {
+                run: row.get("ingested_run"),
+                in_run: row.get("ingested_in_run"),
+            };
+            (row.get("thread_id"), cursor)
+        }))
     }
 
-    pub async fn insert_improve_thread(&self, thread_id: &str) -> sqlx::Result<()> {
-        sqlx::query("INSERT INTO improve_thread (singleton, thread_id) VALUES (1, ?)")
+    pub async fn insert_chat_thread(&self, thread_id: &str) -> sqlx::Result<()> {
+        sqlx::query("INSERT INTO chat_thread (singleton, thread_id) VALUES (1, ?)")
             .bind(thread_id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    pub async fn delete_improve_thread(&self, thread_id: &str) -> sqlx::Result<()> {
-        sqlx::query("DELETE FROM improve_thread WHERE singleton = 1 AND thread_id = ?")
+    pub async fn delete_chat_thread(&self, thread_id: &str) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM chat_thread WHERE singleton = 1 AND thread_id = ?")
             .bind(thread_id)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Appends a message from `author`, or from the bot when it is `None`.
+    pub async fn insert_chat_message(
+        &self,
+        author: Option<&Me>,
+        text: &str,
+        to_bot: bool,
+        at: UnixMs,
+    ) -> sqlx::Result<ChatMessage> {
+        let mut conn = self.pool.acquire().await?;
+        Self::append_chat_message(&mut conn, author, text, to_bot, at).await
+    }
+
+    async fn append_chat_message(
+        conn: &mut SqliteConnection,
+        author: Option<&Me>,
+        text: &str,
+        to_bot: bool,
+        at: UnixMs,
+    ) -> sqlx::Result<ChatMessage> {
+        let display_name = author.map_or(BOT_NAME, |me| &me.display_name);
+        let id = sqlx::query(
+            "INSERT INTO chat_messages (author, display_name, text, created_at_ms, to_bot)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(author.map(|me| &me.login.0))
+        .bind(display_name)
+        .bind(text)
+        .bind(at)
+        .bind(to_bot)
+        .execute(conn)
+        .await?
+        .last_insert_rowid();
+        Ok(ChatMessage {
+            id,
+            author: author.map(|me| me.login.clone()),
+            display_name: display_name.to_owned(),
+            text: text.to_owned(),
+            created_at_ms: at,
+            to_bot,
+        })
+    }
+
+    /// Up to [`CHAT_PAGE`] messages, oldest first: the first ones after `after`,
+    /// or the latest ones without it.
+    pub async fn chat_messages(&self, after: Option<i64>) -> sqlx::Result<Vec<ChatMessage>> {
+        let rows = match after {
+            Some(after) => {
+                sqlx::query("SELECT * FROM chat_messages WHERE id > ? ORDER BY id LIMIT ?")
+                    .bind(after)
+                    .bind(CHAT_PAGE)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => {
+                let mut rows = sqlx::query("SELECT * FROM chat_messages ORDER BY id DESC LIMIT ?")
+                    .bind(CHAT_PAGE)
+                    .fetch_all(&self.pool)
+                    .await?;
+                rows.reverse();
+                rows
+            }
+        };
+        Ok(rows.iter().map(chat_message).collect())
+    }
+
+    /// The people's messages since the last one before `id` that tagged the bot,
+    /// at most [`CHAT_CONTEXT`] of them, oldest first.
+    pub async fn chat_context(&self, id: i64) -> sqlx::Result<Vec<ChatMessage>> {
+        let mut rows = sqlx::query(
+            "SELECT * FROM chat_messages
+             WHERE id < ?1 AND author IS NOT NULL
+               AND id > COALESCE((SELECT MAX(id) FROM chat_messages WHERE to_bot AND id < ?1), 0)
+             ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(id)
+        .bind(CHAT_CONTEXT)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
+        Ok(rows.iter().map(chat_message).collect())
+    }
+
+    /// Appends the bot's `replies` and moves the thread's cursor from `from` to
+    /// `to`. Does nothing, and returns false, if the cursor is no longer at `from`.
+    pub async fn ingest_replies(
+        &self,
+        thread_id: &str,
+        from: &ReplyCursor,
+        to: &ReplyCursor,
+        replies: &[&str],
+        at: UnixMs,
+    ) -> sqlx::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let moved = sqlx::query(
+            "UPDATE chat_thread SET ingested_run = ?, ingested_in_run = ?
+             WHERE singleton = 1 AND thread_id = ? AND ingested_run IS ? AND ingested_in_run = ?",
+        )
+        .bind(&to.run)
+        .bind(to.in_run)
+        .bind(thread_id)
+        .bind(&from.run)
+        .bind(from.in_run)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if moved == 0 {
+            return Ok(false);
+        }
+        for reply in replies {
+            Self::append_chat_message(&mut tx, None, reply, false, at).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn insert_job(&self, entry: &RenderJob) -> anyhow::Result<()> {

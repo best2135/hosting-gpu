@@ -216,24 +216,3 @@ fun formatAgo(unixMs: Long, now: Long): String {
         else -> "${seconds / 86_400}d ago"
     }
 }
-
-/** The coordinator prefixes each user message with `[from <login>] `. */
-fun improveSender(message: ImproveMessage): Pair<String, String> {
-    if (message.role != ImproveRole.User) {
-        return (if (message.role == ImproveRole.System) "System" else "T3 Code") to message.text
-    }
-    val match = Regex("""^\[from ([^\]\r\n]+)\]\s+""").find(message.text)
-        ?: return "Unknown sender" to message.text
-    return match.groupValues[1] to message.text.substring(match.range.last + 1)
-}
-
-/** Mirrors `threadStatus` in web/src/components/improve-page.tsx. */
-fun improveStatus(status: String?): String = when (status) {
-    null, "idle", "completed" -> "Idle"
-    "waiting" -> "Waiting"
-    "interrupted" -> "Interrupted"
-    "failed" -> "Failed"
-    "cancelled" -> "Cancelled"
-    "rolled_back" -> "Rolled back"
-    else -> "Working"
-}

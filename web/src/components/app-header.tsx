@@ -1,4 +1,4 @@
-import { ListChecks, MessageSquarePlus, Moon, Plug, Plus, Server, Sun, UsersRound, type LucideIcon } from "lucide-react"
+import { ListChecks, MessagesSquare, Moon, Plug, Plus, Server, Sun, UsersRound, type LucideIcon } from "lucide-react"
 import { Link, useLocation } from "react-router"
 import { useDashboard } from "@/app/dashboard-context"
 import { useTheme } from "@/app/theme"
@@ -82,7 +82,7 @@ export function AppHeader() {
           </NavLink>
           <NavLink to="/team" active={teamActive} icon={UsersRound} label="Team" />
           <NavLink to="/connectors" active={connectorsActive} icon={Plug} label="Connectors" />
-          <NavLink to="/improve" active={pathname === "/improve"} icon={MessageSquarePlus} label="Improve" />
+          <NavLink to="/chat" active={pathname === "/chat"} icon={MessagesSquare} label="Chat" />
         </nav>
         <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
           <ConnectionPill connection={connection} stale={silent.size > 0} />

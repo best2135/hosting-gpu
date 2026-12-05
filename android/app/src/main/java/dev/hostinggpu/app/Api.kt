@@ -42,11 +42,6 @@ fun photoLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(con
     .crossfade(true)
     .build()
 
-/** The coordinator answers a first Improve post only once `t3 thread start` returns, after up to 300 s. */
-private val improveHttp = http.newBuilder()
-    .readTimeout(330, TimeUnit.SECONDS)
-    .build()
-
 private val uploadHttp = http.newBuilder()
     .writeTimeout(120, TimeUnit.SECONDS)
     .readTimeout(120, TimeUnit.SECONDS)
@@ -56,7 +51,7 @@ private val JSON = "application/json".toMediaType()
 private val OCTET = "application/octet-stream".toMediaType()
 
 @Serializable
-private data class ImprovePrompt(val message: String)
+private data class NewChatMessage(val text: String)
 
 @Serializable
 private data class PauseRequest(val paused: Boolean)
@@ -156,7 +151,8 @@ class Api(rawBaseUrl: String) {
         return http.newCall(request).awaitBytes()
     }
 
-    suspend fun improve(): ImproveState = get("improve")
+    /** The latest chat messages, or only those after [after]. */
+    suspend fun chat(after: Long?): ChatState = get("chat", query = after?.let { mapOf("after" to it.toString()) } ?: emptyMap())
 
     suspend fun me(): Me = get("me")
 
@@ -184,10 +180,11 @@ class Api(rawBaseUrl: String) {
         }
     }
 
-    /** Throws [java.io.InterruptedIOException] on a timeout, after which the coordinator may still deliver it. */
-    suspend fun sendImprove(message: String) {
-        val body = CoordinatorJson.encodeToString(ImprovePrompt.serializer(), ImprovePrompt(message))
-        call(listOf("improve"), method = "POST", body = body.toRequestBody(JSON), client = improveHttp)
+    /** Throws [java.io.InterruptedIOException] on a timeout, after which the coordinator may still have stored it. */
+    suspend fun sendChat(text: String): ChatMessage {
+        val body = CoordinatorJson.encodeToString(NewChatMessage.serializer(), NewChatMessage(text))
+        val reply = call(listOf("chat"), method = "POST", body = body.toRequestBody(JSON))
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(reply) }
     }
 }
 

@@ -2,8 +2,8 @@
 // Usage: node android/scripts/capture-fixtures.ts [base-url]   (default http://localhost:7492, the fake coordinator)
 import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
+import type { ChatState } from "../../web/src/gen/ChatState.ts"
 import type { HostWithRecent } from "../../web/src/gen/HostWithRecent.ts"
-import type { ImproveState } from "../../web/src/gen/ImproveState.ts"
 import type { Job } from "../../web/src/gen/Job.ts"
 import type { JobDetail } from "../../web/src/gen/JobDetail.ts"
 import { fleetStats } from "../../web/src/lib/fleet.ts"
@@ -32,12 +32,12 @@ const hosts = (await get<HostWithRecent[]>("/hosts")).map((entry) => ({ ...entry
 const jobs = await get<Job[]>("/jobs")
 const details: Record<string, JobDetail> = {}
 for (const job of jobs) details[job.id] = await get<JobDetail>(`/jobs/${encodeURIComponent(job.id)}`)
-const improve = await get<ImproveState>("/improve")
+const chat = await get<ChatState>("/chat")
 
 save("hosts.json", hosts)
 save("jobs.json", jobs)
 save("job-details.json", details)
-save("improve.json", improve)
+save("chat.json", chat)
 
 const entries = hosts.map(({ host, recent }) => ({ host, ring: recent, heardAt: 0 }))
 save("expected.json", {

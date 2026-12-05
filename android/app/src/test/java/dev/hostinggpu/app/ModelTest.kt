@@ -21,7 +21,10 @@ class ModelTest {
         assertEquals(TaskStatus.Unknown, decoded.status)
         assertEquals("Unknown", taskProgressText(decoded))
 
-        val message = CoordinatorJson.decodeFromString<ImproveMessage>("""{"role":"tool","text":"x","created_at":null}""")
-        assertEquals(ImproveRole.Unknown, message.role)
+        val reply = CoordinatorJson.decodeFromString<ChatMessage>(
+            """{"id":3,"author":null,"display_name":"T3 Code","text":"Done.","created_at_ms":5,"to_bot":false}""",
+        )
+        assertEquals(null, reply.author)
+        assertEquals(5L, reply.createdAtMs)
     }
 }

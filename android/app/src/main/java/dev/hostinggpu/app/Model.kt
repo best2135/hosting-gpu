@@ -289,24 +289,22 @@ data class InputFile(
 data class BlobList(val hashes: List<String>)
 
 @Serializable
-data class ImproveState(val thread: ImproveThread? = null, val available: Boolean)
+data class ChatState(val messages: List<ChatMessage> = emptyList(), val bot: ChatBot = ChatBot.Unavailable)
 
+/** A null [author] is the bot. */
 @Serializable
-data class ImproveThread(
-    val threadId: String,
-    val link: String,
-    val title: String,
-    val status: String,
-    val messages: List<ImproveMessage>,
+data class ChatMessage(
+    val id: Long,
+    val author: String? = null,
+    val displayName: String = "",
+    val text: String,
+    val createdAtMs: Long = 0,
+    val toBot: Boolean = false,
 )
 
 @Serializable
-data class ImproveMessage(val role: ImproveRole = ImproveRole.Unknown, val text: String, val createdAt: String? = null)
-
-@Serializable
-enum class ImproveRole {
-    @SerialName("user") User,
-    @SerialName("assistant") Assistant,
-    @SerialName("system") System,
-    Unknown,
+enum class ChatBot {
+    @SerialName("unavailable") Unavailable,
+    @SerialName("idle") Idle,
+    @SerialName("working") Working,
 }
