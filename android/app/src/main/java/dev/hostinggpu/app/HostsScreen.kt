@@ -3,6 +3,7 @@ package dev.hostinggpu.app
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +22,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -31,7 +31,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,7 +44,14 @@ import kotlinx.coroutines.coroutineScope
 data class Fleet(val hosts: List<HostWithRecent>, val jobs: List<Job>)
 
 @Composable
-fun HostsScreen(api: Api, contentPadding: PaddingValues, onSettings: () -> Unit) {
+fun HostsScreen(
+    api: Api,
+    contentPadding: PaddingValues,
+    onOpenHost: (String) -> Unit,
+    onOpenJob: (String) -> Unit,
+    onConnectors: () -> Unit,
+    onSettings: () -> Unit,
+) {
     val fleet = rememberPolled(api) {
         coroutineScope {
             val hosts = async { api.hosts() }
@@ -50,7 +59,19 @@ fun HostsScreen(api: Api, contentPadding: PaddingValues, onSettings: () -> Unit)
             Fleet(hosts.await(), jobs.await())
         }
     }
-    HostsContent(fleet.data, fleet.error, fleet.refreshing, fleet::refresh, contentPadding, System.currentTimeMillis(), onSettings)
+    HostsContent(
+        fleet = fleet.data,
+        error = fleet.error,
+        refreshing = fleet.refreshing,
+        onRefresh = fleet::refresh,
+        contentPadding = contentPadding,
+        now = System.currentTimeMillis(),
+        coordinatorBaseUrl = api.baseUrl,
+        onOpenHost = onOpenHost,
+        onOpenJob = onOpenJob,
+        onConnectors = onConnectors,
+        onSettings = onSettings,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -62,6 +83,10 @@ fun HostsContent(
     onRefresh: () -> Unit,
     contentPadding: PaddingValues,
     now: Long,
+    coordinatorBaseUrl: String = "",
+    onOpenHost: (String) -> Unit = {},
+    onOpenJob: (String) -> Unit = {},
+    onConnectors: () -> Unit = {},
     onSettings: () -> Unit,
 ) {
     PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
@@ -84,19 +109,77 @@ fun HostsContent(
                         ) { Image(painterResource(R.drawable.ic_logo), null, Modifier.size(20.dp)) }
                     },
                     actions = {
-                        IconButton(onSettings) {
-                            Icon(painterResource(R.drawable.ic_settings), "Settings", Modifier.size(20.dp), tint = farmColors.mutedForeground)
-                        }
+                        TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
                     },
                 )
             }
             if (error != null) item { ErrorNote("Couldn't reach the coordinator. $error") }
             if (fleet != null) {
                 item { FleetSummary(fleetStats(fleet.hosts, fleet.jobs)) }
+                val activeSessions = fleet.jobs.filter { it.spec.engine == "session" && it.status.active }
+                if (activeSessions.isNotEmpty()) {
+                    item { SectionLabel("Active sessions", "${activeSessions.size}") }
+                    item {
+                        GroupCard(activeSessions) { job ->
+                            ActiveSessionRow(job, coordinatorBaseUrl) { onOpenJob(job.id) }
+                        }
+                    }
+                }
                 item { SectionLabel("${fleet.hosts.size} ${if (fleet.hosts.size == 1) "host" else "hosts"}") }
-                items(fleet.hosts, key = { it.host.id }) { HostCard(it, now) }
+                items(fleet.hosts, key = { it.host.id }) { HostCard(it, now) { onOpenHost(it.host.id) } }
             } else if (error == null) {
                 item { Muted("Loading hosts…") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveSessionRow(job: Job, baseUrl: String, onInspect: () -> Unit) {
+    val context = LocalContext.current
+    val swarm = swarmPath(job)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onInspect)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        StatusDot(farmColors.accent, 7.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(job.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val detail = listOfNotNull(
+                sessionRuntimeLabel(job.spec.runtime),
+                if (swarm != null) "${job.spec.replicas}× swarm" else null,
+                job.submitter,
+            ).joinToString(" · ")
+            Muted(detail)
+        }
+        if (swarm != null && baseUrl.isNotEmpty()) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(farmColors.accent.copy(alpha = 0.14f))
+                    .clickable(role = Role.Button) { openExternalUrl(context, "$baseUrl$swarm") }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Open", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
+                    Icon(painterResource(R.drawable.ic_external), null, Modifier.size(12.dp), tint = farmColors.accent)
+                }
+            }
+        } else {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(farmColors.selected)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text("Open", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -147,14 +230,14 @@ private fun StatTile(label: String, value: String, suffix: String?, modifier: Mo
 }
 
 @Composable
-private fun HostCard(entry: HostWithRecent, now: Long) {
+private fun HostCard(entry: HostWithRecent, now: Long, onClick: () -> Unit) {
     val host = entry.host
     val offline = host.status == HostStatus.Offline
     val latest = if (offline) null else entry.recent.lastOrNull()
     val vramTotal = totalVram(host.spec)
     val vramUsed = latest?.let(::usedVram) ?: 0
     val tone = hostTone(host.status)
-    FarmCard(padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp), spacing = 10.dp) {
+    FarmCard(onClick = onClick, padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp), spacing = 10.dp) {
         Row(
             Modifier.alpha(if (offline) 0.6f else 1f),
             verticalAlignment = Alignment.CenterVertically,

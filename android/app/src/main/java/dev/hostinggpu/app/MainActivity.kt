@@ -8,6 +8,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,7 +27,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,8 +36,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -59,7 +64,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -92,51 +96,165 @@ class MainActivity : ComponentActivity() {
 enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
     Hosts("Hosts", R.drawable.ic_server),
     Jobs("Jobs", R.drawable.ic_list),
+    Team("Team", R.drawable.ic_users),
     Improve("Improve", R.drawable.ic_message),
+}
+
+private sealed interface ScreenRoute {
+    data class MainTab(val tab: Tab) : ScreenRoute
+    data class HostDetail(val hostId: String) : ScreenRoute
+    data class JobDetail(val jobId: String) : ScreenRoute
+    data object NewJob : ScreenRoute
+    data object Connectors : ScreenRoute
+    data object Settings : ScreenRoute
 }
 
 /** `url` is null on first launch, which opens settings until one is saved. */
 @Composable
 fun App(url: String?, onSaveUrl: (String) -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.Hosts) }
+    var openHost by rememberSaveable { mutableStateOf<String?>(null) }
     var openJob by rememberSaveable { mutableStateOf<String?>(null) }
+    var creatingJob by rememberSaveable { mutableStateOf(false) }
+    var viewingConnectors by rememberSaveable { mutableStateOf(false) }
     var editingSettings by rememberSaveable { mutableStateOf(false) }
 
-    BackHandler(editingSettings && url != null) { editingSettings = false }
-    BackHandler(!editingSettings && openJob != null) { openJob = null }
-
-    if (url == null || editingSettings) {
-        AppFrame(tab = null, onTab = {}) { padding ->
-            SettingsScreen(url, padding, onCancel = if (url != null) ({ editingSettings = false }) else null) {
-                onSaveUrl(it)
-                editingSettings = false
-            }
-        }
-        return
+    val route: ScreenRoute = when {
+        url == null || editingSettings -> ScreenRoute.Settings
+        creatingJob -> ScreenRoute.NewJob
+        viewingConnectors -> ScreenRoute.Connectors
+        openHost != null -> ScreenRoute.HostDetail(openHost!!)
+        openJob != null -> ScreenRoute.JobDetail(openJob!!)
+        else -> ScreenRoute.MainTab(tab)
     }
-    val api = remember(url) { Api(url) }
-    AppFrame(tab, onTab = { tab = it; openJob = null }) { padding ->
-        when (tab) {
-            Tab.Hosts -> HostsScreen(api, padding) { editingSettings = true }
-            Tab.Jobs -> openJob?.let { JobDetailScreen(api, it, padding) { openJob = null } }
-                ?: JobsScreen(api, padding) { openJob = it }
-            Tab.Improve -> ImproveScreen(api, padding)
+
+    BackHandler(route != ScreenRoute.MainTab(tab) && url != null) {
+        when (route) {
+            ScreenRoute.Settings -> editingSettings = false
+            ScreenRoute.NewJob -> creatingJob = false
+            ScreenRoute.Connectors -> viewingConnectors = false
+            is ScreenRoute.HostDetail -> openHost = null
+            is ScreenRoute.JobDetail -> openJob = null
+            is ScreenRoute.MainTab -> {}
+        }
+    }
+
+    val showNav = route is ScreenRoute.MainTab || route is ScreenRoute.HostDetail || route is ScreenRoute.JobDetail
+    val api = remember(url) { url?.let(::Api) }
+
+    AppFrame(
+        tab = if (showNav) tab else null,
+        onTab = { next ->
+            tab = next
+            openHost = null
+            openJob = null
+            creatingJob = false
+            viewingConnectors = false
+        },
+        onNewJob = { creatingJob = true },
+    ) { padding ->
+        AnimatedContent(
+            targetState = route,
+            transitionSpec = {
+                val to = targetState
+                val from = initialState
+                val enter = when {
+                    to is ScreenRoute.MainTab && from is ScreenRoute.MainTab -> {
+                        val forward = to.tab.ordinal >= from.tab.ordinal
+                        fadeIn(tween(220)) + slideInHorizontally(tween(240)) { if (forward) it / 14 else -it / 14 }
+                    }
+                    else -> fadeIn(tween(200)) + scaleIn(tween(220), initialScale = 0.97f)
+                }
+                val exit = when {
+                    to is ScreenRoute.MainTab && from is ScreenRoute.MainTab -> {
+                        val forward = to.tab.ordinal >= from.tab.ordinal
+                        fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { if (forward) -it / 14 else it / 14 }
+                    }
+                    else -> fadeOut(tween(150))
+                }
+                enter togetherWith exit
+            },
+            label = "screenTransition",
+        ) { target ->
+            when (target) {
+                ScreenRoute.Settings -> SettingsScreen(
+                    current = url,
+                    contentPadding = padding,
+                    onCancel = if (url != null) ({ editingSettings = false }) else null,
+                ) {
+                    onSaveUrl(it)
+                    editingSettings = false
+                }
+                ScreenRoute.NewJob -> if (api != null) {
+                    NewJobScreen(
+                        api = api,
+                        contentPadding = padding,
+                        onBack = { creatingJob = false },
+                        onSubmitted = { jobId ->
+                            creatingJob = false
+                            tab = Tab.Jobs
+                            openHost = null
+                            openJob = jobId
+                        },
+                    )
+                }
+                ScreenRoute.Connectors -> if (api != null) {
+                    ConnectorsScreen(api, padding) { viewingConnectors = false }
+                }
+                is ScreenRoute.HostDetail -> if (api != null) {
+                    HostDetailScreen(api, target.hostId, padding) { openHost = null }
+                }
+                is ScreenRoute.JobDetail -> if (api != null) {
+                    JobDetailScreen(
+                        api = api,
+                        id = target.jobId,
+                        contentPadding = padding,
+                        onBack = { openJob = null },
+                        onOpenHost = { openHost = it },
+                    )
+                }
+                is ScreenRoute.MainTab -> if (api != null) {
+                    when (target.tab) {
+                        Tab.Hosts -> HostsScreen(
+                            api = api,
+                            contentPadding = padding,
+                            onOpenHost = { openHost = it },
+                            onOpenJob = { openJob = it },
+                            onConnectors = { viewingConnectors = true },
+                            onSettings = { editingSettings = true },
+                        )
+                        Tab.Jobs -> JobsScreen(api, padding) { openJob = it }
+                        Tab.Team -> TeamScreen(
+                            api = api,
+                            contentPadding = padding,
+                            onOpenHost = { openHost = it },
+                            onConnectors = { viewingConnectors = true },
+                            onSettings = { editingSettings = true },
+                        )
+                        Tab.Improve -> ImproveScreen(api, padding)
+                    }
+                }
+            }
         }
     }
 }
 
-/** Height of the floating nav plus its gap to the bottom edge, above the system navigation bar. */
-private val NavFootprint = 64.dp + 16.dp
+/** Height of the Liquid Glass nav plus its gap to the bottom edge, above the system navigation bar. */
+private val NavFootprint = 62.dp + 20.dp
 
 /**
- * Draws a screen edge to edge and, when [tab] is set, the floating nav over its bottom. [content] gets the status bar
- * height as top padding and everything the nav covers as bottom padding.
+ * Draws a screen edge to edge and, when [tab] is set, the Craft-style Liquid Glass nav + detached `+` button
+ * over its bottom. [content] gets the status bar height as top padding and everything the nav covers as bottom padding.
  */
 @Composable
-fun AppFrame(tab: Tab?, onTab: (Tab) -> Unit, content: @Composable (PaddingValues) -> Unit) {
+fun AppFrame(
+    tab: Tab?,
+    onTab: (Tab) -> Unit,
+    onNewJob: () -> Unit = {},
+    content: @Composable (PaddingValues) -> Unit,
+) {
     val bars = WindowInsets.systemBars.asPaddingValues()
     val background = MaterialTheme.colorScheme.background
-    // The Surface gives text its onBackground color.
     Surface(Modifier.fillMaxSize(), color = background) {
         Box {
             val bottom = bars.calculateBottomPadding() + if (tab != null) NavFootprint else 0.dp
@@ -146,51 +264,16 @@ fun AppFrame(tab: Tab?, onTab: (Tab) -> Unit, content: @Composable (PaddingValue
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(bars.calculateBottomPadding() + 110.dp)
-                        .background(Brush.verticalGradient(0f to background.copy(alpha = 0f), 0.45f to background)),
+                        .height(bars.calculateBottomPadding() + 108.dp)
+                        .background(Brush.verticalGradient(0f to background.copy(alpha = 0f), 0.52f to background)),
                 )
-                FloatingNav(tab, onTab, Modifier.align(Alignment.BottomCenter).padding(bottom = bars.calculateBottomPadding()))
-            }
-        }
-    }
-}
-
-@Composable
-private fun FloatingNav(tab: Tab, onTab: (Tab) -> Unit, modifier: Modifier) {
-    val shape = RoundedCornerShape(22.dp)
-    Row(
-        modifier
-            .padding(16.dp)
-            .fillMaxWidth()
-            .height(64.dp)
-            .clip(shape)
-            .background(farmColors.raised)
-            .border(1.dp, farmColors.border, shape)
-            .padding(6.dp)
-            .selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Tab.entries.forEach { entry ->
-            val selected = tab == entry
-            val color = if (selected) MaterialTheme.colorScheme.onSurface else farmColors.mutedForeground
-            Column(
-                Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(if (selected) farmColors.selected else Color.Transparent)
-                    .selectable(selected, role = Role.Tab) { onTab(entry) },
-                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Icon(painterResource(entry.icon), null, Modifier.size(20.dp), tint = color)
-                Text(
-                    entry.label,
-                    color = color,
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
+                LiquidNavBar(
+                    tab = tab,
+                    onTab = onTab,
+                    onNewJob = onNewJob,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bars.calculateBottomPadding()),
                 )
             }
         }

@@ -127,6 +127,42 @@ val ENGINE_LABELS = mapOf(
 
 fun engineLabel(engine: String) = ENGINE_LABELS[engine] ?: engine
 
+fun sessionRuntimeLabel(runtime: String?): String = when (runtime) {
+    "jupyter" -> "JupyterLab"
+    "comfy_ui" -> "ComfyUI"
+    "vllm" -> "vLLM"
+    "custom" -> "Custom session"
+    else -> "Session"
+}
+
+/** Returns `/swarms/{jobId}/` when a session job runs multiple replicas behind the coordinator swarm proxy. */
+fun swarmPath(job: Job): String? =
+    if (job.spec.engine == "session" && (job.spec.replicas ?: 1) > 1) "/swarms/${job.id}/" else null
+
+fun isImageArtifact(relPath: String): Boolean {
+    val lower = relPath.lowercase()
+    return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")
+}
+
+/** Matches `hostMatchesWorkload` on the web for live eligibility checks in the New Job form. */
+fun hostMatchesEngine(host: Host, engine: String, useGpu: Boolean = true, minVramBytes: Long = 0L): Boolean {
+    if (host.status == HostStatus.Offline || host.status == HostStatus.Paused) return false
+    val spec = host.spec
+    val caps = spec.capabilities
+    val maxGpuVram = spec.gpus.maxOfOrNull { it.vramBytes } ?: 0L
+    return when (engine) {
+        "blender", "unreal", "unity" -> spec.engines.any { it.engine == engine }
+        "command" -> minVramBytes <= 0L || maxGpuVram >= minVramBytes
+        "container", "session", "distributed" -> {
+            if (!caps.docker) return false
+            if (useGpu && !caps.dockerGpu) return false
+            if (useGpu && minVramBytes > 0L && maxGpuVram < minVramBytes) return false
+            true
+        }
+        else -> true
+    }
+}
+
 fun totalVram(spec: HostSpec) = spec.gpus.sumOf { it.vramBytes }
 
 fun usedVram(sample: Telemetry) = sample.gpus.sumOf { it.vramUsedBytes }

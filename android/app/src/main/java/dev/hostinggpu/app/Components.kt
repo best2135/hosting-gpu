@@ -1,7 +1,17 @@
 package dev.hostinggpu.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -35,6 +46,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -45,10 +59,12 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -126,7 +142,16 @@ fun FarmCard(
     if (onClick == null) {
         Surface(modifier, CardShape, color, border = border) { body() }
     } else {
-        Surface(onClick, modifier, shape = CardShape, color = color, border = border) { body() }
+        val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
+        Surface(
+            onClick = onClick,
+            modifier = modifier.springPress(pressed, pressedScale = 0.98f),
+            shape = CardShape,
+            color = color,
+            border = border,
+            interactionSource = interaction,
+        ) { body() }
     }
 }
 
@@ -293,6 +318,11 @@ fun EngineBadge(engine: String) {
 
 @Composable
 fun Bar(fraction: Float, color: Color, modifier: Modifier = Modifier, height: Dp = 4.dp) {
+    val animated by animateFloatAsState(
+        targetValue = fraction.coerceIn(0f, 1f),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 220f),
+        label = "barFill",
+    )
     Box(
         modifier
             .fillMaxWidth()
@@ -302,11 +332,82 @@ fun Bar(fraction: Float, color: Color, modifier: Modifier = Modifier, height: Dp
     ) {
         Box(
             Modifier
-                .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                .fillMaxWidth(animated)
                 .height(height)
                 .clip(CircleShape)
                 .background(color),
         )
+    }
+}
+
+/** Compact rounded back badge matching the app's header mark. */
+@Composable
+fun BackBadge(onBack: () -> Unit, description: String = "Back") {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        Modifier
+            .size(32.dp)
+            .springPress(pressed, pressedScale = 0.88f)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(1.dp, farmColors.border, shape)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onBack),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(painterResource(R.drawable.ic_arrow_left), description, Modifier.size(18.dp))
+    }
+}
+
+/** One-tap copy pill with brief "Copied" confirmation. */
+@Composable
+fun CopyPill(value: String, label: String = "Copy") {
+    val context = LocalContext.current
+    var copied by remember(value) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_600)
+            copied = false
+        }
+    }
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    Row(
+        Modifier
+            .springPress(pressed, pressedScale = 0.92f)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (copied) farmColors.idle.copy(alpha = 0.16f) else farmColors.selected)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+                copied = true
+            }
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            painterResource(R.drawable.ic_copy),
+            contentDescription = null,
+            modifier = Modifier.size(12.dp),
+            tint = if (copied) farmColors.idleFg else MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            if (copied) "Copied" else label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (copied) farmColors.idleFg else MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+/** Opens an http(s) URL in the phone's browser. */
+fun openExternalUrl(context: Context, url: String) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    } catch (_: Exception) {
     }
 }
 
