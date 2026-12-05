@@ -78,11 +78,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * AGSL (Android Graphics Shading Language, API 33+) optical Liquid Glass shader.
+ * Pure, crystal-clear AGSL (API 33+) Liquid Glass optical shader.
  *
- * Applies curved-bevel SDF refraction, chromatic dispersion (RGB edge splitting),
- * vibrancy boost, directional Fresnel specular rim lighting, and an interactive
- * sliding magnification lens over the live blurred backdrop behind the pill.
+ * Keeps the glass center pristine and haze-free while concentrating optical refraction,
+ * subtle RGB chromatic dispersion, and razor-sharp 45° diagonal Fresnel specular
+ * reflections along the curved rim and sliding droplet lens.
  */
 private const val LIQUID_GLASS_AGSL = """
 uniform shader content;
@@ -99,7 +99,7 @@ float sdRoundRect(float2 p, float2 b, float r) {
 }
 
 float2 gradRoundRect(float2 p, float2 b, float r) {
-    float eps = 1.5;
+    float eps = 1.2;
     float dx = sdRoundRect(p + float2(eps, 0.0), b, r) - sdRoundRect(p - float2(eps, 0.0), b, r);
     float dy = sdRoundRect(p + float2(0.0, eps), b, r) - sdRoundRect(p - float2(0.0, eps), b, r);
     float len = max(length(float2(dx, dy)), 0.0001);
@@ -114,32 +114,30 @@ half4 main(float2 fragCoord) {
     float dist = sdRoundRect(p, halfSize, r);
     float2 normal = gradRoundRect(p, halfSize, r);
 
-    // Distance inward from the glass bevel (0 at rim, positive inside).
+    // Tight optical bevel right at the glass edge (pure & clear in the middle).
     float edgeDepth = max(-dist, 0.0);
-    float rimWidth = min(r * 0.9, 30.0);
-    float rimFactor = clamp(1.0 - edgeDepth / max(rimWidth, 1.0), 0.0, 1.0);
-    float bend = rimFactor * rimFactor * (3.0 - 2.0 * rimFactor);
+    float bevel = clamp(1.0 - edgeDepth / 14.0, 0.0, 1.0);
+    float bend = bevel * bevel * bevel;
 
-    // Curved-edge Snell-like optical refraction + gentle dome magnification.
-    float2 baseUv = fragCoord - normal * (16.0 * bend) - p * (0.04 * (1.0 - rimFactor));
+    // Subtle convex glass refraction along the curved rim.
+    float2 baseUv = fragCoord - normal * (13.0 * bend) - p * 0.018;
 
-    // Active sliding tab droplet lens: bends & magnifies the backdrop inside the lens.
-    float inLens = 0.0;
-    float lensRim = 0.0;
+    // Active sliding droplet lens: tight optical refraction right along the droplet edge.
+    float lensBevel = 0.0;
     if (lensCenterX >= 0.0 && lensHalfWidth > 0.0) {
         float2 lp = float2(fragCoord.x - lensCenterX * resolution.x, p.y);
-        float2 lb = float2(lensHalfWidth * resolution.x * (1.0 + 0.08 * lensStretch), max(halfSize.y - 5.0, 2.0));
+        float2 lb = float2(lensHalfWidth * resolution.x * (1.0 + 0.07 * lensStretch), max(halfSize.y - 5.0, 2.0));
         float lr = min(lb.x, lb.y);
         float ld = sdRoundRect(lp, lb, lr);
-        inLens = smoothstep(1.5, -1.5, ld);
+        float inLens = smoothstep(1.0, -1.0, ld);
         float lDepth = max(-ld, 0.0);
-        lensRim = clamp(1.0 - lDepth / 14.0, 0.0, 1.0) * inLens;
+        lensBevel = clamp(1.0 - lDepth / 9.0, 0.0, 1.0) * inLens;
         float2 lNorm = gradRoundRect(lp, lb, lr);
-        baseUv -= lNorm * ((10.0 + 7.0 * lensStretch) * lensRim * lensRim);
+        baseUv -= lNorm * ((7.5 + 5.5 * lensStretch) * lensBevel * lensBevel);
     }
 
-    // Prismatic chromatic dispersion (R/G/B offset along curved glass edges).
-    float disp = (3.2 * bend) + (2.0 * lensRim * (0.5 + lensStretch));
+    // Crisp chromatic dispersion strictly on the curved glass bevel.
+    float disp = (2.4 * bend) + (1.4 * lensBevel * lensBevel * (0.5 + lensStretch));
     float2 uvR = clamp(baseUv - normal * disp, float2(0.0), resolution);
     float2 uvG = clamp(baseUv, float2(0.0), resolution);
     float2 uvB = clamp(baseUv + normal * disp, float2(0.0), resolution);
@@ -149,35 +147,22 @@ half4 main(float2 fragCoord) {
     half4 sB = content.eval(uvB);
     half3 refracted = half3(sR.r, sG.g, sB.b);
 
-    // Saturation boost so live content colors glow richly through the glass.
+    // Clean vibrancy boost so underlying colors stay jewel-like, never muddy.
     half luma = dot(refracted, half3(0.2126, 0.7152, 0.0722));
-    refracted = clamp(mix(half3(luma), refracted, half(1.28)), half3(0.0), half3(1.0));
+    refracted = clamp(mix(half3(luma), refracted, half(1.20)), half3(0.0), half3(1.0));
 
-    // Frosted glass body tint.
-    half3 glassTint = mix(half3(0.97, 0.98, 1.0), half3(0.06, 0.07, 0.09), half(darkMode));
-    half tintAlpha = mix(half(0.40), half(0.32), half(darkMode));
+    // Sheer, crystal-clear glass body tint (no foggy haze).
+    half3 glassTint = mix(half3(0.98, 0.99, 1.0), half3(0.07, 0.08, 0.10), half(darkMode));
+    half tintAlpha = mix(half(0.32), half(0.22), half(darkMode));
     half3 col = mix(refracted, glassTint, tintAlpha);
 
-    // Directional Fresnel specular rim (crisp top-left highlight + subtle bottom bounce).
-    float topLight = clamp(dot(normal, normalize(float2(-0.22, -0.97))), 0.0, 1.0);
-    float botBounce = clamp(dot(normal, normalize(float2(0.18, 0.98))), 0.0, 1.0);
-    float sharpRim = pow(rimFactor, 3.4);
-    float softSheen = pow(rimFactor, 1.8);
-
-    half topSpec = half((sharpRim * 0.56 + softSheen * 0.10) * (0.35 + 0.65 * topLight));
-    half botSpec = half(sharpRim * 0.18 * botBounce);
-    float topCaustic = smoothstep(0.0, -halfSize.y, p.y) * mix(0.07, 0.03, darkMode);
-
-    half specGain = mix(half(0.86), half(0.42), half(darkMode));
-    col += half3(1.0) * (topSpec + botSpec) * specGain + half3(topCaustic);
-
-    // Sliding droplet lens specular rim & subtle inner luminosity.
-    if (inLens > 0.01) {
-        half3 lensFill = mix(half3(0.86, 0.91, 0.98), half3(0.92, 0.97, 1.0), half(darkMode));
-        half fillAmt = mix(half(0.30), half(0.07), half(darkMode)) * half(inLens);
-        col = mix(col, lensFill, fillAmt);
-        col += half3(1.0) * half(pow(lensRim, 2.8) * mix(0.40, 0.18, darkMode));
-    }
+    // Razor-sharp 45° opposing diagonal Fresnel specular rim (top-left + bottom-right).
+    float razorRim = smoothstep(4.0, 0.0, edgeDepth);
+    float diagTopLeft = pow(clamp(dot(normal, normalize(float2(-0.55, -0.83))), 0.0, 1.0), 1.6);
+    float diagBotRight = pow(clamp(dot(normal, normalize(float2(0.55, 0.83))), 0.0, 1.0), 2.0);
+    half rimHighlight = half(razorRim * (0.08 + 0.55 * diagTopLeft + 0.28 * diagBotRight));
+    half rimGain = mix(half(0.95), half(0.45), half(darkMode));
+    col += half3(1.0) * rimHighlight * rimGain;
 
     return half4(clamp(col, half3(0.0), half3(1.0)), half(1.0));
 }
@@ -210,8 +195,8 @@ fun Modifier.liquidBackdropSource(backdrop: LiquidBackdropState): Modifier =
 fun isDarkFarmTheme(): Boolean = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
 /**
- * Builds the chained GPU RenderEffect (Gaussian blur -> AGSL refraction & chromatic dispersion)
- * on API 33+, falling back to Gaussian blur on API 31–32 or null on older devices / Robolectric.
+ * Builds the chained GPU RenderEffect (silky micro-blur -> pristine AGSL refraction & dispersion)
+ * on API 33+, falling back to micro-blur on API 31–32 or null on older devices / Robolectric.
  */
 private fun buildLiquidGlassRenderEffect(
     size: IntSize,
@@ -241,15 +226,13 @@ private fun buildLiquidGlassRenderEffect(
             blur.asComposeRenderEffect()
         }
     } catch (_: Throwable) {
-        // Software / Robolectric environments without native RuntimeShader gracefully use the layered glass overlay.
         null
     }
 }
 
 /**
- * Floating Liquid Glass surface container. When [backdrop] is provided and the device supports
- * API 33+ AGSL shaders, the live scrolling content behind this container is blurred, optically
- * refracted along the curved rim, and split with subtle chromatic dispersion in real time.
+ * Pure, crystal-clear Liquid Glass surface. Uses a tight micro-blur + AGSL refraction shader
+ * on API 33+ and a crisp 45° diagonal hairline specular rim with zero foggy white haze.
  */
 @Composable
 fun LiquidGlassSurface(
@@ -264,7 +247,8 @@ fun LiquidGlassSurface(
 ) {
     val dark = isDarkFarmTheme()
     val density = LocalDensity.current
-    val blurPx = with(density) { 18.dp.toPx() }
+    // Tight 7dp blur keeps glass crystal-clear and luminous rather than muddy grey.
+    val blurPx = with(density) { 7.dp.toPx() }
     var boundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var pixelSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -285,20 +269,21 @@ fun LiquidGlassSurface(
         null
     }
 
-    val shadowColor = if (dark) Color(0xAA000000) else Color(0x300F172A)
+    val shadowColor = if (dark) Color(0x99000000) else Color(0x260F172A)
+    // Opposing 45° diagonal specular glass edge: crisp top-left + subtle bottom-right bounce.
     val rimBrush = if (dark) {
-        Brush.verticalGradient(
-            0f to Color(0x5EFFFFFF),
-            0.35f to Color(0x22FFFFFF),
-            0.78f to Color(0x10FFFFFF),
-            1f to Color(0x26FFFFFF),
+        Brush.linearGradient(
+            0.0f to Color(0x52FFFFFF),
+            0.30f to Color(0x14FFFFFF),
+            0.68f to Color(0x0AFFFFFF),
+            1.0f to Color(0x36FFFFFF),
         )
     } else {
-        Brush.verticalGradient(
-            0f to Color(0xFFFFFFFF),
-            0.40f to Color(0x24000000),
-            0.85f to Color(0x12000000),
-            1f to Color(0x33FFFFFF),
+        Brush.linearGradient(
+            0.0f to Color(0xFFFFFFFF),
+            0.35f to Color(0x1E000000),
+            0.70f to Color(0x10000000),
+            1.0f to Color(0xCCFFFFFF),
         )
     }
 
@@ -309,14 +294,13 @@ fun LiquidGlassSurface(
                 pixelSize = coords.size
             }
             .shadow(
-                elevation = if (elevated) 16.dp else 6.dp,
+                elevation = if (elevated) 14.dp else 4.dp,
                 shape = shape,
                 ambientColor = shadowColor,
                 spotColor = shadowColor,
             )
             .clip(shape),
     ) {
-        // Layer 1: Live refracted & blurred backdrop (GPU AGSL shader on API 33+, frosted glass fallback otherwise).
         if (backdrop != null && glassEffect != null) {
             Box(
                 Modifier
@@ -335,37 +319,20 @@ fun LiquidGlassSurface(
             )
         } else {
             val fallbackFill = if (dark) {
-                Brush.verticalGradient(
-                    0f to Color(0xDF2A2E37),
-                    0.45f to Color(0xD41B1E24),
-                    1f to Color(0xDF13151A),
-                )
+                Color(0xD615171C)
             } else {
-                Brush.verticalGradient(
-                    0f to Color(0xF0FFFFFF),
-                    0.50f to Color(0xE2F4F7FC),
-                    1f to Color(0xE6E9EEF6),
-                )
+                Color(0xEBFAFBFE)
             }
             Box(Modifier.matchParentSize().background(fallbackFill))
         }
 
-        // Layer 2: Subtle specular top-caustic sheen & prismatic hairline rim.
+        // Crisp 0.85dp diagonal specular border only — zero hazy interior fill.
         Box(
             Modifier
                 .matchParentSize()
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.White.copy(alpha = if (dark) 0.12f else 0.36f),
-                        0.28f to Color.Transparent,
-                        0.82f to Color.Transparent,
-                        1f to Color.White.copy(alpha = if (dark) 0.05f else 0.14f),
-                    ),
-                )
-                .border(1.dp, rimBrush, shape),
+                .border(0.85.dp, rimBrush, shape),
         )
 
-        // Layer 3: Foreground controls (tabs / icons).
         content()
     }
 }
@@ -387,10 +354,9 @@ fun Modifier.springPress(pressed: Boolean, pressedScale: Float = 0.94f): Modifie
 }
 
 /**
- * Craft-inspired Liquid Glass bottom bar powered by real AGSL backdrop refraction shaders:
- * - Left pill: translucent refracting glass capsule holding 4 tabs with a spring-gliding
- *   and drag-scrubbable optical droplet lens.
- * - Right circle: detached refracting Liquid Glass `+` button for launching a New Job.
+ * Pristine Craft / iOS 26-style Liquid Glass bottom bar powered by real AGSL backdrop refraction:
+ * - Left pill: crystal-clear refracting glass capsule with 4 tabs and a drag-scrubbable sliding glass pill.
+ * - Right circle: detached circular refracting Liquid Glass `+` button for launching a New Job.
  */
 @Composable
 fun LiquidNavBar(
@@ -404,7 +370,6 @@ fun LiquidNavBar(
     val entries = Tab.entries
     val selectedIndex = entries.indexOf(tab).coerceAtLeast(0)
 
-    // Interactive drag-to-scrub state so dragging a finger across the pill glides the liquid lens live.
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(selectedIndex.toFloat()) }
     var dragVelocityBoost by remember { mutableFloatStateOf(0f) }
@@ -413,8 +378,8 @@ fun LiquidNavBar(
     val animatedIndex by animateFloatAsState(
         targetValue = targetFraction,
         animationSpec = spring(
-            dampingRatio = if (dragging) 0.92f else 0.68f,
-            stiffness = if (dragging) 900f else 360f,
+            dampingRatio = if (dragging) 0.92f else 0.70f,
+            stiffness = if (dragging) 900f else 380f,
         ),
         label = "navLensIndex",
     )
@@ -438,7 +403,7 @@ fun LiquidNavBar(
         LiquidGlassSurface(
             modifier = Modifier
                 .weight(1f)
-                .height(62.dp),
+                .height(60.dp),
             shape = CircleShape,
             backdrop = backdrop,
             elevated = true,
@@ -484,16 +449,20 @@ fun LiquidNavBar(
                     label = "lensOverlayOffset",
                 )
 
-                // Visible frosted droplet lens rim + subtle sheen (pairs with the AGSL shader lens underneath).
-                val lensFill = if (dark) {
-                    Brush.verticalGradient(0f to Color(0x1AFFFFFF), 1f to Color(0x08FFFFFF))
-                } else {
-                    Brush.verticalGradient(0f to Color(0x88FFFFFF), 1f to Color(0x5CD8E2F0))
-                }
+                // Clean, whisper-thin active glass capsule matching Apple / Dribbble Liquid Glass.
+                val lensFill = if (dark) Color(0x1FFFFFFF) else Color(0xB8E6ECF5)
                 val lensRim = if (dark) {
-                    Brush.verticalGradient(0f to Color(0x3DFFFFFF), 1f to Color(0x10FFFFFF))
+                    Brush.linearGradient(
+                        0.0f to Color(0x47FFFFFF),
+                        0.45f to Color(0x10FFFFFF),
+                        1.0f to Color(0x2BFFFFFF),
+                    )
                 } else {
-                    Brush.verticalGradient(0f to Color(0xEEFFFFFF), 1f to Color(0x1E000000))
+                    Brush.linearGradient(
+                        0.0f to Color(0xFFFFFFFF),
+                        0.50f to Color(0x14000000),
+                        1.0f to Color(0xCCFFFFFF),
+                    )
                 }
 
                 Box(
@@ -503,11 +472,11 @@ fun LiquidNavBar(
                         .fillMaxHeight()
                         .graphicsLayer {
                             scaleX = 1f + 0.08f * lensStretch
-                            scaleY = 1f - 0.05f * lensStretch
+                            scaleY = 1f - 0.04f * lensStretch
                         }
                         .clip(CircleShape)
                         .background(lensFill)
-                        .border(0.85.dp, lensRim, CircleShape),
+                        .border(0.75.dp, lensRim, CircleShape),
                 )
 
                 Row(Modifier.fillMaxSize().selectableGroup()) {
@@ -517,15 +486,15 @@ fun LiquidNavBar(
                         val pressed by interaction.collectIsPressedAsState()
                         val color by animateColorAsState(
                             targetValue = if (active) {
-                                if (dark) farmColors.accent else Color(0xFF0A66C2)
+                                if (dark) Color.White else Color(0xFF0E1015)
                             } else {
-                                farmColors.mutedForeground
+                                if (dark) Color(0x99FFFFFF) else Color(0xFF6B7079)
                             },
                             animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                             label = "tabColor",
                         )
                         val iconScale by animateFloatAsState(
-                            targetValue = if (pressed) 0.86f else if (active) 1.09f else 1f,
+                            targetValue = if (pressed) 0.86f else if (active) 1.07f else 1f,
                             animationSpec = spring(
                                 dampingRatio = Spring.DampingRatioMediumBouncy,
                                 stiffness = Spring.StiffnessMedium,
@@ -550,7 +519,7 @@ fun LiquidNavBar(
                                 painterResource(entry.icon),
                                 contentDescription = null,
                                 modifier = Modifier
-                                    .size(19.dp)
+                                    .size(18.dp)
                                     .graphicsLayer {
                                         scaleX = iconScale
                                         scaleY = iconScale
@@ -571,12 +540,12 @@ fun LiquidNavBar(
             }
         }
 
-        // Detached circular `+` New Job Liquid Glass button with its own refracting shader surface.
+        // Detached circular `+` New Job Liquid Glass button.
         val fabInteraction = remember { MutableInteractionSource() }
         val fabPressed by fabInteraction.collectIsPressedAsState()
         LiquidGlassSurface(
             modifier = Modifier
-                .size(62.dp)
+                .size(60.dp)
                 .springPress(fabPressed, pressedScale = 0.87f)
                 .clickable(
                     interactionSource = fabInteraction,
@@ -593,8 +562,8 @@ fun LiquidNavBar(
                 Icon(
                     painterResource(R.drawable.ic_plus),
                     contentDescription = "New job",
-                    modifier = Modifier.size(24.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(22.dp),
+                    tint = if (dark) Color.White else Color(0xFF0E1015),
                 )
             }
         }
@@ -602,7 +571,7 @@ fun LiquidNavBar(
 }
 
 /**
- * Craft-inspired top-right floating two-action glass capsule for quick access to
+ * Pristine top-right floating two-action glass capsule for quick access to
  * Connectors and Coordinator Settings.
  */
 @Composable
@@ -612,7 +581,7 @@ fun TopGlassActions(
     modifier: Modifier = Modifier,
 ) {
     LiquidGlassSurface(
-        modifier = modifier.height(40.dp),
+        modifier = modifier.height(38.dp),
         shape = CircleShape,
         backdrop = null,
         elevated = false,
@@ -634,7 +603,7 @@ private fun GlassActionIcon(icon: Int, description: String, onClick: () -> Unit)
     val pressed by interaction.collectIsPressedAsState()
     Box(
         Modifier
-            .size(34.dp)
+            .size(32.dp)
             .springPress(pressed, pressedScale = 0.85f)
             .clip(CircleShape)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
@@ -643,8 +612,8 @@ private fun GlassActionIcon(icon: Int, description: String, onClick: () -> Unit)
         Icon(
             painterResource(icon),
             contentDescription = description,
-            modifier = Modifier.size(18.dp),
-            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+            modifier = Modifier.size(17.dp),
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
         )
     }
 }

@@ -281,17 +281,16 @@ fun AppFrame(
                 content(PaddingValues(top = bars.calculateTopPadding(), bottom = bottom))
             }
             if (tab != null) {
-                // Keep the bottom scrim very gentle so live cards remain visible and refract through the glass.
+                // Keep the bottom fade whisper-light so scrolling cards stay vivid behind the crystal-clear glass.
                 Box(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(bars.calculateBottomPadding() + 92.dp)
+                        .height(bars.calculateBottomPadding() + 56.dp)
                         .background(
                             Brush.verticalGradient(
                                 0f to background.copy(alpha = 0f),
-                                0.65f to background.copy(alpha = 0.28f),
-                                1f to background.copy(alpha = 0.65f),
+                                1f to background.copy(alpha = 0.32f),
                             ),
                         ),
                 )
