@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::Context;
-use protocol::{Engine, HostId, TaskId};
+use protocol::{Engine, HostId, ServiceAssignment, ServiceId, TaskId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -86,6 +86,40 @@ impl StateDir {
             }
         };
         result.with_context(|| format!("updating {}", path.display()))
+    }
+
+    /// Files staged for one revision of a service, mounted at `/work`.
+    pub fn service_files(&self, id: ServiceId, revision: u32) -> PathBuf {
+        self.service_dir(id).join(format!("r{revision}"))
+    }
+
+    pub fn service_dir(&self, id: ServiceId) -> PathBuf {
+        self.0.join("services").join(id.0.to_string())
+    }
+
+    fn services_path(&self) -> PathBuf {
+        self.0.join("services.json")
+    }
+
+    /// The last service set the coordinator sent, or `None` if it never sent one.
+    pub fn saved_services(&self) -> anyhow::Result<Option<Vec<ServiceAssignment>>> {
+        let path = self.services_path();
+        match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            read => serde_json::from_slice(&read?)
+                .map(Some)
+                .with_context(|| format!("{} is not a service list", path.display())),
+        }
+        .with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// Replaces `services.json` whole, like `save_engines`.
+    pub fn save_services(&self, services: &[ServiceAssignment]) -> anyhow::Result<()> {
+        let path = self.services_path();
+        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp, serde_json::to_vec_pretty(services)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))
     }
 
     fn engines_path(&self) -> PathBuf {

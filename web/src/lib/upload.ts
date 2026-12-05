@@ -175,96 +175,103 @@ export type SubmitOptions = {
 
 /**
  * Hashes 0, 1, or many input files, deduplicates unique hashes with a single
- * `POST /api/blobs/missing`, uploads missing blobs with aggregate byte progress
- * and `AbortSignal` cancellation, and submits `POST /api/jobs` for any `JobSpec`.
+ * `POST /api/blobs/missing`, and uploads missing blobs with aggregate byte
+ * progress and `AbortSignal` cancellation.
  */
+export async function uploadInputs(
+  files: readonly InputBlobCandidate[],
+  options?: SubmitOptions,
+): Promise<{ inputs: InputFile[]; uploadedCount: number }> {
+  const deps: UploadDeps = { ...DEFAULT_DEPS, ...options?.deps }
+  const { onProgress, signal } = options ?? {}
+  const inputs: InputFile[] = []
+  let uploadedCount = 0
+  if (files.length === 0) return { inputs, uploadedCount }
+
+  const totalHashBytes = files.reduce((sum, item) => sum + item.file.size, 0)
+  let hashedBefore = 0
+  const uniqueBlobs = new Map<BlobHash, Blob>()
+
+  onProgress?.({ stage: "hashing", bytes: 0, total: totalHashBytes, fileIndex: 1, fileCount: files.length })
+
+  for (let index = 0; index < files.length; index += 1) {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError")
+    }
+    const candidate = files[index]
+    const baseBytes = hashedBefore
+    const hash = await deps.hashFile(
+      candidate.file,
+      (bytes) =>
+        onProgress?.({
+          stage: "hashing",
+          bytes: Math.min(totalHashBytes, baseBytes + bytes),
+          total: totalHashBytes,
+          fileIndex: index + 1,
+          fileCount: files.length,
+        }),
+      signal,
+    )
+    hashedBefore += candidate.file.size
+    inputs.push({ rel_path: candidate.relPath, hash, size_bytes: candidate.file.size })
+    if (!uniqueBlobs.has(hash)) {
+      uniqueBlobs.set(hash, candidate.file)
+    }
+  }
+
+  onProgress?.({ stage: "checking", fileCount: uniqueBlobs.size })
+  const missing = await deps.checkMissing([...uniqueBlobs.keys()], signal)
+  const missingHashes = [...new Set(missing.hashes)].filter((hash) => uniqueBlobs.has(hash))
+
+  if (missingHashes.length > 0) {
+    const totalUploadBytes = missingHashes.reduce((sum, hash) => sum + (uniqueBlobs.get(hash)?.size ?? 0), 0)
+    let uploadedBefore = 0
+
+    onProgress?.({
+      stage: "uploading",
+      bytes: 0,
+      total: totalUploadBytes,
+      fileIndex: 1,
+      fileCount: missingHashes.length,
+    })
+
+    for (let index = 0; index < missingHashes.length; index += 1) {
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError")
+      }
+      const hash = missingHashes[index]
+      const blob = uniqueBlobs.get(hash)!
+      const baseBytes = uploadedBefore
+      await deps.uploadBlob(
+        hash,
+        blob,
+        (bytes) =>
+          onProgress?.({
+            stage: "uploading",
+            bytes: Math.min(totalUploadBytes, baseBytes + bytes),
+            total: totalUploadBytes,
+            fileIndex: index + 1,
+            fileCount: missingHashes.length,
+          }),
+        signal,
+      )
+      uploadedBefore += blob.size
+      uploadedCount += 1
+    }
+  }
+  return { inputs, uploadedCount }
+}
+
+/** Uploads the job's inputs, then submits `POST /api/jobs` for any `JobSpec`. */
 export async function submitJob(
   input: SubmitJobInput,
   options?: SubmitOptions,
 ): Promise<SubmitJobResult> {
   const deps: UploadDeps = { ...DEFAULT_DEPS, ...options?.deps }
-  const { onProgress, signal } = options ?? {}
-
-  const files = input.files
-  const inputs: InputFile[] = []
-  let uploadedCount = 0
-
-  if (files.length > 0) {
-    const totalHashBytes = files.reduce((sum, item) => sum + item.file.size, 0)
-    let hashedBefore = 0
-    const uniqueBlobs = new Map<BlobHash, Blob>()
-
-    onProgress?.({ stage: "hashing", bytes: 0, total: totalHashBytes, fileIndex: 1, fileCount: files.length })
-
-    for (let index = 0; index < files.length; index += 1) {
-      if (signal?.aborted) {
-        throw new DOMException("The operation was aborted.", "AbortError")
-      }
-      const candidate = files[index]
-      const baseBytes = hashedBefore
-      const hash = await deps.hashFile(
-        candidate.file,
-        (bytes) =>
-          onProgress?.({
-            stage: "hashing",
-            bytes: Math.min(totalHashBytes, baseBytes + bytes),
-            total: totalHashBytes,
-            fileIndex: index + 1,
-            fileCount: files.length,
-          }),
-        signal,
-      )
-      hashedBefore += candidate.file.size
-      inputs.push({ rel_path: candidate.relPath, hash, size_bytes: candidate.file.size })
-      if (!uniqueBlobs.has(hash)) {
-        uniqueBlobs.set(hash, candidate.file)
-      }
-    }
-
-    onProgress?.({ stage: "checking", fileCount: uniqueBlobs.size })
-    const missing = await deps.checkMissing([...uniqueBlobs.keys()], signal)
-    const missingHashes = [...new Set(missing.hashes)].filter((hash) => uniqueBlobs.has(hash))
-
-    if (missingHashes.length > 0) {
-      const totalUploadBytes = missingHashes.reduce((sum, hash) => sum + (uniqueBlobs.get(hash)?.size ?? 0), 0)
-      let uploadedBefore = 0
-
-      onProgress?.({
-        stage: "uploading",
-        bytes: 0,
-        total: totalUploadBytes,
-        fileIndex: 1,
-        fileCount: missingHashes.length,
-      })
-
-      for (let index = 0; index < missingHashes.length; index += 1) {
-        if (signal?.aborted) {
-          throw new DOMException("The operation was aborted.", "AbortError")
-        }
-        const hash = missingHashes[index]
-        const blob = uniqueBlobs.get(hash)!
-        const baseBytes = uploadedBefore
-        await deps.uploadBlob(
-          hash,
-          blob,
-          (bytes) =>
-            onProgress?.({
-              stage: "uploading",
-              bytes: Math.min(totalUploadBytes, baseBytes + bytes),
-              total: totalUploadBytes,
-              fileIndex: index + 1,
-              fileCount: missingHashes.length,
-            }),
-          signal,
-        )
-        uploadedBefore += blob.size
-        uploadedCount += 1
-      }
-    }
-  }
+  const { inputs, uploadedCount } = await uploadInputs(input.files, options)
 
   const skippedUpload = uploadedCount === 0
-  onProgress?.({ stage: "submitting", skippedUpload })
+  options?.onProgress?.({ stage: "submitting", skippedUpload })
 
   const body: CreateJob = {
     name: input.name.trim(),
@@ -274,7 +281,7 @@ export async function submitJob(
     tasks_per_gpu: input.tasksPerGpu ?? 1,
   }
 
-  const job = await deps.createJob(body, signal)
+  const job = await deps.createJob(body, options?.signal)
   return { job, inputs, uploadedCount, skippedUpload }
 }
 

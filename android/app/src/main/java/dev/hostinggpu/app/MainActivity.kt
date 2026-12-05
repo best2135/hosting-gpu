@@ -113,6 +113,7 @@ private val DARK_SCRIM = AndroidColor.argb(0x80, 0x1B, 0x1B, 0x1B)
 enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
     Hosts("Hosts", R.drawable.ic_server),
     Jobs("Jobs", R.drawable.ic_list),
+    Services("Services", R.drawable.ic_bot),
     Team("Team", R.drawable.ic_users),
     Chat("Chat", R.drawable.ic_message),
 }
@@ -123,6 +124,9 @@ private sealed interface ScreenRoute {
     @Serializable data class HostDetail(val hostId: String) : ScreenRoute
     @Serializable data class JobDetail(val jobId: String) : ScreenRoute
     @Serializable data object NewJob : ScreenRoute
+    @Serializable data class ServiceDetail(val serviceId: String) : ScreenRoute
+    /** Creates a service, or with [editId] redeploys that one. */
+    @Serializable data class ServiceForm(val editId: String? = null) : ScreenRoute
     @Serializable data object Connectors : ScreenRoute
     @Serializable data object Settings : ScreenRoute
     @Serializable data object Profile : ScreenRoute
@@ -154,7 +158,8 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
 
     BackHandler(url != null && nav.stack.isNotEmpty()) { back() }
 
-    val showNav = route is ScreenRoute.MainTab || route is ScreenRoute.HostDetail || route is ScreenRoute.JobDetail
+    val showNav = route is ScreenRoute.MainTab || route is ScreenRoute.HostDetail || route is ScreenRoute.JobDetail ||
+        route is ScreenRoute.ServiceDetail
     val api = remember(url) { url?.let(::Api) }
     val openHost = { id: String -> open(ScreenRoute.HostDetail(id)) }
     val openJob = { id: String -> open(ScreenRoute.JobDetail(id)) }
@@ -211,6 +216,25 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                         onSubmitted = { jobId -> nav = Nav(Tab.Jobs, listOf(ScreenRoute.JobDetail(jobId))) },
                     )
                 }
+                is ScreenRoute.ServiceForm -> if (api != null) {
+                    ServiceFormScreen(
+                        api = api,
+                        editId = target.editId,
+                        contentPadding = padding,
+                        onBack = ::back,
+                        onSaved = { id -> nav = Nav(Tab.Services, listOf(ScreenRoute.ServiceDetail(id))) },
+                    )
+                }
+                is ScreenRoute.ServiceDetail -> if (api != null) {
+                    ServiceDetailScreen(
+                        api = api,
+                        id = target.serviceId,
+                        contentPadding = padding,
+                        onBack = ::back,
+                        onEdit = { open(ScreenRoute.ServiceForm(target.serviceId)) },
+                        onOpenHost = openHost,
+                    )
+                }
                 ScreenRoute.Profile -> if (api != null) {
                     ProfileScreen(
                         me = me,
@@ -251,6 +275,13 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                             api = api,
                             contentPadding = padding,
                             onOpen = openJob,
+                            topBar = topBar,
+                        )
+                        Tab.Services -> ServicesScreen(
+                            api = api,
+                            contentPadding = padding,
+                            onOpen = { id -> open(ScreenRoute.ServiceDetail(id)) },
+                            onNew = { open(ScreenRoute.ServiceForm()) },
                             topBar = topBar,
                         )
                         Tab.Team -> TeamScreen(

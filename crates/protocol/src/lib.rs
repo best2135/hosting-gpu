@@ -274,6 +274,17 @@ pub enum AgentMessage {
         request_id: Uuid,
         result: Result<EngineInstall, String>,
     },
+    /// What every service container on this host is doing. Sent after each
+    /// reconcile pass that changed something, and once per connection.
+    ServiceReports {
+        reports: Vec<ServiceReport>,
+    },
+    /// Answers the `ServiceLogs` with the same `request_id`: the newest
+    /// lines, oldest first, or why the agent could not read them.
+    ServiceLogs {
+        request_id: Uuid,
+        result: Result<Vec<String>, String>,
+    },
 }
 
 /// Coordinator to agent.
@@ -313,6 +324,17 @@ pub enum CoordinatorMessage {
         request_id: Uuid,
         path: String,
     },
+    /// Every service this host should run. Sent after `Welcome` and after any
+    /// change, always the whole set: a service missing from it is deleted.
+    SetServices {
+        services: Vec<ServiceAssignment>,
+    },
+    /// Read the last `tail` lines of a service's container output.
+    ServiceLogs {
+        request_id: Uuid,
+        service_id: ServiceId,
+        tail: u32,
+    },
 }
 
 /// Coordinator to browser, over `/api/events`.
@@ -328,6 +350,9 @@ pub enum BrowserEvent {
         jobs: Vec<Job>,
         #[serde(default)]
         active_tasks: Vec<Task>,
+        #[serde(default)]
+        #[ts(as = "Option<Vec<Service>>", optional)]
+        services: Vec<Service>,
     },
     HostUpserted {
         host: Host,
@@ -346,6 +371,12 @@ pub enum BrowserEvent {
     TaskLog {
         task_id: TaskId,
         lines: Vec<String>,
+    },
+    ServiceUpserted {
+        service: Service,
+    },
+    ServiceRemoved {
+        id: ServiceId,
     },
 }
 
@@ -1484,4 +1515,164 @@ pub struct JobDetail {
 #[ts(export)]
 pub struct BlobList {
     pub hashes: Vec<BlobHash>,
+}
+
+// ---------------------------------------------------------------------------
+// Always-on services: one container pinned to one host, restarted until stopped.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ServiceId(pub Uuid);
+
+/// What a service runs. Changing any of it redeploys the container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ServiceSpec {
+    pub image: String,
+    /// Empty runs the image's own entrypoint and command.
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<EnvVar>,
+    /// Uploaded files, mounted at `/work`, which is also the working directory.
+    #[serde(default)]
+    pub inputs: Vec<InputFile>,
+    #[serde(default)]
+    pub use_gpu: bool,
+    /// Mount a Docker volume at `/data` that outlives redeploys.
+    #[serde(default)]
+    pub persist_data: bool,
+}
+
+/// `POST /api/services` and `PUT /api/services/{id}`. Every input blob must already be uploaded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateService {
+    pub name: String,
+    pub host: HostId,
+    pub spec: ServiceSpec,
+}
+
+/// What a service is doing, as the dashboard shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ServiceState {
+    /// Wanted running, and the agent has not reported this revision yet.
+    Starting,
+    Running,
+    /// The container exited and is waiting to start again.
+    Restarting,
+    Stopped,
+    /// The host's owner paused it, which stops its services until they resume.
+    HostPaused,
+    HostOffline,
+}
+
+/// The agent's view of one service container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ServiceReport {
+    pub id: ServiceId,
+    /// The revision of the container the agent found.
+    pub revision: u32,
+    pub state: ServiceState,
+    pub restart_count: u32,
+    pub exit_code: Option<i32>,
+    #[ts(type = "number | null")]
+    pub started_at: Option<UnixMs>,
+    /// Why the agent could not start the container, such as a failed pull.
+    pub error: Option<String>,
+}
+
+/// One service an agent should run, sent in `SetServices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ServiceAssignment {
+    pub id: ServiceId,
+    /// Bumped by every redeploy and restart. A container from another
+    /// revision is replaced.
+    pub revision: u32,
+    pub name: String,
+    pub spec: ServiceSpec,
+    /// False when someone stopped the service.
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Service {
+    pub id: ServiceId,
+    pub name: String,
+    pub owner: UserLogin,
+    pub host: HostId,
+    pub spec: ServiceSpec,
+    /// False after someone stopped it.
+    pub running: bool,
+    pub revision: u32,
+    #[ts(type = "number")]
+    pub created_at: UnixMs,
+    #[ts(type = "number")]
+    pub updated_at: UnixMs,
+    pub state: ServiceState,
+    pub restart_count: u32,
+    pub exit_code: Option<i32>,
+    #[ts(type = "number | null")]
+    pub started_at: Option<UnixMs>,
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    #[test]
+    fn service_messages_round_trip_and_minimal_specs_default() {
+        let spec: ServiceSpec = serde_json::from_str(r#"{"image":"node:22"}"#).unwrap();
+        assert_eq!(
+            spec,
+            ServiceSpec {
+                image: "node:22".into(),
+                command: vec![],
+                env: vec![],
+                inputs: vec![],
+                use_gpu: false,
+                persist_data: false,
+            }
+        );
+        let id = ServiceId(Uuid::from_u128(3));
+        let set = CoordinatorMessage::SetServices {
+            services: vec![ServiceAssignment {
+                id,
+                revision: 2,
+                name: "jinx".into(),
+                spec,
+                running: true,
+            }],
+        };
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["type"], "set_services");
+        assert_eq!(
+            serde_json::from_value::<CoordinatorMessage>(json).unwrap(),
+            set
+        );
+
+        let reports = AgentMessage::ServiceReports {
+            reports: vec![ServiceReport {
+                id,
+                revision: 2,
+                state: ServiceState::Restarting,
+                restart_count: 4,
+                exit_code: Some(1),
+                started_at: Some(1_700_000_000_000),
+                error: None,
+            }],
+        };
+        let json = serde_json::to_string(&reports).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AgentMessage>(&json).unwrap(),
+            reports
+        );
+    }
 }

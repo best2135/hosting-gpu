@@ -1056,7 +1056,7 @@ async fn stage_inputs(
     Ok(())
 }
 
-async fn stage_file(src: &Path, dest: &Path, allow_hard_links: bool) -> anyhow::Result<()> {
+pub(crate) async fn stage_file(src: &Path, dest: &Path, allow_hard_links: bool) -> anyhow::Result<()> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1945,7 +1945,7 @@ pub fn docker_args(
     args
 }
 
-fn mount_arg(host_path: &Path, container_path: &str) -> OsString {
+pub(crate) fn mount_arg(host_path: &Path, container_path: &str) -> OsString {
     let mut v = host_path.as_os_str().to_owned();
     v.push(":");
     v.push(container_path);

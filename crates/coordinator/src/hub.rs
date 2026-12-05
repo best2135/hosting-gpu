@@ -9,8 +9,8 @@ use std::{
 };
 
 use protocol::{
-    BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec, JobStatus, TaskId,
-    TaskOutcome, Telemetry, UnixMs, UserLogin,
+    BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec, JobStatus, Service,
+    ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs, UserLogin,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -24,9 +24,10 @@ use crate::{
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{
         AgentTx, ConnId, Effects, EngineChange, EngineResult, Hello, HelloError, HostRequestError,
-        MonoMs, Now, Registry, SessionUpstream, Write,
+        LogsResult, MonoMs, Now, Registry, SessionUpstream, Write,
     },
     rollup::MINUTE_MS,
+    services::{ServiceChange, ServiceError, ServiceRecord},
     store::Store,
 };
 
@@ -34,6 +35,8 @@ const ROLLUP_RETENTION_MS: UnixMs = 7 * 24 * 60 * MINUTE_MS;
 /// Blender can take seconds to answer `--version` on the host. An agent that
 /// predates engine changes never answers.
 const ENGINE_CHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// `docker logs` answers quickly. An agent that predates services never does.
+const SERVICE_LOGS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reads both clocks. `mono` counts from the hub's start on tokio's clock.
 #[derive(Clone, Copy)]
@@ -124,15 +127,37 @@ enum Command {
     Subscribe {
         reply: oneshot::Sender<(BrowserEvent, broadcast::Receiver<BrowserEvent>)>,
     },
+    Services {
+        reply: oneshot::Sender<Vec<Service>>,
+    },
+    ChangeService {
+        caller: UserLogin,
+        change: ServiceChange,
+        reply: oneshot::Sender<Result<Option<Service>, ServiceError>>,
+    },
+    ServiceReports {
+        conn: ConnId,
+        reports: Vec<ServiceReport>,
+    },
+    ServiceLogs {
+        id: ServiceId,
+        tail: u32,
+        reply: oneshot::Sender<Result<oneshot::Receiver<LogsResult>, HostRequestError>>,
+    },
+    ServiceLogsResult {
+        conn: ConnId,
+        request_id: Uuid,
+        result: LogsResult,
+    },
     Shutdown {
         reply: oneshot::Sender<bool>,
     },
 }
 
 #[derive(Debug, PartialEq)]
-pub enum EngineChangeError {
+pub enum AgentRequestError {
     Host(HostRequestError),
-    /// The agent checked the change and refused it, saying why.
+    /// The agent checked the request and refused it, saying why.
     Refused(String),
     /// The host went offline before its agent answered.
     WentOffline,
@@ -157,6 +182,7 @@ pub struct Hub {
 impl Hub {
     pub async fn start(store: Store, files: Files) -> anyhow::Result<Hub> {
         let mut registry = Registry::load(store.hosts().await?);
+        registry.load_services(store.services().await?);
         let recovery = registry.recover_jobs(store.unfinished_jobs().await?, now_ms());
         apply_jobs(&store, &files, &recovery).await?;
         let (commands, rx) = mpsc::channel(1024);
@@ -235,7 +261,7 @@ impl Hub {
         host_id: HostId,
         caller: UserLogin,
         change: EngineChange,
-    ) -> Result<EngineInstall, EngineChangeError> {
+    ) -> Result<EngineInstall, AgentRequestError> {
         let answer = self
             .ask(|reply| Command::ChangeEngines {
                 host_id,
@@ -244,7 +270,7 @@ impl Hub {
                 reply,
             })
             .await
-            .map_err(EngineChangeError::Host)?;
+            .map_err(AgentRequestError::Host)?;
         agent_answer(answer, ENGINE_CHANGE_TIMEOUT).await
     }
 
@@ -307,20 +333,64 @@ impl Hub {
             .await
     }
 
+    pub async fn services(&self) -> Vec<Service> {
+        self.ask(|reply| Command::Services { reply }).await
+    }
+
+    /// Stores the change, then tells the agents it concerns. `None` after a delete.
+    pub async fn change_service(
+        &self,
+        caller: UserLogin,
+        change: ServiceChange,
+    ) -> Result<Option<Service>, ServiceError> {
+        self.ask(|reply| Command::ChangeService {
+            caller,
+            change,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn service_reports(&self, conn: ConnId, reports: Vec<ServiceReport>) {
+        self.send(Command::ServiceReports { conn, reports }).await
+    }
+
+    /// The last `tail` lines of a service's output, from its host's agent.
+    pub async fn service_logs(
+        &self,
+        id: ServiceId,
+        tail: u32,
+    ) -> Result<Vec<String>, AgentRequestError> {
+        let answer = self
+            .ask(|reply| Command::ServiceLogs { id, tail, reply })
+            .await
+            .map_err(AgentRequestError::Host)?;
+        agent_answer(answer, SERVICE_LOGS_TIMEOUT).await
+    }
+
+    pub async fn service_logs_result(&self, conn: ConnId, request_id: Uuid, result: LogsResult) {
+        self.send(Command::ServiceLogsResult {
+            conn,
+            request_id,
+            result,
+        })
+        .await
+    }
+
     /// A `Snapshot` and a receiver for every event after it.
     pub async fn subscribe(&self) -> (BrowserEvent, broadcast::Receiver<BrowserEvent>) {
         self.ask(|reply| Command::Subscribe { reply }).await
     }
 }
 
-async fn agent_answer(
-    answer: oneshot::Receiver<EngineResult>,
+async fn agent_answer<T>(
+    answer: oneshot::Receiver<Result<T, String>>,
     wait: Duration,
-) -> Result<EngineInstall, EngineChangeError> {
+) -> Result<T, AgentRequestError> {
     match tokio::time::timeout(wait, answer).await {
-        Ok(Ok(result)) => result.map_err(EngineChangeError::Refused),
-        Ok(Err(_)) => Err(EngineChangeError::WentOffline),
-        Err(_) => Err(EngineChangeError::NoAnswer),
+        Ok(Ok(result)) => result.map_err(AgentRequestError::Refused),
+        Ok(Err(_)) => Err(AgentRequestError::WentOffline),
+        Err(_) => Err(AgentRequestError::NoAnswer),
     }
 }
 
@@ -482,12 +552,62 @@ async fn hello_command(
     // never lands after the new one's.
     apply(store, &std::mem::take(&mut effects.writes)).await;
     let host = admission.host().clone();
+    let id = host.id;
     if let Err(e) = store.apply(&Write::Host(host)).await {
         error!("storing host on hello: {e:#}");
         return (Err(HelloError::NotStored), effects);
     }
     effects.events.push(registry.join(admission, conn, agent));
+    effects.events.extend(registry.service_events(id));
     (Ok(()), effects)
+}
+
+async fn change_service(
+    registry: &mut Registry,
+    store: &Store,
+    caller: UserLogin,
+    change: ServiceChange,
+    now: UnixMs,
+) -> Result<(Option<Service>, Effects), ServiceError> {
+    let existing = |registry: &Registry, id| {
+        let record: ServiceRecord = registry
+            .service(id)
+            .cloned()
+            .ok_or(ServiceError::NotFound)?;
+        let host_owner = registry.host_info(record.host).map(|(owner, _)| owner);
+        if record.owner == caller || host_owner == Some(&caller) {
+            Ok(record)
+        } else {
+            Err(ServiceError::Forbidden)
+        }
+    };
+    let next = match change {
+        ServiceChange::Create(request) => {
+            ServiceRecord::new(request, caller.clone(), now).map_err(ServiceError::Invalid)?
+        }
+        ServiceChange::Redeploy(id, request) => existing(registry, id)?
+            .redeploy(request, now)
+            .map_err(ServiceError::Invalid)?,
+        ServiceChange::Act(id, action) => existing(registry, id)?.act(action, now),
+        ServiceChange::Delete(id) => {
+            existing(registry, id)?;
+            store
+                .delete_service(id)
+                .await
+                .map_err(ServiceError::Internal)?;
+            return Ok((None, registry.remove_service(id)));
+        }
+    };
+    let (_, host) = registry
+        .host_info(next.host)
+        .ok_or_else(|| ServiceError::Invalid("unknown host".into()))?;
+    next.check_host(host).map_err(ServiceError::Invalid)?;
+    store
+        .put_service(&next)
+        .await
+        .map_err(ServiceError::Internal)?;
+    let view = registry.service_view(&next);
+    Ok((Some(view), registry.put_service(next)))
 }
 
 async fn handle(
@@ -618,6 +738,37 @@ async fn handle(
             let _ = reply.send((registry.snapshot(jobs), events.subscribe()));
             Effects::default()
         }
+        Command::Services { reply } => {
+            let _ = reply.send(registry.services());
+            Effects::default()
+        }
+        Command::ChangeService {
+            caller,
+            change,
+            reply,
+        } => match change_service(registry, store, caller, change, now.wall).await {
+            Ok((service, effects)) => {
+                let _ = reply.send(Ok(service));
+                effects
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                Effects::default()
+            }
+        },
+        Command::ServiceReports { conn, reports } => registry.service_reports(conn, reports),
+        Command::ServiceLogs { id, tail, reply } => {
+            let _ = reply.send(registry.request_service_logs(id, tail));
+            Effects::default()
+        }
+        Command::ServiceLogsResult {
+            conn,
+            request_id,
+            result,
+        } => {
+            registry.service_logs_result(conn, request_id, result);
+            Effects::default()
+        }
         Command::Shutdown { .. } => unreachable!("run handles shutdown"),
     };
     Ok(effects)
@@ -699,11 +850,11 @@ mod tests {
 
         assert_eq!(
             change(bob(), add.clone()).await.unwrap(),
-            Err(EngineChangeError::Host(HostRequestError::NotOwner))
+            Err(AgentRequestError::Host(HostRequestError::NotOwner))
         );
         assert_eq!(
             hub.change_engines(host_id(2), alice(), add.clone()).await,
-            Err(EngineChangeError::Host(HostRequestError::UnknownHost))
+            Err(AgentRequestError::Host(HostRequestError::UnknownHost))
         );
 
         let added = change(alice(), add.clone());
@@ -742,7 +893,7 @@ mod tests {
             .await;
         assert_eq!(
             removed.await.unwrap(),
-            Err(EngineChangeError::Refused("found automatically".into()))
+            Err(AgentRequestError::Refused("found automatically".into()))
         );
 
         let interrupted = change(alice(), add.clone());
@@ -753,21 +904,21 @@ mod tests {
         hub.disconnected(conn).await;
         assert_eq!(
             interrupted.await.unwrap(),
-            Err(EngineChangeError::WentOffline)
+            Err(AgentRequestError::WentOffline)
         );
         assert_eq!(
             hub.change_engines(host_id(1), alice(), add).await,
-            Err(EngineChangeError::Host(HostRequestError::Offline))
+            Err(AgentRequestError::Host(HostRequestError::Offline))
         );
         assert!(hub.shutdown().await);
     }
 
     #[tokio::test]
     async fn an_agent_that_never_answers_an_engine_change_times_out() {
-        let (_unanswered, answer) = oneshot::channel();
+        let (_unanswered, answer) = oneshot::channel::<EngineResult>();
         assert_eq!(
             agent_answer(answer, Duration::from_millis(50)).await,
-            Err(EngineChangeError::NoAnswer)
+            Err(AgentRequestError::NoAnswer)
         );
     }
 
@@ -918,6 +1069,7 @@ mod tests {
                 hosts,
                 jobs,
                 active_tasks,
+                ..
             },
             _,
         ) = hub.subscribe().await
@@ -961,6 +1113,7 @@ mod tests {
                 hosts,
                 jobs,
                 active_tasks,
+                ..
             },
             _,
         ) = hub.subscribe().await

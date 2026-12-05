@@ -181,6 +181,35 @@ A device Tailscale cannot tie to a person sees a "Join the tailnet" screen with 
 dashboard. First-time visitors get a short welcome page at `/welcome` that shows the agent installer for this
 coordinator and turns green as soon as their machine connects.
 
+## Always-on services
+
+A service is a Docker container pinned to one host that keeps running until someone stops it, such as a Discord
+bot on a friend's always-on laptop. The host needs Docker but no GPU. Turn on **Use NVIDIA GPU** only for a service
+that needs one, and its host then needs the Docker GPU runtime. Create one from **Services** in the dashboard or the
+Android app, with the `run_service` MCP tool, or with `POST /api/services`. A service has a name, a host, an image,
+an optional command and plain `KEY=value` environment variables. You can also give it files, which are mounted at
+`/work` (also its working directory), and turn on **Keep /data** for a Docker volume at `/data`. Environment values
+are not secret. Anyone who can reach the coordinator's API can read them.
+
+How it stays up:
+
+- The agent runs the container with Docker's `--restart unless-stopped`. Docker restarts a crashed process with its
+  own backoff (up to a minute) and starts the container again after a reboot. If the image can't be pulled or the
+  container can't be created, the agent retries with a backoff from 2 s doubling to 60 s.
+- The coordinator stores each service in SQLite and sends a host its services whenever the agent connects. The agent
+  saves them locally too, so it keeps supervising through a coordinator restart. When the agent reconnects, it
+  finds the running containers by label and leaves them alone, so a coordinator or agent restart doesn't kill a
+  service.
+- When the host's owner pauses the host, its services stop. When the owner resumes it, they start again. Job
+  scheduling and the soft reclaim for sessions never touch services.
+
+Each service shows a state (running, starting, restarting, stopped, host paused or host offline), its restart count,
+last exit code and start time, plus its logs (`GET /api/services/{id}/logs?tail=500`, read from the host on demand).
+**Stop**, **Start**, **Restart**, **Delete** and **Edit** are open to the person who created the service and to the
+host's owner. Restart and Edit both replace the container. Delete removes the container and keeps the `/data` volume
+on the host. The MCP tools are `run_service`, `list_services`, `get_service_logs`, `start_service`, `stop_service`,
+`restart_service` and `delete_service`.
+
 ## Chat
 
 Open **Chat** in the dashboard or the Android app to talk with everyone on the
@@ -269,7 +298,7 @@ The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `age
 ./scripts/install-agent-tools.sh --coordinator http://100.65.213.80:7420
 ```
 
-This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
+This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, plus the [service tools](#always-on-services)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
 
 ## Documentation
 

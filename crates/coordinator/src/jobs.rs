@@ -88,7 +88,7 @@ fn validate_batch(tasks: u32, env: &[EnvVar], min_cuda: Option<&str>) -> Result<
     validate_constraints(env, min_cuda)
 }
 
-fn validate_constraints(env: &[EnvVar], min_cuda: Option<&str>) -> Result<(), &'static str> {
+pub fn validate_constraints(env: &[EnvVar], min_cuda: Option<&str>) -> Result<(), &'static str> {
     if env
         .iter()
         .any(|var| var.key.is_empty() || var.key.contains(['=', '\0']))
@@ -101,7 +101,7 @@ fn validate_constraints(env: &[EnvVar], min_cuda: Option<&str>) -> Result<(), &'
     Ok(())
 }
 
-fn validate_image(image: &str) -> Result<(), &'static str> {
+pub fn validate_image(image: &str) -> Result<(), &'static str> {
     if image.is_empty() || image.chars().any(|ch| ch.is_whitespace() || ch == '\0') {
         return Err("image must be non-empty and cannot contain whitespace or NUL");
     }

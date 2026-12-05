@@ -31,6 +31,8 @@ import type { JobId } from "../src/gen/JobId.ts"
 import type { JobSpec } from "../src/gen/JobSpec.ts"
 import type { Me } from "../src/gen/Me.ts"
 import type { Member } from "../src/gen/Member.ts"
+import type { CreateService } from "../src/gen/CreateService.ts"
+import type { Service } from "../src/gen/Service.ts"
 import type { Task } from "../src/gen/Task.ts"
 import type { TaskId } from "../src/gen/TaskId.ts"
 import type { Telemetry } from "../src/gen/Telemetry.ts"
@@ -1970,6 +1972,7 @@ function sendSnapshot(client: WebSocket) {
     hosts: hostsWithRecent(),
     jobs: listJobs(),
     active_tasks: listActiveTasks(),
+    services: listServices(),
   }
   client.send(JSON.stringify(snapshot))
 }
@@ -1996,6 +1999,7 @@ function setStatus(host: Host, status: Host["status"]) {
   host.status = status
   host.last_seen = Date.now()
   broadcast({ type: "host_upserted", host })
+  broadcastHostServices(host.id)
   if (status === "paused") handleHostPaused(host.id)
   else if (status === "offline") handleHostOffline(host.id)
   else if (status === "idle") handleHostUnpaused(host.id)
@@ -2104,6 +2108,102 @@ chat(login, me.display_name, "Nice, that's much easier to scan.", 40)
 chat("nina@github", "Nina Okafor", "Thanks! Could the job form also say how much VRAM each host has? @t3", 12)
 chat(null, "T3 Code", "Opened https://github.com/example/hosting-gpu/pull/43. The host picker now shows VRAM next to the GPU model.", 6)
 let botRuns = 0
+
+// Always-on services. The fake host "runs" each one: the state follows the
+// host's status, and a crashing service counts restarts.
+const services = new Map<string, Service>()
+
+function serviceView(service: Service): Service {
+  const status = states.get(service.host)?.view.host.status ?? "offline"
+  const state: Service["state"] =
+    status === "offline" ? "host_offline"
+    : status === "paused" ? "host_paused"
+    : !service.running ? "stopped"
+    : service.state === "host_offline" || service.state === "host_paused" || service.state === "stopped" ? "running"
+    : service.state
+  return { ...service, state }
+}
+
+function listServices(): Service[] {
+  return [...services.values()].map(serviceView)
+}
+
+function putService(service: Service) {
+  services.set(service.id, service)
+  broadcast({ type: "service_upserted", service: serviceView(service) })
+}
+
+function broadcastHostServices(hostId: HostId) {
+  for (const service of services.values()) {
+    if (service.host === hostId) broadcast({ type: "service_upserted", service: serviceView(service) })
+  }
+}
+
+function serviceLog(service: Service): string[] {
+  const now = Date.now()
+  const stamp = (ago: number) => new Date(now - ago).toISOString().replace(/\.(\d{3})Z$/, ".$1000000Z")
+  const lines = [
+    [9 * minute, `[boot] ${service.name} starting on ${states.get(service.host)?.view.host.spec.hostname ?? "host"}`],
+    [9 * minute - 800, "Logged in to Discord as Jinx#0451"],
+    [7 * minute, "Ready: serving 3 guilds"],
+    [4 * minute, "warn: rate limited on /channels, retrying in 1.2s"],
+    [2 * minute, "Command /roll from maya: 17"],
+    [40 * second, "Heartbeat ack 42ms"],
+  ] as const
+  return service.state === "restarting"
+    ? [`${stamp(20 * second)} RuntimeError: CUDA error: out of memory`, `${stamp(8 * second)} RuntimeError: CUDA error: out of memory`]
+    : lines.map(([ago, text]) => `${stamp(ago)} ${text}`)
+}
+
+function seedServices() {
+  const ids = [...states.keys()]
+  const noGpu = ids.find((id) => {
+    const { capabilities } = states.get(id)!.view.host.spec
+    return capabilities.docker && !capabilities.docker_gpu
+  })
+  const gpuHost = ids.find((id) => states.get(id)!.view.host.spec.capabilities.docker_gpu)
+  const base = { owner: me.login, revision: 1, error: null, exit_code: null, restart_count: 0 }
+  if (noGpu ?? gpuHost) {
+    services.set("7d0c7a52-4d6e-4b7b-9d0e-2f8f2a1c0001", {
+      ...base,
+      id: "7d0c7a52-4d6e-4b7b-9d0e-2f8f2a1c0001",
+      name: "Jinx",
+      host: (noGpu ?? gpuHost)!,
+      spec: {
+        image: "node:22-alpine",
+        command: ["node", "bot.js"],
+        env: [{ key: "DISCORD_TOKEN", value: "…" }],
+        inputs: [],
+        use_gpu: false,
+        persist_data: true,
+      },
+      running: true,
+      created_at: Date.now() - 3 * 24 * 60 * minute,
+      updated_at: Date.now() - 9 * minute,
+      state: "running",
+      restart_count: 2,
+      exit_code: 1,
+      started_at: Date.now() - 9 * minute,
+    })
+  }
+  if (gpuHost) {
+    services.set("7d0c7a52-4d6e-4b7b-9d0e-2f8f2a1c0002", {
+      ...base,
+      id: "7d0c7a52-4d6e-4b7b-9d0e-2f8f2a1c0002",
+      name: "whisper-api",
+      host: gpuHost,
+      spec: { image: "ghcr.io/example/whisper-api:1.4", command: [], env: [], inputs: [], use_gpu: true, persist_data: false },
+      running: true,
+      created_at: Date.now() - 26 * 60 * minute,
+      updated_at: Date.now() - 2 * minute,
+      state: "restarting",
+      restart_count: 14,
+      exit_code: 137,
+      started_at: Date.now() - 20 * second,
+    })
+  }
+}
+seedServices()
 
 const server = createServer(async (request, response) => {
   response.on("finish", () => console.log(`${request.method} ${request.url} ${response.statusCode}`))
@@ -2625,6 +2725,87 @@ const server = createServer(async (request, response) => {
     host.spec.engines = [...engines.filter((e) => e.path !== enginePath), install]
     broadcast({ type: "host_upserted", host })
     return json(response, 200, install)
+  }
+
+  if (pathname === "/api/services") {
+    if (request.method === "GET") return json(response, 200, listServices())
+    if (request.method === "POST") {
+      const body = await readJson<CreateService>(request)
+      if (!body?.name?.trim() || !body.spec?.image?.trim()) return text(response, 400, "name and image are required")
+      const host = states.get(body.host)?.view.host
+      if (!host) return text(response, 400, "unknown host")
+      if (!host.spec.capabilities.docker) return text(response, 400, `${host.spec.hostname} has no Docker`)
+      const now = Date.now()
+      const service: Service = {
+        id: randomUUID(),
+        name: body.name.trim(),
+        owner: me.login,
+        host: body.host,
+        spec: body.spec,
+        running: true,
+        revision: 1,
+        created_at: now,
+        updated_at: now,
+        state: "starting",
+        restart_count: 0,
+        exit_code: null,
+        started_at: null,
+        error: null,
+      }
+      putService(service)
+      setTimeout(() => {
+        const current = services.get(service.id)
+        if (current?.revision === 1) putService({ ...current, state: "running", started_at: Date.now() })
+      }, 2 * second)
+      return json(response, 201, serviceView(service))
+    }
+  }
+  const serviceRoute = /^\/api\/services\/([^/]+)(?:\/(start|stop|restart|logs))?$/.exec(pathname)
+  if (serviceRoute) {
+    const [, id, action] = serviceRoute
+    const service = services.get(id)
+    if (!service) return text(response, 404, "")
+    if (request.method === "GET" && !action) return json(response, 200, serviceView(service))
+    if (request.method === "GET" && action === "logs") {
+      const view = serviceView(service)
+      if (view.state === "host_offline") return text(response, 409, "The service's host is offline.")
+      return text(response, 200, `${serviceLog(view).join("\n")}\n`)
+    }
+    if (request.method === "DELETE" && !action) {
+      services.delete(id)
+      broadcast({ type: "service_removed", id })
+      response.writeHead(204).end()
+      return
+    }
+    if (request.method === "PUT" && !action) {
+      const body = await readJson<CreateService>(request)
+      if (!body?.name?.trim() || !body.spec?.image?.trim()) return text(response, 400, "name and image are required")
+      const next: Service = {
+        ...service,
+        name: body.name.trim(),
+        host: body.host,
+        spec: body.spec,
+        running: true,
+        revision: service.revision + 1,
+        updated_at: Date.now(),
+        state: "running",
+        restart_count: 0,
+        exit_code: null,
+        started_at: Date.now(),
+        error: null,
+      }
+      putService(next)
+      return json(response, 200, serviceView(next))
+    }
+    if (request.method === "POST" && action && action !== "logs") {
+      const now = Date.now()
+      const next: Service =
+        action === "stop" ? { ...service, running: false, updated_at: now, state: "stopped", exit_code: 143 }
+        : action === "start" ? { ...service, running: true, updated_at: now, state: "running", started_at: now }
+        : { ...service, running: true, revision: service.revision + 1, updated_at: now, state: "running", restart_count: 0, exit_code: null, started_at: now, error: null }
+      putService(next)
+      return json(response, 200, serviceView(next))
+    }
   }
 
   // Hosts API

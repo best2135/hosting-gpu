@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use protocol::{
-    CyclesDevice, EnvVar, HostId, JobId, JobSpec, JobStatus, SessionRuntime, TaskId,
+    CreateService, CyclesDevice, EnvVar, HostId, JobId, JobSpec, JobStatus, ServiceId,
+    ServiceSpec, SessionRuntime, TaskId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,6 +29,7 @@ Workflow:\n\
 2. Pick the lightest matching workload:\n\
    - `run_script`: quick shell/Python GPU or CPU tasks (writes outputs into `$OUT_DIR`, supports multi-task shards via `TASK_INDEX`/`TASK_COUNT`).\n\
    - `run_container`: reproducible Docker GPU/CPU batch tasks (shared HuggingFace `/cache/huggingface` and `/datasets`, outputs under `/outputs`).\n\
+   - `run_service`: an always-on container pinned to one host (bots, small APIs), restarted until stopped; manage with `list_services`, `get_service_logs`, `stop_service`, `start_service`, `restart_service`, `delete_service`.\n\
    - `start_session`: interactive JupyterLab, ComfyUI, vLLM, or custom web UI; returns a ready coordinator proxy `session_url` with persistent `/workspace` and 60s soft reclaim.\n\
    - `run_distributed`: gang-scheduled multi-node DDP/NCCL jobs reserving `nodes` hosts together.\n\
    - `render_blender` / `render_unreal` / `run_unity`: 3D renders/builds with configurable MP4 FPS/CRF and GPU-enabled Unity by default.\n\
@@ -672,6 +674,78 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                 "files": files,
             }))
         }
+        "run_service" => {
+            #[derive(Deserialize)]
+            struct Args {
+                name: String,
+                host: String,
+                image: String,
+                #[serde(default)]
+                command: Vec<String>,
+                #[serde(default)]
+                inputs: Vec<PathBuf>,
+                #[serde(default)]
+                env: BTreeMap<String, String>,
+                #[serde(default)]
+                use_gpu: bool,
+                #[serde(default)]
+                persist_data: bool,
+                service_id: Option<String>,
+            }
+            let a: Args = serde_json::from_value(args)?;
+            let existing = a.service_id.as_deref().map(parse_service_id).transpose()?;
+            let host = resolve_host(client, &a.host).await?;
+            let inputs = client.upload_inputs(&a.inputs).await?;
+            let request = CreateService {
+                name: a.name,
+                host,
+                spec: ServiceSpec {
+                    image: a.image,
+                    command: a.command,
+                    env: map_to_env_vars(a.env),
+                    inputs,
+                    use_gpu: a.use_gpu,
+                    persist_data: a.persist_data,
+                },
+            };
+            let service = client.put_service(existing, &request).await?;
+            Ok(json!({
+                "dashboard_url": client.full_url(&format!("/services/{}", service.id.0)),
+                "service": service,
+            }))
+        }
+        "list_services" => {
+            let services = client.list_services().await?;
+            Ok(json!({ "count": services.len(), "services": services }))
+        }
+        "get_service_logs" => {
+            #[derive(Deserialize)]
+            struct Args {
+                service_id: String,
+                #[serde(default)]
+                tail_lines: Option<usize>,
+            }
+            let a: Args = serde_json::from_value(args)?;
+            let id = parse_service_id(&a.service_id)?;
+            let tail = a.tail_lines.unwrap_or(DEFAULT_LOG_TAIL).clamp(1, 5000);
+            let logs = client.service_logs(id, tail).await?;
+            Ok(json!({ "service_id": id, "logs": logs }))
+        }
+        "start_service" | "stop_service" | "restart_service" | "delete_service" => {
+            #[derive(Deserialize)]
+            struct Args {
+                service_id: String,
+            }
+            let a: Args = serde_json::from_value(args)?;
+            let id = parse_service_id(&a.service_id)?;
+            let action = name.trim_end_matches("_service");
+            if action == "delete" {
+                client.delete_service(id).await?;
+                return Ok(json!({ "deleted": true, "service_id": id }));
+            }
+            let service = client.service_action(id, action).await?;
+            Ok(json!({ "service": service }))
+        }
         "set_host_paused" => {
             #[derive(Deserialize)]
             struct Args {
@@ -691,6 +765,28 @@ fn parse_job_id(raw: &str) -> anyhow::Result<JobId> {
     Ok(JobId(
         Uuid::from_str(raw.trim()).with_context(|| format!("invalid job_id UUID {raw:?}"))?,
     ))
+}
+
+fn parse_service_id(raw: &str) -> anyhow::Result<ServiceId> {
+    Ok(ServiceId(
+        Uuid::from_str(raw.trim()).with_context(|| format!("invalid service_id UUID {raw:?}"))?,
+    ))
+}
+
+/// A host id, or the hostname of exactly one known host.
+async fn resolve_host(client: &CoordinatorClient, raw: &str) -> anyhow::Result<HostId> {
+    if let Ok(id) = Uuid::from_str(raw.trim()) {
+        return Ok(HostId(id));
+    }
+    let hosts = client.hosts().await?;
+    let mut matches = hosts
+        .iter()
+        .filter(|h| h.host.spec.hostname.eq_ignore_ascii_case(raw.trim()));
+    match (matches.next(), matches.next()) {
+        (Some(h), None) => Ok(h.host.id),
+        (None, _) => bail!("no host named {raw:?}; call list_hosts"),
+        (Some(_), Some(_)) => bail!("several hosts are named {raw:?}; pass its id"),
+    }
 }
 
 fn parse_task_id(raw: &str) -> anyhow::Result<TaskId> {
@@ -952,6 +1048,78 @@ fn tool_definitions() -> Value {
                     "job_id": { "type": "string" },
                     "out_dir": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "run_service",
+            "description": "Run an always-on Docker container (a bot, a small API, a worker) pinned to one host until someone stops it. Docker restarts it when it exits and after reboots; the host owner pausing the host stops it until they resume. No GPU needed unless `use_gpu`. `inputs` are uploaded to `/work` (the working directory), and `persist_data` keeps a volume at `/data` across redeploys. Pass `service_id` to redeploy an existing service with new settings.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "host", "image"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "host": { "type": "string", "description": "Host id or hostname from list_hosts. The host needs Docker." },
+                    "image": { "type": "string" },
+                    "command": { "type": "array", "items": { "type": "string" }, "description": "Empty runs the image's own command." },
+                    "inputs": { "type": "array", "items": { "type": "string" }, "description": "Local files or directories to upload to /work." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "use_gpu": { "type": "boolean", "default": false },
+                    "persist_data": { "type": "boolean", "default": false },
+                    "service_id": { "type": "string", "description": "Redeploy this existing service instead of creating one." }
+                }
+            }
+        },
+        {
+            "name": "list_services",
+            "description": "List always-on services with their host, state (starting, running, restarting, stopped, host_paused, host_offline), restart count, last exit code and start time.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "get_service_logs",
+            "description": "Fetch the newest stdout/stderr lines of a service's container from its host (default 200).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["service_id"],
+                "properties": {
+                    "service_id": { "type": "string" },
+                    "tail_lines": { "type": "integer", "minimum": 1, "maximum": 5000 }
+                }
+            }
+        },
+        {
+            "name": "stop_service",
+            "description": "Stop a service. It stays stopped, through reboots, until started again.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["service_id"],
+                "properties": { "service_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "start_service",
+            "description": "Start a stopped service again.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["service_id"],
+                "properties": { "service_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "restart_service",
+            "description": "Replace a service's container with a fresh one. Its /data volume is kept.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["service_id"],
+                "properties": { "service_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "delete_service",
+            "description": "Stop a service and remove its container. Its /data volume stays on the host.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["service_id"],
+                "properties": { "service_id": { "type": "string" } }
             }
         },
         {
@@ -1224,7 +1392,7 @@ mod tests {
         // Notification produced no reply, so 6 replies for 6 id-bearing requests.
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 21);
         assert!(lines[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()

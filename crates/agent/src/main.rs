@@ -2,6 +2,7 @@ mod blobs;
 mod engines;
 mod hardware;
 mod runner;
+mod services;
 mod session;
 mod state;
 

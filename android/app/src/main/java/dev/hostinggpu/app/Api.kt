@@ -175,6 +175,35 @@ class Api(rawBaseUrl: String) {
         return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString<AndroidBuild>(text) }
     }
 
+    suspend fun services(): List<Service> = get("services")
+
+    suspend fun service(id: String): Service = get("services", id)
+
+    /** Creates a service, or redeploys [id] with the new settings. */
+    suspend fun saveService(id: String?, request: CreateService): Service {
+        val body = CoordinatorJson.encodeToString(CreateService.serializer(), request).toRequestBody(JSON)
+        val text = if (id == null) {
+            call(listOf("services"), method = "POST", body = body)
+        } else {
+            call(listOf("services", id), method = "PUT", body = body)
+        }
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(text) }
+    }
+
+    /** [action] is `start`, `stop` or `restart`. */
+    suspend fun serviceAction(id: String, action: String): Service {
+        val text = call(listOf("services", id, action), method = "POST", body = ByteArray(0).toRequestBody())
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(text) }
+    }
+
+    suspend fun deleteService(id: String) {
+        call(listOf("services", id), method = "DELETE")
+    }
+
+    /** The container's newest output, read from its host, with Docker's timestamp on each line. */
+    suspend fun serviceLogs(id: String, tail: Int = 300): String =
+        call(listOf("services", id, "logs"), query = mapOf("tail" to tail.toString()))
+
     /** A job that has already ended (409) needs no cancel, so that is not an error. */
     suspend fun cancelJob(id: String) {
         try {

@@ -38,6 +38,8 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
      - Persistent per-user storage is mounted at `/workspace` (keep checkpoints/notebooks there — owner pause gives a 60-second soft-reclaim countdown before stopping).
    - **Multi-node gang job (`run_distributed` / `hosting-gpu distributed`):**
      All-or-nothing gang scheduling across `nodes` distinct matching hosts (`1..64`). Injects `MASTER_ADDR`, `MASTER_PORT`, `WORLD_SIZE`, `NODE_RANK`, `RANK`, `LOCAL_WORLD_SIZE`, and `NCCL_SOCKET_IFNAME=tailscale0` on tailnet hosts.
+   - **Always-on service (`run_service`):**
+     A container pinned to one host (`host` is an id or hostname) that keeps running until stopped, such as a Discord bot or a small API. Needs `capabilities.docker`. A GPU is optional (`use_gpu`, which needs `docker_gpu`). Pass `inputs` (mounted at `/work`, the working directory), plain `env`, and `persist_data: true` for a `/data` volume that survives redeploys. Pass `service_id` to redeploy an existing service with new settings. Manage it with `list_services`, `get_service_logs`, `stop_service`, `start_service`, `restart_service` and `delete_service`. Pausing the host stops its services until it resumes.
    - **3D Engine renders (`render_blender`, `render_unreal`, `run_unity`):**
      Upload `.blend` (+ external textures/`python_script`), Unreal MRQ specs, or Unity GPU builds (`no_graphics: false` by default so GPU lightmaps & Unity Recorder use the GPU). Blender and UE5 support `encode_video: true` with `video_fps` (`1..240`, default `24`) and `video_crf` (`0` lossless – `51`, default `18`).
 
