@@ -21,9 +21,9 @@ class FarmTest {
         assertEquals(9, Fixtures.jobs.size)
         assertEquals(Fixtures.jobs.map { it.id }.toSet(), Fixtures.details.keys)
         assertTrue(Fixtures.details.values.all { it.tasks.isNotEmpty() })
-        val thread = Fixtures.improve.thread!!
-        assertTrue(Fixtures.improve.available)
-        assertTrue(thread.messages.isNotEmpty())
+        assertEquals(ChatBot.Idle, Fixtures.chat.bot)
+        assertTrue(Fixtures.chat.messages.any { it.author == null })
+        assertTrue(Fixtures.chat.messages.any { it.toBot })
     }
 
     @Test
@@ -69,13 +69,6 @@ class FarmTest {
                 assertEquals("${detail.job.name} task ${task.index}", wantTasks[task.id], taskProgressPct(task) to taskProgressText(task))
             }
         }
-    }
-
-    @Test
-    fun improveSenderStripsTheCoordinatorTag() {
-        val message = ImproveMessage(ImproveRole.User, "[from maya@github] Can we sort hosts?")
-        assertEquals("maya@github" to "Can we sort hosts?", improveSender(message))
-        assertEquals("T3 Code" to "Done.", improveSender(ImproveMessage(ImproveRole.Assistant, "Done.")))
     }
 
     @Test

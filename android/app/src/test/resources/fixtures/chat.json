@@ -1,0 +1,61 @@
+{
+  "messages": [
+    {
+      "id": 1,
+      "author": "maya@github",
+      "display_name": "Maya Chen",
+      "text": "Anyone else seeing the 4090 box drop off overnight?",
+      "created_at_ms": 1796443448956,
+      "to_bot": false
+    },
+    {
+      "id": 2,
+      "author": "alex@github",
+      "display_name": "Alex Rivera",
+      "text": "Yeah, I think it's the power-saving setting. I'll flip it tonight.",
+      "created_at_ms": 1796443628956,
+      "to_bot": false
+    },
+    {
+      "id": 3,
+      "author": "maya@github",
+      "display_name": "Maya Chen",
+      "text": "@t3 can the host list show which GPUs are free to take jobs first?",
+      "created_at_ms": 1796443688956,
+      "to_bot": true
+    },
+    {
+      "id": 4,
+      "author": null,
+      "display_name": "T3 Code",
+      "text": "Done. Free hosts now sort first and the rest keep their order: https://github.com/example/hosting-gpu/pull/42",
+      "created_at_ms": 1796444108956,
+      "to_bot": false
+    },
+    {
+      "id": 5,
+      "author": "dhruv@github",
+      "display_name": "Dhruv",
+      "text": "Nice, that's much easier to scan.",
+      "created_at_ms": 1796444168956,
+      "to_bot": false
+    },
+    {
+      "id": 6,
+      "author": "nina@github",
+      "display_name": "Nina Okafor",
+      "text": "Thanks! Could the job form also say how much VRAM each host has? @t3",
+      "created_at_ms": 1796445848956,
+      "to_bot": true
+    },
+    {
+      "id": 7,
+      "author": null,
+      "display_name": "T3 Code",
+      "text": "Opened https://github.com/example/hosting-gpu/pull/43. The host picker now shows VRAM next to the GPU model.",
+      "created_at_ms": 1796446208956,
+      "to_bot": false
+    }
+  ],
+  "bot": "idle"
+}

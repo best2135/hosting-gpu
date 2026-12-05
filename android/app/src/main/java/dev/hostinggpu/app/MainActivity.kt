@@ -114,7 +114,7 @@ enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
     Hosts("Hosts", R.drawable.ic_server),
     Jobs("Jobs", R.drawable.ic_list),
     Team("Team", R.drawable.ic_users),
-    Improve("Improve", R.drawable.ic_message),
+    Chat("Chat", R.drawable.ic_message),
 }
 
 @Serializable
@@ -259,7 +259,7 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                             onOpenHost = openHost,
                             topBar = topBar,
                         )
-                        Tab.Improve -> ImproveScreen(
+                        Tab.Chat -> ChatScreen(
                             api = api,
                             contentPadding = padding,
                             topBar = topBar,

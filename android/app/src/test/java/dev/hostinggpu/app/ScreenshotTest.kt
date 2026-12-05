@@ -113,8 +113,12 @@ class ScreenshotTest(private val dark: Boolean) {
     }
 
     @Test
-    fun improve() = capture("improve", Tab.Improve) {
-        ImproveContent(Fixtures.improve, null, "maya@github", Fixtures.members.associateBy { m -> m.login }, emptyList(), TextFieldState(), false, null, it, topBar) {}
+    fun chat() = capture("chat", Tab.Chat) {
+        val chat = Fixtures.chat
+        ChatContent(
+            chat.messages, chat.bot, null, "dhruv@github", Fixtures.members.associateBy { m -> m.login }, emptyList(),
+            TextFieldState("Could you sort jobs by GPU? @t"), null, it, topBar, now = chat.messages.maxOf { m -> m.createdAtMs },
+        ) {}
     }
 
     @Test

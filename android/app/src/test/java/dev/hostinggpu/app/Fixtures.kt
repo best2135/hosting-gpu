@@ -12,7 +12,7 @@ object Fixtures {
     val hosts: List<HostWithRecent> = CoordinatorJson.decodeFromString(text("hosts.json"))
     val jobs: List<Job> = CoordinatorJson.decodeFromString(text("jobs.json"))
     val details: Map<String, JobDetail> = CoordinatorJson.decodeFromString(text("job-details.json"))
-    val improve: ImproveState = CoordinatorJson.decodeFromString(text("improve.json"))
+    val chat: ChatState = CoordinatorJson.decodeFromString(text("chat.json"))
     val expected: JsonObject = Json.parseToJsonElement(text("expected.json")).jsonObject
 
     /** A clock a few minutes after the newest job, so ages render the same on every run. */
