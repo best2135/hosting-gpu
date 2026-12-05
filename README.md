@@ -181,22 +181,29 @@ A device Tailscale cannot tie to a person sees a "Join the tailnet" screen with 
 dashboard. First-time visitors get a short welcome page at `/welcome` that shows the agent installer for this
 coordinator and turns green as soon as their machine connects.
 
-## Improve page
+## Chat
 
-Open **Improve** in the dashboard to send a prompt to the shared T3 Code thread.
-Everyone on the tailnet can see the conversation and send messages. T3 Code
-opens pull requests for changes. The project owner merges them.
+Open **Chat** in the dashboard or the Android app to talk with everyone on the
+tailnet. The coordinator keeps the messages in SQLite. Tag `@t3` in a message to
+send it to T3 Code, along with the chat since the previous tag. T3 Code works on
+the request, opens pull requests for the project owner to merge, and its replies
+show up in the chat. Messages without `@t3` never reach it.
 
-Register the hosting-gpu checkout as a project in the coordinator user's T3 Code
-instance. Start the coordinator with `--improve-project /path/to/hosting-gpu` if
-its working directory differs from the checkout. Use `--t3-bin` with the CLI's
-absolute path if the service cannot find `t3` on its PATH. If the project has
-no default model, pass both `--improve-provider` and `--improve-model`.
-The coordinator keeps the shared thread ID in SQLite. T3 Code keeps the history.
+`GET /api/chat?after=<id>` returns the messages after `id` (the latest 200
+without it) and the bot's status: `idle`, `working` or `unavailable`.
+`POST /api/chat` with `{"text": "..."}` stores a message and returns it.
+
+To run the bot, register the hosting-gpu checkout as a project in the
+coordinator user's T3 Code instance. Start the coordinator with
+`--improve-project /path/to/hosting-gpu` if its working directory differs from
+the checkout. Use `--t3-bin` with the CLI's absolute path if the service cannot
+find `t3` on its PATH. If the project has no default model, pass both
+`--improve-provider` and `--improve-model`. Without a working `t3` CLI the chat
+still works for people.
 
 ## Android app
 
-`android/` holds a small Kotlin app with the dashboard's Hosts, Jobs and Improve
+`android/` holds a small Kotlin app with the dashboard's Hosts, Jobs, Team and Chat
 screens. Install the Tailscale app on the phone and join the tailnet; the
 coordinator identifies you by tailnet IP, so there is no login. On first launch,
 enter the coordinator URL, such as `http://omarchy.tailb93eae.ts.net:7420`.
