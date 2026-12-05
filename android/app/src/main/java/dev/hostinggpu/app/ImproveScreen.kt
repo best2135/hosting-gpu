@@ -269,7 +269,7 @@ private fun Composer(draft: TextFieldState, sending: Boolean, onSend: () -> Unit
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        val text = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp)
+        val text = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
         BasicTextField(
             draft,
             Modifier.weight(1f).padding(vertical = 8.dp).semantics { contentDescription = label },
@@ -313,7 +313,7 @@ private fun WorkingRow() {
 private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
     val (sender, text) = improveSender(message)
     val user = message.role == ImproveRole.User
-    val body = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 20.sp)
+    val body = MaterialTheme.typography.bodyMedium
     if (user && (pending || sender == me)) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(

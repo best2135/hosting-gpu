@@ -139,7 +139,7 @@ private fun StatTile(label: String, value: String, suffix: String?, modifier: Mo
         Row(Modifier.padding(top = 2.dp)) {
             Num(value, Modifier.alignByBaseline(), fontSize = 22.sp, fontWeight = FontWeight.Medium)
             if (suffix != null) {
-                Text(suffix, Modifier.alignByBaseline(), fontSize = 14.sp, color = farmColors.mutedForeground, maxLines = 1)
+                Num(suffix, Modifier.alignByBaseline(), fontSize = 14.sp, color = farmColors.mutedForeground)
             }
         }
         footer()
