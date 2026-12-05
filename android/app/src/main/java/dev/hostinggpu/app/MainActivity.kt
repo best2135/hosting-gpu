@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,6 +70,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,58 +115,53 @@ enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
     Improve("Improve", R.drawable.ic_message),
 }
 
+@Serializable
 private sealed interface ScreenRoute {
-    data class MainTab(val tab: Tab) : ScreenRoute
-    data class HostDetail(val hostId: String) : ScreenRoute
-    data class JobDetail(val jobId: String) : ScreenRoute
-    data object NewJob : ScreenRoute
-    data object Connectors : ScreenRoute
-    data object Settings : ScreenRoute
+    @Serializable data class MainTab(val tab: Tab) : ScreenRoute
+    @Serializable data class HostDetail(val hostId: String) : ScreenRoute
+    @Serializable data class JobDetail(val jobId: String) : ScreenRoute
+    @Serializable data object NewJob : ScreenRoute
+    @Serializable data object Connectors : ScreenRoute
+    @Serializable data object Settings : ScreenRoute
 }
+
+/** The selected tab and the screens opened over it, newest last. Back pops one; picking a tab clears them. */
+@Serializable
+private data class Nav(val tab: Tab = Tab.Hosts, val stack: List<ScreenRoute> = emptyList()) {
+    val route: ScreenRoute get() = stack.lastOrNull() ?: ScreenRoute.MainTab(tab)
+
+    fun push(route: ScreenRoute) = copy(stack = stack + route)
+
+    fun pop() = copy(stack = stack.dropLast(1))
+}
+
+private val NavSaver = Saver<Nav, String>(save = { Json.encodeToString(it) }, restore = { Json.decodeFromString(it) })
 
 /** `url` is null on first launch, which opens settings until one is saved. */
 @Composable
 fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (ThemeMode) -> Unit) {
-    var tab by rememberSaveable { mutableStateOf(Tab.Hosts) }
-    var openHost by rememberSaveable { mutableStateOf<String?>(null) }
-    var openJob by rememberSaveable { mutableStateOf<String?>(null) }
-    var creatingJob by rememberSaveable { mutableStateOf(false) }
-    var viewingConnectors by rememberSaveable { mutableStateOf(false) }
-    var editingSettings by rememberSaveable { mutableStateOf(false) }
-
-    val route: ScreenRoute = when {
-        url == null || editingSettings -> ScreenRoute.Settings
-        creatingJob -> ScreenRoute.NewJob
-        viewingConnectors -> ScreenRoute.Connectors
-        openHost != null -> ScreenRoute.HostDetail(openHost!!)
-        openJob != null -> ScreenRoute.JobDetail(openJob!!)
-        else -> ScreenRoute.MainTab(tab)
+    var nav by rememberSaveable(stateSaver = NavSaver) { mutableStateOf(Nav()) }
+    val route = if (url == null) ScreenRoute.Settings else nav.route
+    fun open(next: ScreenRoute) {
+        nav = nav.push(next)
+    }
+    fun back() {
+        nav = nav.pop()
     }
 
-    BackHandler(route != ScreenRoute.MainTab(tab) && url != null) {
-        when (route) {
-            ScreenRoute.Settings -> editingSettings = false
-            ScreenRoute.NewJob -> creatingJob = false
-            ScreenRoute.Connectors -> viewingConnectors = false
-            is ScreenRoute.HostDetail -> openHost = null
-            is ScreenRoute.JobDetail -> openJob = null
-            is ScreenRoute.MainTab -> {}
-        }
-    }
+    BackHandler(url != null && nav.stack.isNotEmpty()) { back() }
 
     val showNav = route is ScreenRoute.MainTab || route is ScreenRoute.HostDetail || route is ScreenRoute.JobDetail
     val api = remember(url) { url?.let(::Api) }
+    val openHost = { id: String -> open(ScreenRoute.HostDetail(id)) }
+    val openJob = { id: String -> open(ScreenRoute.JobDetail(id)) }
+    val openConnectors = { open(ScreenRoute.Connectors) }
+    val openSettings = { open(ScreenRoute.Settings) }
 
     AppFrame(
-        tab = if (showNav) tab else null,
-        onTab = { next ->
-            tab = next
-            openHost = null
-            openJob = null
-            creatingJob = false
-            viewingConnectors = false
-        },
-        onNewJob = { creatingJob = true },
+        tab = if (showNav) nav.tab else null,
+        onTab = { nav = Nav(it) },
+        onNewJob = { open(ScreenRoute.NewJob) },
     ) { padding ->
         AnimatedContent(
             targetState = route,
@@ -192,37 +190,32 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                 ScreenRoute.Settings -> SettingsScreen(
                     current = url,
                     contentPadding = padding,
-                    onCancel = if (url != null) ({ editingSettings = false }) else null,
+                    onCancel = if (url != null) ::back else null,
                 ) {
                     onSaveUrl(it)
-                    editingSettings = false
+                    if (url != null) back()
                 }
                 ScreenRoute.NewJob -> if (api != null) {
                     NewJobScreen(
                         api = api,
                         contentPadding = padding,
-                        onBack = { creatingJob = false },
-                        onSubmitted = { jobId ->
-                            creatingJob = false
-                            tab = Tab.Jobs
-                            openHost = null
-                            openJob = jobId
-                        },
+                        onBack = ::back,
+                        onSubmitted = { jobId -> nav = Nav(Tab.Jobs, listOf(ScreenRoute.JobDetail(jobId))) },
                     )
                 }
                 ScreenRoute.Connectors -> if (api != null) {
-                    ConnectorsScreen(api, padding) { viewingConnectors = false }
+                    ConnectorsScreen(api, padding, ::back)
                 }
                 is ScreenRoute.HostDetail -> if (api != null) {
-                    HostDetailScreen(api, target.hostId, padding) { openHost = null }
+                    HostDetailScreen(api, target.hostId, padding, ::back)
                 }
                 is ScreenRoute.JobDetail -> if (api != null) {
                     JobDetailScreen(
                         api = api,
                         id = target.jobId,
                         contentPadding = padding,
-                        onBack = { openJob = null },
-                        onOpenHost = { openHost = it },
+                        onBack = ::back,
+                        onOpenHost = openHost,
                     )
                 }
                 is ScreenRoute.MainTab -> if (api != null) {
@@ -230,30 +223,30 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                         Tab.Hosts -> HostsScreen(
                             api = api,
                             contentPadding = padding,
-                            onOpenHost = { openHost = it },
-                            onOpenJob = { openJob = it },
-                            onConnectors = { viewingConnectors = true },
-                            onSettings = { editingSettings = true },
+                            onOpenHost = openHost,
+                            onOpenJob = openJob,
+                            onConnectors = openConnectors,
+                            onSettings = openSettings,
                         )
                         Tab.Jobs -> JobsScreen(
                             api = api,
                             contentPadding = padding,
-                            onOpen = { openJob = it },
-                            onConnectors = { viewingConnectors = true },
-                            onSettings = { editingSettings = true },
+                            onOpen = openJob,
+                            onConnectors = openConnectors,
+                            onSettings = openSettings,
                         )
                         Tab.Team -> TeamScreen(
                             api = api,
                             contentPadding = padding,
-                            onOpenHost = { openHost = it },
-                            onConnectors = { viewingConnectors = true },
-                            onSettings = { editingSettings = true },
+                            onOpenHost = openHost,
+                            onConnectors = openConnectors,
+                            onSettings = openSettings,
                         )
                         Tab.Improve -> ImproveScreen(
                             api = api,
                             contentPadding = padding,
-                            onConnectors = { viewingConnectors = true },
-                            onSettings = { editingSettings = true },
+                            onConnectors = openConnectors,
+                            onSettings = openSettings,
                         )
                     }
                 }
