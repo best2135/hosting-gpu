@@ -76,7 +76,7 @@ function ActiveSessionCard({ session, canStop }: { session: ActiveSession; canSt
           </div>
         </div>
         <div className="flex flex-wrap items-start gap-2">
-          <SessionOpenButton task={task} size="sm" />
+          <SessionOpenButton url={task.endpoint_url} size="sm" />
           {canStop && <CancelJobButton job={job} size="sm" />}
         </div>
       </div>

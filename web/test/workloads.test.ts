@@ -21,6 +21,7 @@ import {
   parseShellArgs,
   reclaimRemainingSeconds,
   sessionRuntimeLabel,
+  swarmPath,
   taskPayloadLabel,
   taskProgressPct,
   taskProgressText,
@@ -333,6 +334,14 @@ test("session & distributed summary, detail, payload labels, and whole-host help
   const sessionDetail = jobSpecDetailParts(sessionSpec)
   assert.ok(sessionDetail.includes("Port 8188"))
   assert.ok(sessionDetail.includes("Persistent /workspace"))
+  assert.ok(!sessionSummary.some((part) => part.includes("replicas")))
+
+  const swarmSpec: JobSpec = { ...sessionSpec, runtime: "vllm", replicas: 3 }
+  assert.ok(jobSpecSummaryParts(swarmSpec).includes("3 replicas"))
+  assert.ok(jobSpecDetailParts(swarmSpec).includes("3 replicas behind one swarm URL"))
+  const job = { id: "j1", spec: swarmSpec } as Job
+  assert.equal(swarmPath(job), "/swarms/j1/")
+  assert.equal(swarmPath({ ...job, spec: sessionSpec }), null)
 
   const distSpec: JobSpec = {
     engine: "distributed",

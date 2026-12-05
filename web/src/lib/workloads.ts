@@ -20,6 +20,16 @@ export const SESSION_RUNTIME_META: Record<
   custom: { label: "Custom Web Container", shortLabel: "Custom Web", defaultPort: 8080 },
 }
 
+/** Stateless HTTP runtimes that can run as several replicas behind one swarm URL. */
+export function swarmable(runtime: SessionRuntime): boolean {
+  return runtime === "vllm" || runtime === "custom"
+}
+
+/** Coordinator path that spreads requests across a session's replicas, or null for a single session. */
+export function swarmPath(job: Job): string | null {
+  return job.spec.engine === "session" && (job.spec.replicas ?? 1) > 1 ? `/swarms/${job.id}/` : null
+}
+
 export function sessionRuntimeLabel(runtime: SessionRuntime): string {
   return SESSION_RUNTIME_META[runtime].shortLabel
 }
@@ -310,6 +320,7 @@ export function jobSpecSummaryParts(spec: JobSpec): string[] {
     }
     case "session": {
       const parts = [sessionRuntimeLabel(spec.runtime), spec.image, `:${spec.port}`, spec.use_gpu ? "GPU" : "CPU"]
+      if ((spec.replicas ?? 1) > 1) parts.push(`${spec.replicas} replicas`)
       if (spec.persist_workspace) parts.push("/workspace")
       if (spec.whole_host) parts.push("whole host")
       if (spec.min_vram_bytes > 0) parts.push(`≥${formatBytes(spec.min_vram_bytes, 0)} VRAM`)
@@ -371,6 +382,7 @@ export function jobSpecDetailParts(spec: JobSpec): string[] {
     }
     case "session": {
       const parts = [sessionRuntimeLabel(spec.runtime), spec.image, `Port ${spec.port}`, spec.use_gpu ? "GPU enabled" : "CPU only"]
+      if ((spec.replicas ?? 1) > 1) parts.push(`${spec.replicas} replicas behind one swarm URL`)
       if (spec.persist_workspace) parts.push("Persistent /workspace")
       if (spec.whole_host) parts.push("Whole host (all GPUs)")
       if (spec.min_vram_bytes > 0) parts.push(`Min VRAM ${formatBytes(spec.min_vram_bytes, 0)}`)

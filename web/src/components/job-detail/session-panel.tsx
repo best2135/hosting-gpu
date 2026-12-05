@@ -1,35 +1,46 @@
-import { Clock, Cpu, Globe, HardDrive, Server } from "lucide-react"
+import { Clock, Cpu, Globe, HardDrive, Network, Server } from "lucide-react"
 import { Link } from "react-router"
+import { useDashboard } from "@/app/dashboard-context"
 import { CancelJobButton } from "@/components/cancel-job-button"
 import { Elapsed } from "@/components/elapsed"
 import { ReclaimCountdownBanner } from "@/components/reclaim-banner"
 import { SessionOpenButton } from "@/components/session-open-button"
+import { CopyButton } from "@/components/ui/copy-button"
 import { surface } from "@/components/ui/section-card"
 import type { Host } from "@/gen/Host"
 import type { HostId } from "@/gen/HostId"
 import type { Job } from "@/gen/Job"
 import type { Task } from "@/gen/Task"
+import { coordinatorHttpUrl } from "@/lib/coordinator-url"
 import { isJobActive } from "@/lib/jobs-store"
 import { cn } from "@/lib/utils"
-import { sessionGpuDescription, sessionRuntimeLabel } from "@/lib/workloads"
+import { sessionGpuDescription, sessionRuntimeLabel, swarmPath } from "@/lib/workloads"
 
 export function SessionPanel({
   job,
-  task,
-  host,
+  tasks,
+  getHost,
   hostLabel,
   canCancel,
 }: {
   job: Job
-  task: Task | undefined
-  host: Host | undefined
+  tasks: Task[]
+  getHost: (id: HostId) => Host | undefined
   hostLabel: (id: HostId) => string
   canCancel: boolean
 }) {
+  const { coordinator } = useDashboard()
   if (job.spec.engine !== "session") return null
   const active = isJobActive(job.status)
-  const ready = task?.endpoint_url != null
+  const readyCount = tasks.filter((t) => t.endpoint_url != null).length
+  const ready = readyCount > 0
+  // A reclaiming replica needs the banner most, then a ready one for the host details.
+  const task =
+    tasks.find((t) => t.reclaim_deadline_at != null) ?? tasks.find((t) => t.endpoint_url != null) ?? tasks[0]
+  const host = task?.host ? getHost(task.host) : undefined
   const reclaiming = task?.reclaim_deadline_at != null
+  const swarm = swarmPath(job)
+  const url = swarm ? (ready ? swarm : null) : task?.endpoint_url
 
   return (
     <section
@@ -61,6 +72,12 @@ export function SessionPanel({
               </span>
             </p>
             <div className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-muted-foreground">
+              {swarm && (
+                <span className="inline-flex items-center gap-1.5">
+                  <Network aria-hidden className="size-3.5 shrink-0" />
+                  {readyCount}/{tasks.length} replicas ready
+                </span>
+              )}
               <span className="inline-flex items-center gap-1.5">
                 <Server aria-hidden className="size-3.5 shrink-0" />
                 {task?.host ? (
@@ -93,11 +110,19 @@ export function SessionPanel({
 
         {active && (
           <div className="flex flex-wrap items-start gap-2">
-            <SessionOpenButton task={task} />
+            <SessionOpenButton url={url} />
             {canCancel && <CancelJobButton job={job} />}
           </div>
         )}
       </div>
+
+      {swarm && active && (
+        <div className="flex min-w-0 items-center gap-2 rounded-lg bg-muted/60 px-3 py-2 text-xs">
+          <span className="shrink-0 text-muted-foreground">Swarm endpoint</span>
+          <span className="min-w-0 flex-1 truncate font-mono">{coordinatorHttpUrl(coordinator) + swarm}</span>
+          <CopyButton value={coordinatorHttpUrl(coordinator) + swarm} />
+        </div>
+      )}
 
       {task?.reclaim_deadline_at != null && (
         <ReclaimCountdownBanner deadlineAt={task.reclaim_deadline_at} hostLabel={task.host ? hostLabel(task.host) : undefined} />

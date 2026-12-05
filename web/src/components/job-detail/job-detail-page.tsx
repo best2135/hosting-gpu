@@ -50,7 +50,6 @@ function JobDetailContent({
   const selectedTask = tasks.find((t) => t.id === effectiveSelectedId) ?? null
   const reclaimDeadline = useMemo(() => earliestReclaimDeadline(tasks), [tasks])
   const reclaimingTask = tasks.find((t) => t.reclaim_deadline_at != null && t.reclaim_deadline_at === reclaimDeadline)
-  const sessionTask = job.spec.engine === "session" ? tasks.find((t) => t.payload.engine === "session") : undefined
 
   return (
     <div className="flex flex-col gap-6">
@@ -64,13 +63,7 @@ function JobDetailContent({
       <JobHeader job={job} tasks={tasks} hasOutputs={artifacts.length > 0} canCancel={canCancel} />
 
       {job.spec.engine === "session" && (
-        <SessionPanel
-          job={job}
-          task={sessionTask}
-          host={sessionTask?.host ? getHost(sessionTask.host) : undefined}
-          hostLabel={hostLabel}
-          canCancel={canCancel}
-        />
+        <SessionPanel job={job} tasks={tasks} getHost={getHost} hostLabel={hostLabel} canCancel={canCancel} />
       )}
 
       {job.spec.engine === "distributed" && (
