@@ -25,6 +25,8 @@ class ScreenshotTest(private val dark: Boolean) {
     @Before
     fun photos() = FakePhotos.install()
 
+    private val topBar get() = TopBarState(Fixtures.me, dark, onProfile = {}, onDark = {})
+
     private fun capture(name: String, tab: Tab?, screen: @Composable (PaddingValues) -> Unit) {
         compose.setContent {
             FarmTheme(if (dark) ThemeMode.Dark else ThemeMode.Light) { AppFrame(tab, onTab = {}, content = screen) }
@@ -34,7 +36,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun hosts() = capture("hosts", Tab.Hosts) {
-        HostsContent(Fleet(Fixtures.hosts, Fixtures.jobs), null, false, {}, it, Fixtures.now) {}
+        HostsContent(Fleet(Fixtures.hosts, Fixtures.jobs), null, false, {}, it, Fixtures.now, topBar = topBar)
     }
 
     @Test
@@ -59,7 +61,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun jobs() = capture("jobs", Tab.Jobs) {
-        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now, onOpen = {})
+        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now, onOpen = {}, topBar = topBar)
     }
 
     @Test
@@ -90,6 +92,7 @@ class ScreenshotTest(private val dark: Boolean) {
             onRefresh = {},
             contentPadding = it,
             now = Fixtures.now,
+            topBar = topBar,
         )
     }
 
@@ -111,12 +114,27 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun improve() = capture("improve", Tab.Improve) {
-        ImproveContent(Fixtures.improve, null, "maya@github", Fixtures.members.associateBy { m -> m.login }, emptyList(), TextFieldState(), false, null, it) {}
+        ImproveContent(Fixtures.improve, null, "maya@github", Fixtures.members.associateBy { m -> m.login }, emptyList(), TextFieldState(), false, null, it, topBar) {}
     }
 
     @Test
     fun settings() = capture("settings", null) {
         SettingsScreen("http://omarchy.tailb93eae.ts.net:7420", it, onCancel = {}) {}
+    }
+
+    @Test
+    fun profile() = capture("profile", null) {
+        ProfileContent(
+            me = Fixtures.me,
+            link = CoordinatorLink.Connected,
+            coordinatorUrl = "http://omarchy.tailb93eae.ts.net:7420",
+            theme = if (dark) ThemeMode.Dark else ThemeMode.System,
+            onTheme = {},
+            contentPadding = it,
+            onBack = {},
+            onSettings = {},
+            onConnectors = {},
+        )
     }
 
     companion object {

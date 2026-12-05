@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,8 +69,7 @@ fun JobsScreen(
     api: Api,
     contentPadding: PaddingValues,
     onOpen: (String) -> Unit,
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit = {},
+    topBar: TopBarState,
 ) {
     val jobs = rememberPolled(api) { api.jobs() }
     JobsContent(
@@ -80,8 +80,7 @@ fun JobsScreen(
         contentPadding = contentPadding,
         now = System.currentTimeMillis(),
         onOpen = onOpen,
-        onConnectors = onConnectors,
-        onSettings = onSettings,
+        topBar = topBar,
     )
 }
 
@@ -101,8 +100,7 @@ fun JobsContent(
     contentPadding: PaddingValues,
     now: Long,
     onOpen: (String) -> Unit,
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit = {},
+    topBar: TopBarState,
 ) {
     var filter by rememberSaveable { mutableStateOf(JobFilter.All) }
     PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
@@ -112,17 +110,11 @@ fun JobsContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                TopBar(topBar) {
+                    // Chips scroll rather than squeeze when job counts grow past what fits beside the corners.
                     if (jobs != null && jobs.isNotEmpty()) {
-                        FilterChips(jobs, filter) { filter = it }
-                    } else {
-                        Box(Modifier.size(1.dp))
+                        Box(Modifier.horizontalScroll(rememberScrollState())) { FilterChips(jobs, filter) { filter = it } }
                     }
-                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
                 }
             }
             if (error != null) item { ErrorNote("Couldn't load jobs. $error") }

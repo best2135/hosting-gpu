@@ -116,8 +116,7 @@ private fun scrolledOut(old: List<ImproveMessage>, new: List<ImproveMessage>): I
 fun ImproveScreen(
     api: Api,
     contentPadding: PaddingValues,
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit = {},
+    topBar: TopBarState,
 ) {
     // T3 may still report idle right after a send, so poll fast for a while, as the web does.
     var fastUntil by remember { mutableLongStateOf(0L) }
@@ -146,8 +145,7 @@ fun ImproveScreen(
         sending = sending,
         sendError = sendError,
         contentPadding = contentPadding,
-        onConnectors = onConnectors,
-        onSettings = onSettings,
+        topBar = topBar,
         onSend = send@{
             val text = draft.text.trim().toString()
             val me = login
@@ -190,8 +188,7 @@ fun ImproveContent(
     sending: Boolean,
     sendError: String?,
     contentPadding: PaddingValues,
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit = {},
+    topBar: TopBarState,
     onSend: () -> Unit,
 ) {
     val thread = state?.thread
@@ -212,24 +209,19 @@ fun ImproveContent(
 
     Box(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         Column(Modifier.fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                if (state?.available == true) {
-                    val busy = status == "Working"
-                    Pill(
-                        Tone(
-                            status,
-                            if (busy) farmColors.busy else farmColors.mutedForeground,
-                            if (busy) farmColors.busyFg else farmColors.mutedForeground,
-                        ),
-                    )
-                } else {
-                    Box(Modifier.size(1.dp))
+            Box(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp)) {
+                TopBar(topBar) {
+                    if (state?.available == true) {
+                        val busy = status == "Working"
+                        Pill(
+                            Tone(
+                                status,
+                                if (busy) farmColors.busy else farmColors.mutedForeground,
+                                if (busy) farmColors.busyFg else farmColors.mutedForeground,
+                            ),
+                        )
+                    }
                 }
-                TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
             }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),

@@ -125,6 +125,7 @@ private sealed interface ScreenRoute {
     @Serializable data object NewJob : ScreenRoute
     @Serializable data object Connectors : ScreenRoute
     @Serializable data object Settings : ScreenRoute
+    @Serializable data object Profile : ScreenRoute
 }
 
 /** The selected tab and the screens opened over it, newest last. Back pops one; picking a tab clears them. */
@@ -157,8 +158,13 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
     val api = remember(url) { url?.let(::Api) }
     val openHost = { id: String -> open(ScreenRoute.HostDetail(id)) }
     val openJob = { id: String -> open(ScreenRoute.JobDetail(id)) }
-    val openConnectors = { open(ScreenRoute.Connectors) }
-    val openSettings = { open(ScreenRoute.Settings) }
+    val me = rememberPolled(api, intervalMs = { 300_000 }) { api?.me() }
+    val topBar = TopBarState(
+        me = me.data,
+        dark = theme.isDark(isSystemInDarkTheme()),
+        onProfile = { open(ScreenRoute.Profile) },
+        onDark = { onTheme(if (it) ThemeMode.Dark else ThemeMode.Light) },
+    )
 
     AppFrame(
         tab = if (showNav) nav.tab else null,
@@ -205,6 +211,18 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                         onSubmitted = { jobId -> nav = Nav(Tab.Jobs, listOf(ScreenRoute.JobDetail(jobId))) },
                     )
                 }
+                ScreenRoute.Profile -> if (api != null) {
+                    ProfileScreen(
+                        me = me,
+                        coordinatorUrl = api.baseUrl,
+                        theme = theme,
+                        onTheme = onTheme,
+                        contentPadding = padding,
+                        onBack = ::back,
+                        onSettings = { open(ScreenRoute.Settings) },
+                        onConnectors = { open(ScreenRoute.Connectors) },
+                    )
+                }
                 ScreenRoute.Connectors -> if (api != null) {
                     ConnectorsScreen(api, padding, ::back)
                 }
@@ -227,28 +245,24 @@ fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (T
                             contentPadding = padding,
                             onOpenHost = openHost,
                             onOpenJob = openJob,
-                            onConnectors = openConnectors,
-                            onSettings = openSettings,
+                            topBar = topBar,
                         )
                         Tab.Jobs -> JobsScreen(
                             api = api,
                             contentPadding = padding,
                             onOpen = openJob,
-                            onConnectors = openConnectors,
-                            onSettings = openSettings,
+                            topBar = topBar,
                         )
                         Tab.Team -> TeamScreen(
                             api = api,
                             contentPadding = padding,
                             onOpenHost = openHost,
-                            onConnectors = openConnectors,
-                            onSettings = openSettings,
+                            topBar = topBar,
                         )
                         Tab.Improve -> ImproveScreen(
                             api = api,
                             contentPadding = padding,
-                            onConnectors = openConnectors,
-                            onSettings = openSettings,
+                            topBar = topBar,
                         )
                     }
                 }

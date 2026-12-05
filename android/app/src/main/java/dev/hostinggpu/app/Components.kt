@@ -333,7 +333,7 @@ fun SmallAction(
     }
 }
 
-/** The app mark at the top left of the Hosts tab and first-run setup. */
+/** The app mark beside the first-run setup title. */
 @Composable
 fun BrandMark() {
     val shape = RoundedCornerShape(11.dp)

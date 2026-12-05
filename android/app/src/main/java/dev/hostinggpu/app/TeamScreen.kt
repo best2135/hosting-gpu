@@ -61,8 +61,7 @@ fun TeamScreen(
     api: Api,
     contentPadding: PaddingValues,
     onOpenHost: (String) -> Unit,
-    onConnectors: () -> Unit,
-    onSettings: () -> Unit,
+    topBar: TopBarState,
 ) {
     val view = rememberPolled(api, intervalMs = { 20_000 }) {
         coroutineScope {
@@ -84,8 +83,7 @@ fun TeamScreen(
         contentPadding = contentPadding,
         now = System.currentTimeMillis(),
         onOpenHost = onOpenHost,
-        onConnectors = onConnectors,
-        onSettings = onSettings,
+        topBar = topBar,
     )
 }
 
@@ -99,8 +97,7 @@ fun TeamContent(
     contentPadding: PaddingValues,
     now: Long,
     onOpenHost: (String) -> Unit = {},
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit = {},
+    topBar: TopBarState,
 ) {
     var osTab by rememberSaveable { mutableStateOf("linux") }
     var showInvite by remember { mutableStateOf(false) }
@@ -112,11 +109,7 @@ fun TeamContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                TopBar(topBar) {
                     val inviteInteraction = remember { MutableInteractionSource() }
                     val invitePressed by inviteInteraction.collectIsPressedAsState()
                     LiquidGlassSurface(
@@ -136,7 +129,6 @@ fun TeamContent(
                             Text("Invite", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
                 }
             }
 
