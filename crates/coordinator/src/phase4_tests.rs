@@ -269,6 +269,15 @@ async fn exercise_session(runtime: SessionRuntime, disconnect: bool) {
         format!("{prefix}/")
     };
     assert_eq!(ready.endpoint_url.as_deref(), Some(expected_link.as_str()));
+    let swarm_status = if runtime == SessionRuntime::Jupyter {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::ACCEPTED
+    };
+    assert_eq!(
+        status(format!("http://{addr}/swarms/{}/", ready.job_id.0)).await,
+        swarm_status
+    );
 
     let streamed =
         futures_util::stream::iter(["first chunk", "second chunk"].map(Ok::<_, std::io::Error>));

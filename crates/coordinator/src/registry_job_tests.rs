@@ -1004,3 +1004,29 @@ fn gang_failure_pause_and_disconnect_cancel_siblings() {
         assert!(second.try_recv().is_err());
     }
 }
+
+#[test]
+fn disconnect_cancels_a_swarm_with_several_replicas_on_one_host() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let mut spec = task_host(&[(16, None), (16, None)]);
+    spec.capabilities.docker = true;
+    spec.capabilities.docker_gpu = true;
+    let mut host = connect_spec(&mut registry, ConnId(1), host_id(1), spec, false);
+    let job = workload(
+        &mut registry,
+        json!({"engine": "session", "runtime": "vllm", "image": "vllm", "port": 8000, "replicas": 2}),
+        NOW.wall,
+    );
+    schedule(&mut registry);
+    let first = assignment(&mut host);
+    let second = assignment(&mut host);
+    assert_ne!(first.gpu_index, second.gpu_index);
+
+    let effects = registry.disconnected(ConnId(1));
+    let change = &effects.jobs[&job.id];
+    assert_eq!(change.job.status, JobStatus::Cancelled);
+    assert_eq!(change.tasks[&0].status, TaskStatus::Cancelled);
+    assert_eq!(change.tasks[&1].status, TaskStatus::Cancelled);
+}

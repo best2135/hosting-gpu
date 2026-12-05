@@ -635,7 +635,10 @@ impl Registry {
     ) {
         let tasks: Vec<_> = self.jobs.host_tasks(host).collect();
         for id in tasks {
-            let task = self.jobs.task(id).expect("assigned task");
+            // Cancelling one single-attempt task ends its job, removing siblings on this host.
+            let Some(task) = self.jobs.task(id) else {
+                continue;
+            };
             if single_attempt(&task.payload) {
                 // Keep the attempt live during a soft reclaim so the agent can report its deadline.
                 if disconnected {
@@ -901,11 +904,13 @@ impl Registry {
         self.upstreams.get(&id).cloned()
     }
 
-    /// The job's ready session replicas, in task order.
+    /// The job's ready session replicas, in task order. Jupyter serves only its own
+    /// `/sessions/{task_id}` base path, so it never answers on a swarm URL.
     pub fn swarm_upstreams(&self, job: JobId) -> Vec<(TaskId, SessionUpstream)> {
         let mut replicas: Vec<_> = self
             .upstreams
             .iter()
+            .filter(|(_, upstream)| upstream.runtime != SessionRuntime::Jupyter)
             .filter_map(|(id, upstream)| {
                 let task = self.jobs.task(*id).filter(|task| task.job_id == job)?;
                 Some((task.index, *id, upstream.clone()))

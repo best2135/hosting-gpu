@@ -147,7 +147,9 @@ async fn swarm(
     let Some((claim, upstream)) = proxy.claim(&replicas) else {
         let found = proxy.hub.store.job(job).await;
         return Err(missing(found.map(|job| {
-            job.is_some_and(|job| matches!(job.spec, JobSpec::Session { .. }))
+            job.is_some_and(|job| {
+                matches!(job.spec, JobSpec::Session { runtime, .. } if runtime != SessionRuntime::Jupyter)
+            })
         })));
     };
     forward(
