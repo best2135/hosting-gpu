@@ -255,22 +255,40 @@ fun AppFrame(
 ) {
     val bars = WindowInsets.systemBars.asPaddingValues()
     val background = MaterialTheme.colorScheme.background
+    val backdrop = rememberLiquidBackdropState()
     Surface(Modifier.fillMaxSize(), color = background) {
-        Box {
+        Box(Modifier.fillMaxSize()) {
             val bottom = bars.calculateBottomPadding() + if (tab != null) NavFootprint else 0.dp
-            content(PaddingValues(top = bars.calculateTopPadding(), bottom = bottom))
+            // Record the scrolling screen into a GraphicsLayer so the floating Liquid Glass nav bar
+            // can refract, blur, and apply chromatic dispersion to the live content underneath it.
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(background)
+                    .then(if (tab != null) Modifier.liquidBackdropSource(backdrop) else Modifier),
+            ) {
+                content(PaddingValues(top = bars.calculateTopPadding(), bottom = bottom))
+            }
             if (tab != null) {
+                // Keep the bottom scrim very gentle so live cards remain visible and refract through the glass.
                 Box(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(bars.calculateBottomPadding() + 108.dp)
-                        .background(Brush.verticalGradient(0f to background.copy(alpha = 0f), 0.52f to background)),
+                        .height(bars.calculateBottomPadding() + 92.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0f to background.copy(alpha = 0f),
+                                0.65f to background.copy(alpha = 0.28f),
+                                1f to background.copy(alpha = 0.65f),
+                            ),
+                        ),
                 )
                 LiquidNavBar(
                     tab = tab,
                     onTab = onTab,
                     onNewJob = onNewJob,
+                    backdrop = backdrop,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = bars.calculateBottomPadding()),
