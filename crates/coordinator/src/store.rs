@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, str::FromStr};
 use anyhow::Context;
 use protocol::{
     Artifact, BlobHash, ChatMessage, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Me,
-    Member, Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
+    Member, ServiceId, Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
 };
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
@@ -18,6 +18,7 @@ use crate::{
     jobs::{JobChange, RenderJob},
     registry::Write,
     rollup::{GpuFold, MinuteFold},
+    services::ServiceRecord,
 };
 
 /// The most chat messages one read returns.
@@ -439,6 +440,33 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    pub async fn services(&self) -> anyhow::Result<Vec<ServiceRecord>> {
+        let records = sqlx::query_scalar("SELECT record FROM services ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        decode_records(records)
+    }
+
+    pub async fn put_service(&self, record: &ServiceRecord) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO services (id, record) VALUES (?, ?)
+             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+        )
+        .bind(record.id.0.to_string())
+        .bind(serde_json::to_string(record)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_service(&self, id: ServiceId) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM services WHERE id = ?")
+            .bind(id.0.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn host_exists(&self, id: HostId) -> anyhow::Result<bool> {

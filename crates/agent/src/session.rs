@@ -31,6 +31,7 @@ use crate::{
     engines::{self, EngineSet},
     hardware::{Hardware, Probe, detect_capabilities},
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
+    services::Services,
     state::StateDir,
 };
 
@@ -123,6 +124,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let host_id = state.host_id()?;
     let blobs = BlobStore::new(&url, cache_dir)?;
+    // Services run whether or not the coordinator is reachable.
+    let services = Services::start(host_id, state.clone(), blobs.clone());
     let mut hardware = Hardware::new()?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     spawn_signal_watcher(shutdown_tx);
@@ -169,6 +172,7 @@ pub async fn run(
             host_id,
             &state,
             &blobs,
+            &services,
             probes.as_mut().expect("host probes initialized"),
             &mut hardware,
             &mut backoff,
@@ -237,6 +241,7 @@ async fn connect(
     host_id: HostId,
     state: &StateDir,
     blobs: &BlobStore,
+    services: &Services,
     probes: &mut HostProbes,
     hardware: &mut Hardware,
     backoff: &mut Duration,
@@ -279,6 +284,7 @@ async fn connect(
         &mut socket,
         state,
         blobs,
+        services,
         runner_env,
         &mut probes.engines,
         hardware,
@@ -296,6 +302,7 @@ async fn session_loop(
     socket: &mut Socket,
     state: &StateDir,
     blobs: &BlobStore,
+    services: &Services,
     mut runner_env: RunnerEnv,
     engine_set: &mut EngineSet,
     hardware: &mut Hardware,
@@ -306,6 +313,12 @@ async fn session_loop(
     let (task_events_tx, mut task_events_rx) = mpsc::unbounded_channel::<TaskEvent>();
     // Checking an added engine can take seconds, so it runs off this loop.
     let mut engine_checks = FuturesUnordered::new();
+    let mut log_reads = FuturesUnordered::new();
+    // The coordinator learns what already runs here, so it never recreates it.
+    let mut reports = services.reports();
+    reports.mark_changed();
+    // A host with no services says nothing about them until it has some.
+    let mut reported_services = false;
     let mut last_heard = Instant::now();
     let mut tick = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(1),
@@ -328,6 +341,7 @@ async fn session_loop(
                 }
                 // A stalled write would otherwise hold the loop here past the
                 // silence deadline, so the whole tick shares that deadline.
+                let was_paused = *reported_paused;
                 timeout(SILENCE_TIMEOUT, async {
                     sync_paused(socket, state, reported_paused).await?;
                     send(socket, &AgentMessage::Telemetry { sample: hardware.sample() }).await?;
@@ -336,6 +350,9 @@ async fn session_loop(
                 })
                 .await
                 .context("coordinator stopped reading")??;
+                if *reported_paused != was_paused {
+                    services.nudge();
+                }
             }
             frame = socket.next() => {
                 last_heard = Instant::now();
@@ -346,6 +363,7 @@ async fn session_loop(
                         if paused {
                             cancel_all(active, CancelReason::PauseReclaim);
                         }
+                        services.nudge();
                         timeout(SILENCE_TIMEOUT, sync_paused(socket, state, reported_paused))
                             .await
                             .context("coordinator stopped reading")??;
@@ -381,8 +399,27 @@ async fn session_loop(
                         let result = engine_set.remove(state, &path);
                         engine_changed(socket, engine_set, &mut runner_env, request_id, result).await?;
                     }
+                    Some(CoordinatorMessage::SetServices { services: set }) => services.set(state, set),
+                    Some(CoordinatorMessage::ServiceLogs { request_id, service_id, tail }) => {
+                        let services = services.clone();
+                        log_reads.push(async move {
+                            (request_id, services.logs(service_id, tail).await)
+                        });
+                    }
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
                     None => {}
+                }
+            }
+            Some((request_id, result)) = log_reads.next() => {
+                send_with_timeout(socket, &AgentMessage::ServiceLogs { request_id, result }).await?;
+            }
+            Ok(()) = reports.changed() => {
+                let current = reports.borrow_and_update().clone();
+                if let Some(reports) = current
+                    && (reported_services || !reports.is_empty())
+                {
+                    reported_services = true;
+                    send_with_timeout(socket, &AgentMessage::ServiceReports { reports }).await?;
                 }
             }
             Some((request_id, checked, version)) = engine_checks.next() => {
@@ -694,11 +731,13 @@ mod tests {
             capabilities: HostCapabilities::default(),
             checked_at: Instant::now(),
         };
+        let services = Services::start(HostId(Default::default()), state.clone(), blobs.clone());
         let session = connect(
             &url,
             HostId(Default::default()),
             &state,
             &blobs,
+            &services,
             &mut probes,
             &mut hardware,
             &mut backoff,

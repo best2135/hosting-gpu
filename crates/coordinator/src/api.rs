@@ -20,8 +20,9 @@ use axum::{
     routing::{get, post, put},
 };
 use protocol::{
-    AgentMessage, BrowserEvent, CoordinatorInfo, CreateJob, Engine, EngineInstall, HostId, Job,
-    JobDetail, JobId, MAX_MESSAGE_BYTES, Me, Member, TaskId, TelemetryRollup,
+    AgentMessage, BrowserEvent, CoordinatorInfo, CreateJob, CreateService, Engine, EngineInstall,
+    HostId, InputFile, Job, JobDetail, JobId, MAX_MESSAGE_BYTES, Me, Member, Service, ServiceId,
+    TaskId, TelemetryRollup,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
@@ -29,10 +30,11 @@ use tracing::{error, info, warn};
 
 use crate::{
     files::{Files, file_response, get_blob, missing_blobs, put_blob},
-    hub::{CancelResult, EngineChangeError, Hub, now_ms},
+    hub::{AgentRequestError, CancelResult, Hub, now_ms},
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{AGENT_QUEUE, EngineChange, Hello, HelloError, HostRequestError},
     rollup::{MINUTE_MS, minute_of},
+    services::{ServiceAction, ServiceChange, ServiceError},
 };
 
 const MAX_HISTORY_MINUTES: i64 = 10_080;
@@ -70,6 +72,13 @@ pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files, tailnet: Coordina
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/outputs.zip", get(job_outputs))
         .route("/tasks/{id}/log", get(task_log))
+        .route("/services", get(services).post(create_service))
+        .route(
+            "/services/{id}",
+            get(service).put(redeploy_service).delete(delete_service),
+        )
+        .route("/services/{id}/logs", get(service_logs))
+        .route("/services/{id}/{action}", post(service_action))
         .route("/agent", get(agent_socket))
         .route("/events", get(browser_socket))
         .with_state(ApiState {
@@ -180,28 +189,28 @@ async fn remove_engine(
         .map_err(engine_error)
 }
 
-fn engine_error(error: EngineChangeError) -> Response {
+fn engine_error(error: AgentRequestError) -> Response {
     let (status, message) = match error {
-        EngineChangeError::Host(HostRequestError::UnknownHost) => {
+        AgentRequestError::Host(HostRequestError::UnknownHost) => {
             (StatusCode::NOT_FOUND, "This host no longer exists.".into())
         }
-        EngineChangeError::Host(HostRequestError::NotOwner) => (
+        AgentRequestError::Host(HostRequestError::NotOwner) => (
             StatusCode::FORBIDDEN,
             "Only the host's owner can change its engines.".into(),
         ),
-        EngineChangeError::Host(HostRequestError::Offline) => {
+        AgentRequestError::Host(HostRequestError::Offline) => {
             (StatusCode::CONFLICT, "The host is offline.".into())
         }
-        EngineChangeError::Host(HostRequestError::AgentBusy) => (
+        AgentRequestError::Host(HostRequestError::AgentBusy) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "The host's agent isn't responding. Try again in a few seconds.".into(),
         ),
-        EngineChangeError::Refused(reason) => (StatusCode::BAD_REQUEST, reason),
-        EngineChangeError::WentOffline => (
+        AgentRequestError::Refused(reason) => (StatusCode::BAD_REQUEST, reason),
+        AgentRequestError::WentOffline => (
             StatusCode::CONFLICT,
             "The host went offline before it answered.".into(),
         ),
-        EngineChangeError::NoAnswer => (
+        AgentRequestError::NoAnswer => (
             StatusCode::GATEWAY_TIMEOUT,
             "The host's agent didn't answer. Update the agent on that machine to manage engines from the dashboard."
                 .into(),
@@ -223,19 +232,7 @@ async fn create_job(
 ) -> Result<(StatusCode, Json<Job>), Response> {
     let bad_request = |reason| (StatusCode::BAD_REQUEST, reason).into_response();
     let entry = RenderJob::new(request, me.login, now_ms()).map_err(bad_request)?;
-    for input in &entry.inputs {
-        if !files
-            .has_blob(&input.hash)
-            .await
-            .map_err(IntoResponse::into_response)?
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("missing input blob {}", input.hash.0),
-            )
-                .into_response());
-        }
-    }
+    missing_input(&files, &entry.inputs).await?;
     let job = hub.create_job(entry).await.map_err(internal)?;
     Ok((StatusCode::CREATED, Json(job)))
 }
@@ -313,6 +310,152 @@ async fn task_log(
             Ok(([(CONTENT_TYPE, MIME)], "").into_response())
         }
         Err(error) => Err(internal(error.into())),
+    }
+}
+
+async fn missing_input(files: &Files, inputs: &[InputFile]) -> Result<(), Response> {
+    for input in inputs {
+        if !files
+            .has_blob(&input.hash)
+            .await
+            .map_err(IntoResponse::into_response)?
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("missing input blob {}", input.hash.0),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+fn service_error(error: ServiceError) -> Response {
+    match error {
+        ServiceError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        ServiceError::Forbidden => (
+            StatusCode::FORBIDDEN,
+            "Only the service's creator or its host's owner can change it.",
+        )
+            .into_response(),
+        ServiceError::Invalid(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        ServiceError::Internal(error) => internal(error),
+    }
+}
+
+async fn change_service(
+    hub: &Hub,
+    me: Me,
+    change: ServiceChange,
+) -> Result<Option<Service>, Response> {
+    hub.change_service(me.login, change)
+        .await
+        .map_err(service_error)
+}
+
+async fn services(State(hub): State<Hub>) -> Json<Vec<Service>> {
+    Json(hub.services().await)
+}
+
+async fn service(
+    State(hub): State<Hub>,
+    Path(id): Path<ServiceId>,
+) -> Result<Json<Service>, Response> {
+    hub.services()
+        .await
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(Json)
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+async fn create_service(
+    State(hub): State<Hub>,
+    State(files): State<Files>,
+    Extension(me): Extension<Me>,
+    Json(request): Json<CreateService>,
+) -> Result<(StatusCode, Json<Service>), Response> {
+    missing_input(&files, &request.spec.inputs).await?;
+    let service = change_service(&hub, me, ServiceChange::Create(request)).await?;
+    Ok((StatusCode::CREATED, Json(service.expect("created"))))
+}
+
+/// Replaces the spec, which recreates the container.
+async fn redeploy_service(
+    State(hub): State<Hub>,
+    State(files): State<Files>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<ServiceId>,
+    Json(request): Json<CreateService>,
+) -> Result<Json<Service>, Response> {
+    missing_input(&files, &request.spec.inputs).await?;
+    let service = change_service(&hub, me, ServiceChange::Redeploy(id, request)).await?;
+    Ok(Json(service.expect("redeployed")))
+}
+
+async fn service_action(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path((id, action)): Path<(ServiceId, String)>,
+) -> Result<Json<Service>, Response> {
+    let action = match action.as_str() {
+        "start" => ServiceAction::Start,
+        "stop" => ServiceAction::Stop,
+        "restart" => ServiceAction::Restart,
+        _ => return Err(StatusCode::NOT_FOUND.into_response()),
+    };
+    let service = change_service(&hub, me, ServiceChange::Act(id, action)).await?;
+    Ok(Json(service.expect("changed")))
+}
+
+async fn delete_service(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<ServiceId>,
+) -> Result<StatusCode, Response> {
+    change_service(&hub, me, ServiceChange::Delete(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    tail: Option<u32>,
+}
+
+/// The newest lines of the container's output, read from its host on demand.
+async fn service_logs(
+    State(hub): State<Hub>,
+    Path(id): Path<ServiceId>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Response, Response> {
+    let tail = query.tail.unwrap_or(500).clamp(1, 5000);
+    match hub.service_logs(id, tail).await {
+        Ok(lines) => {
+            let mut text = lines.join("\n");
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+        }
+        Err(AgentRequestError::Host(HostRequestError::UnknownHost)) => {
+            Err(StatusCode::NOT_FOUND.into_response())
+        }
+        Err(
+            AgentRequestError::Host(HostRequestError::Offline) | AgentRequestError::WentOffline,
+        ) => Err((StatusCode::CONFLICT, "The service's host is offline.").into_response()),
+        Err(AgentRequestError::Host(_)) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The host's agent isn't responding. Try again in a few seconds.",
+        )
+            .into_response()),
+        Err(AgentRequestError::Refused(reason)) => {
+            Err((StatusCode::BAD_GATEWAY, reason).into_response())
+        }
+        Err(AgentRequestError::NoAnswer) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "The host's agent didn't answer. Update the agent on that machine to run services.",
+        )
+            .into_response()),
     }
 }
 
@@ -405,6 +548,9 @@ async fn agent_session(hub: Hub, me: Me, peer_ip: IpAddr, mut socket: WebSocket)
                     hub.task(conn, task_id, attempt, TaskUpdate::Reclaiming(deadline_at)).await,
                 Some(AgentMessage::TaskFinished { task_id, attempt, outcome }) =>
                     hub.task(conn, task_id, attempt, TaskUpdate::Finished(outcome)).await,
+                Some(AgentMessage::ServiceReports { reports }) => hub.service_reports(conn, reports).await,
+                Some(AgentMessage::ServiceLogs { request_id, result }) =>
+                    hub.service_logs_result(conn, request_id, result).await,
                 None => break,
             },
         }

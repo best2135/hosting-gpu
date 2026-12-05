@@ -3,6 +3,8 @@ import type { Host } from "./Host";
 import type { HostId } from "./HostId";
 import type { HostWithRecent } from "./HostWithRecent";
 import type { Job } from "./Job";
+import type { Service } from "./Service";
+import type { ServiceId } from "./ServiceId";
 import type { Task } from "./Task";
 import type { TaskId } from "./TaskId";
 import type { Telemetry } from "./Telemetry";
@@ -11,4 +13,4 @@ import type { Telemetry } from "./Telemetry";
  * Coordinator to browser, over `/api/events`.
  * A new connection first gets `Snapshot`, then deltas.
  */
-export type BrowserEvent = { "type": "snapshot", hosts: Array<HostWithRecent>, jobs: Array<Job>, active_tasks: Array<Task>, } | { "type": "host_upserted", host: Host, } | { "type": "host_telemetry", host_id: HostId, sample: Telemetry, } | { "type": "job_upserted", job: Job, } | { "type": "task_upserted", task: Task, } | { "type": "task_log", task_id: TaskId, lines: Array<string>, };
+export type BrowserEvent = { "type": "snapshot", hosts: Array<HostWithRecent>, jobs: Array<Job>, active_tasks: Array<Task>, services: Array<Service>, } | { "type": "host_upserted", host: Host, } | { "type": "host_telemetry", host_id: HostId, sample: Telemetry, } | { "type": "job_upserted", job: Job, } | { "type": "task_upserted", task: Task, } | { "type": "task_log", task_id: TaskId, lines: Array<string>, } | { "type": "service_upserted", service: Service, } | { "type": "service_removed", id: ServiceId, };

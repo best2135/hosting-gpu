@@ -8,8 +8,9 @@ use std::{
 
 use protocol::{
     BrowserEvent, CoordinatorMessage, Engine, EngineInstall, GpuSpec, Host, HostId, HostSpec,
-    HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, SessionRuntime,
-    TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, Telemetry, UnixMs, UserLogin,
+    HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, Service, ServiceId,
+    ServiceReport, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus,
+    Telemetry, UnixMs, UserLogin,
 };
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
@@ -24,6 +25,7 @@ use crate::{
         progress, requeue, single_attempt, whole_host,
     },
     rollup::MinuteFold,
+    services::ServiceRecord,
 };
 
 pub const RECENT_SAMPLES: usize = 120;
@@ -68,6 +70,8 @@ struct Online {
     /// Engine changes sent to this agent and not yet answered. Dropping one
     /// tells its caller the host went offline.
     engine_requests: HashMap<Uuid, EngineAnswer>,
+    /// Service log reads sent to this agent and not yet answered.
+    log_requests: HashMap<Uuid, LogsAnswer>,
 }
 
 impl Online {
@@ -229,6 +233,9 @@ pub enum EngineChange {
 /// The agent's answer to an engine change: the install, or why it refused.
 pub type EngineResult = Result<EngineInstall, String>;
 pub type EngineAnswer = oneshot::Sender<EngineResult>;
+/// The agent's answer to a service log read: the lines, or why it could not.
+pub type LogsResult = Result<Vec<String>, String>;
+pub type LogsAnswer = oneshot::Sender<LogsResult>;
 
 #[derive(Debug, Default)]
 pub struct Registry {
@@ -237,6 +244,9 @@ pub struct Registry {
     jobs: Jobs,
     log_batches: BTreeMap<TaskId, Vec<String>>,
     upstreams: HashMap<TaskId, SessionUpstream>,
+    services: BTreeMap<ServiceId, ServiceRecord>,
+    /// The last report about each service from the agent of its host.
+    service_reports: HashMap<ServiceId, ServiceReport>,
 }
 
 impl Registry {
@@ -277,6 +287,7 @@ impl Registry {
             hosts: self.hosts(),
             jobs,
             active_tasks: self.jobs.active_tasks().cloned().collect(),
+            services: self.services(),
         }
     }
 
@@ -335,6 +346,7 @@ impl Registry {
             last_report: now.mono,
             pending_cancels: VecDeque::new(),
             engine_requests: HashMap::new(),
+            log_requests: HashMap::new(),
         };
         let entry = self.hosts.entry(host.id).or_insert_with(|| Entry {
             owner: host.owner.clone(),
@@ -348,6 +360,12 @@ impl Registry {
         entry.last_seen = host.last_seen;
         entry.presence = Presence::Online(online);
         self.conns.insert(conn, host.id);
+        // Services the agent already runs keep running: it compares this set
+        // with its containers and changes only what differs. A host with no
+        // services hears an empty set once its agent reports a container.
+        if self.services.values().any(|r| r.host == host.id) {
+            self.push_services(host.id);
+        }
         BrowserEvent::HostUpserted { host }
     }
 
@@ -400,6 +418,7 @@ impl Registry {
         if paused {
             self.reclaim_host(id, now, false, &mut effects);
         }
+        effects.events.extend(self.service_events(id));
         effects.reschedule = true;
         effects
     }
@@ -442,6 +461,7 @@ impl Registry {
                 online
                     .engine_requests
                     .retain(|_, answer| !answer.is_closed());
+                online.log_requests.retain(|_, answer| !answer.is_closed());
             }
         }
         // Cancels that found an agent's queue full go out as soon as it drains.
@@ -572,6 +592,7 @@ impl Registry {
             });
         }
         self.reclaim_host(id, now, true, effects);
+        effects.events.extend(self.service_events(id));
     }
 
     fn busy(&self, host: HostId) -> bool {
@@ -1132,6 +1153,176 @@ impl Registry {
                 host: entry.host(id, busy),
             });
         }
+    }
+}
+
+/// Services. The coordinator stores what each should be, its host's agent
+/// makes it so, and reports what its containers are doing.
+impl Registry {
+    pub fn load_services(&mut self, records: Vec<ServiceRecord>) {
+        self.services = records.into_iter().map(|r| (r.id, r)).collect();
+    }
+
+    pub fn services(&self) -> Vec<Service> {
+        self.services
+            .values()
+            .map(|r| self.service_view(r))
+            .collect()
+    }
+
+    pub fn service(&self, id: ServiceId) -> Option<&ServiceRecord> {
+        self.services.get(&id)
+    }
+
+    pub fn service_view(&self, record: &ServiceRecord) -> Service {
+        let host = self
+            .hosts
+            .get(&record.host)
+            .map_or(HostStatus::Offline, |e| e.status(false));
+        record.view(host, self.service_reports.get(&record.id))
+    }
+
+    /// The owner and spec of a known host, online or not.
+    pub fn host_info(&self, id: HostId) -> Option<(&UserLogin, &HostSpec)> {
+        self.hosts.get(&id).map(|e| (&e.owner, &e.spec))
+    }
+
+    /// Takes a record that is already stored, and tells the agents of its old
+    /// and new host.
+    pub fn put_service(&mut self, record: ServiceRecord) -> Effects {
+        let old_host = self.services.get(&record.id).map(|r| r.host);
+        let host = record.host;
+        let view = self.service_view(&record);
+        self.services.insert(record.id, record);
+        if let Some(old) = old_host.filter(|old| *old != host) {
+            self.push_services(old);
+        }
+        self.push_services(host);
+        Effects {
+            events: vec![BrowserEvent::ServiceUpserted { service: view }],
+            ..Effects::default()
+        }
+    }
+
+    pub fn remove_service(&mut self, id: ServiceId) -> Effects {
+        let Some(record) = self.services.remove(&id) else {
+            return Effects::default();
+        };
+        self.service_reports.remove(&id);
+        self.push_services(record.host);
+        Effects {
+            events: vec![BrowserEvent::ServiceRemoved { id }],
+            ..Effects::default()
+        }
+    }
+
+    /// A host's full report. A service it leaves out has no container there.
+    pub fn service_reports(&mut self, conn: ConnId, reports: Vec<ServiceReport>) -> Effects {
+        let Some(&host) = self.conns.get(&conn) else {
+            return Effects::default();
+        };
+        let mut reports: HashMap<ServiceId, ServiceReport> =
+            reports.into_iter().map(|r| (r.id, r)).collect();
+        let mut effects = Effects::default();
+        let ids: Vec<ServiceId> = self
+            .services
+            .values()
+            .filter(|r| r.host == host)
+            .map(|r| r.id)
+            .collect();
+        for id in ids {
+            let before = self.service_view(&self.services[&id]);
+            match reports.remove(&id) {
+                Some(report) => self.service_reports.insert(id, report),
+                None => self.service_reports.remove(&id),
+            };
+            let after = self.service_view(&self.services[&id]);
+            if after != before {
+                effects
+                    .events
+                    .push(BrowserEvent::ServiceUpserted { service: after });
+            }
+        }
+        // The agent runs something deleted, or moved, while it was away.
+        if !reports.is_empty() {
+            self.push_services(host);
+        }
+        effects
+    }
+
+    /// Asks the agent of the service's host for its last `tail` lines.
+    pub fn request_service_logs(
+        &mut self,
+        id: ServiceId,
+        tail: u32,
+    ) -> Result<oneshot::Receiver<LogsResult>, HostRequestError> {
+        let host = self
+            .services
+            .get(&id)
+            .ok_or(HostRequestError::UnknownHost)?
+            .host;
+        let Some(Presence::Online(online)) = self.hosts.get_mut(&host).map(|e| &mut e.presence)
+        else {
+            return Err(HostRequestError::Offline);
+        };
+        let request_id = Uuid::new_v4();
+        match online.agent.try_send(CoordinatorMessage::ServiceLogs {
+            request_id,
+            service_id: id,
+            tail,
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err(HostRequestError::AgentBusy),
+            Err(TrySendError::Closed(_)) => return Err(HostRequestError::Offline),
+        }
+        let (answer, receiver) = oneshot::channel();
+        online.log_requests.insert(request_id, answer);
+        Ok(receiver)
+    }
+
+    pub fn service_logs_result(&mut self, conn: ConnId, request_id: Uuid, result: LogsResult) {
+        if let Some((_, entry)) = self.connected(conn)
+            && let Presence::Online(online) = &mut entry.presence
+            && let Some(answer) = online.log_requests.remove(&request_id)
+        {
+            let _ = answer.send(result);
+        }
+    }
+
+    /// Sends the host's agent every service it should run. A full queue drops
+    /// it, and the agent keeps its last set until the next change or hello.
+    fn push_services(&self, host: HostId) {
+        let Some(Entry {
+            presence: Presence::Online(online),
+            ..
+        }) = self.hosts.get(&host)
+        else {
+            return;
+        };
+        let services = self
+            .services
+            .values()
+            .filter(|r| r.host == host)
+            .map(ServiceRecord::assignment)
+            .collect();
+        if online
+            .agent
+            .try_send(CoordinatorMessage::SetServices { services })
+            .is_err()
+        {
+            warn!(host = %host.0, "agent is not reading; could not send its services");
+        }
+    }
+
+    /// Fresh views of a host's services, after its status changed.
+    pub fn service_events(&self, host: HostId) -> Vec<BrowserEvent> {
+        self.services
+            .values()
+            .filter(|r| r.host == host)
+            .map(|r| BrowserEvent::ServiceUpserted {
+                service: self.service_view(r),
+            })
+            .collect()
     }
 }
 

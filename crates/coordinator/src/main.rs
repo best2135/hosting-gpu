@@ -7,12 +7,15 @@ mod identity;
 mod jobs;
 mod registry;
 mod rollup;
+mod services;
 mod session_proxy;
 mod store;
 mod tailnet;
 
 #[cfg(test)]
 mod phase4_tests;
+#[cfg(test)]
+mod service_tests;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 

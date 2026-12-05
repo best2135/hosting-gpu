@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use protocol::{
-    BlobHash, BlobList, CreateJob, EnvVar, HostId, HostWithRecent, InputFile, Job, JobDetail,
-    JobId, JobSpec, JobStatus, Me, SessionRuntime, TaskId,
+    BlobHash, BlobList, CreateJob, CreateService, EnvVar, HostId, HostWithRecent, InputFile, Job,
+    JobDetail, JobId, JobSpec, JobStatus, Me, Service, ServiceId, SessionRuntime, TaskId,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -317,6 +317,87 @@ impl CoordinatorClient {
             .json()
             .await
             .context("decoding created Job")
+    }
+
+    pub async fn list_services(&self) -> anyhow::Result<Vec<Service>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/services", self.base_url))
+            .send()
+            .await
+            .context("requesting /api/services")?;
+        self.ensure_ok(resp, "GET /api/services")
+            .await?
+            .json()
+            .await
+            .context("decoding /api/services response")
+    }
+
+    /// Creates a service, or redeploys `existing` with this request.
+    pub async fn put_service(
+        &self,
+        existing: Option<ServiceId>,
+        request: &CreateService,
+    ) -> anyhow::Result<Service> {
+        let builder = match existing {
+            Some(id) => self
+                .http
+                .put(format!("{}/api/services/{}", self.base_url, id.0)),
+            None => self.http.post(format!("{}/api/services", self.base_url)),
+        };
+        let resp = builder
+            .json(request)
+            .send()
+            .await
+            .context("submitting service")?;
+        self.ensure_ok(resp, "saving service")
+            .await?
+            .json()
+            .await
+            .context("decoding Service")
+    }
+
+    /// `start`, `stop` or `restart`.
+    pub async fn service_action(&self, id: ServiceId, action: &str) -> anyhow::Result<Service> {
+        let resp = self
+            .http
+            .post(format!("{}/api/services/{}/{action}", self.base_url, id.0))
+            .send()
+            .await
+            .with_context(|| format!("{action} service {}", id.0))?;
+        self.ensure_ok(resp, "POST /api/services/{id}/{action}")
+            .await?
+            .json()
+            .await
+            .context("decoding Service")
+    }
+
+    pub async fn delete_service(&self, id: ServiceId) -> anyhow::Result<()> {
+        let resp = self
+            .http
+            .delete(format!("{}/api/services/{}", self.base_url, id.0))
+            .send()
+            .await
+            .with_context(|| format!("deleting service {}", id.0))?;
+        self.ensure_ok(resp, "DELETE /api/services/{id}").await?;
+        Ok(())
+    }
+
+    pub async fn service_logs(&self, id: ServiceId, tail: usize) -> anyhow::Result<String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/services/{}/logs?tail={tail}",
+                self.base_url, id.0
+            ))
+            .send()
+            .await
+            .with_context(|| format!("fetching logs for service {}", id.0))?;
+        self.ensure_ok(resp, "GET /api/services/{id}/logs")
+            .await?
+            .text()
+            .await
+            .context("reading service log body")
     }
 
     /// Walks local file/directory paths, deduplicates SHA-256 hashes, queries `/api/blobs/missing`,
