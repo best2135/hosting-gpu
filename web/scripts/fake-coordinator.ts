@@ -7,6 +7,7 @@ import { parseArgs } from "node:util"
 import { deflateSync } from "node:zlib"
 import { WebSocket, WebSocketServer } from "ws"
 import type { AgentBuild } from "../src/gen/AgentBuild.ts"
+import type { AndroidBuild } from "../src/gen/AndroidBuild.ts"
 import type { Artifact } from "../src/gen/Artifact.ts"
 import type { BlobHash } from "../src/gen/BlobHash.ts"
 import type { BlobList } from "../src/gen/BlobList.ts"
@@ -65,6 +66,8 @@ const { values: options } = parseArgs({
     anonymous: { type: "boolean" },
     /** Which OSes have an agent build, comma-separated, or "none" to show the build-from-source fallback. */
     "agent-builds": { type: "string", default: "linux,macos,windows" },
+    /** Omit the Android APK so the Connectors page shows the unpublished fallback. */
+    "no-android": { type: "boolean" },
   },
 })
 
@@ -92,6 +95,10 @@ const agentBuilds: AgentBuild[] = (
 )
   .filter((build) => options["agent-builds"].split(",").includes(build.os))
   .map((build) => ({ ...build, sha256: createHash("sha256").update(build.target).digest("hex") }))
+const fakeApk = Buffer.from("PK\x03\x04stub-hosting-gpu-apk")
+const androidBuild: AndroidBuild | null = options["no-android"]
+  ? null
+  : { size_bytes: 15_352_885, modified_at: Date.now() - 2 * 60 * minute }
 const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1), profile_pic_url: null }
 
 type GpuModel = Omit<GpuSpec, "index" | "uuid">
@@ -2120,6 +2127,17 @@ const server = createServer(async (request, response) => {
   if (request.method === "GET" && pathname === "/api/coordinator") return json(response, 200, coordinatorInfo)
   if (request.method === "GET" && pathname === "/api/agent/builds") return json(response, 200, agentBuilds)
   if (request.method === "GET" && pathname === "/api/cli/builds") return json(response, 200, agentBuilds)
+  if (request.method === "GET" && pathname === "/api/android/build") return json(response, 200, androidBuild)
+  if (request.method === "GET" && pathname === "/download/android/hosting-gpu.apk") {
+    if (!androidBuild) return text(response, 404, "no Android app on this coordinator")
+    response.writeHead(200, {
+      "Content-Type": "application/vnd.android.package-archive",
+      "Content-Length": fakeApk.length,
+      "Content-Disposition": 'attachment; filename="hosting-gpu.apk"',
+    })
+    response.end(fakeApk)
+    return
+  }
   if (request.method === "GET" && /^\/install(-mcp)?\.(sh|ps1)$/.test(pathname)) {
     return text(response, 200, `# Stub ${pathname.slice(1)} from the fake coordinator; the real one installs the agent or the CLI.\n`)
   }

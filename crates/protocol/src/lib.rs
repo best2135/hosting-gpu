@@ -395,6 +395,18 @@ pub struct CoordinatorInfo {
     pub tailscale_ipv4: Option<String>,
 }
 
+/// `GET /api/android/build`: the Android app the coordinator serves at
+/// `/download/android/hosting-gpu.apk`, or `null` when it has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AndroidBuild {
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    /// When the APK was copied onto the coordinator.
+    #[ts(type = "number")]
+    pub modified_at: UnixMs,
+}
+
 /// `GET /api/agent/builds`: an agent binary the coordinator serves at
 /// `/download/agent/{target}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

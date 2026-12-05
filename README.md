@@ -157,7 +157,8 @@ restart. Fill it in one of these ways:
 - **Build in CI:** the `agent builds` workflow builds Linux, Windows and macOS agents on pull requests that touch the
   agent, on manual runs, and on `agent-v*` tags, which also publish a GitHub release.
 - **Fetch from CI:** `scripts/fetch-agent-builds.sh` copies the newest `agent-v*` release into `agent-dist/`. Pass
-  `--tag <tag>` for another release or `--run <run-id>` for a workflow run's artifacts. It needs `gh`.
+  `--tag <tag>` for another release, `--run <run-id>` for a workflow run's artifacts, or `--android` for the Android
+  APK from the newest green `android` run on `main`. It needs `gh`.
 
 ## Invite friends
 
@@ -200,10 +201,12 @@ screens. Install the Tailscale app on the phone and join the tailnet; the
 coordinator identifies you by tailnet IP, so there is no login. On first launch,
 enter the coordinator URL, such as `http://omarchy.tailb93eae.ts.net:7420`.
 
-Every pull request that touches `android/` builds a debug APK. Download the
-`hosting-gpu-debug` artifact from the **android** workflow run and open it on the
-phone to install. To build it yourself, you need JDK 21 and the Android SDK
-(platform 37.2, build-tools 37):
+Every push to `main` or pull request that touches `android/` builds a debug APK. To offer it directly from the
+dashboard's **Connectors** page (no GitHub sign-in needed on phones), run `scripts/fetch-agent-builds.sh --android`
+on the coordinator machine to copy the latest `main` build into `agent-dist/android/hosting-gpu.apk`; the coordinator
+picks it up without a restart. You can also download the `hosting-gpu-debug` artifact from the **android** workflow
+run directly and open it on the phone. To build it yourself, you need JDK 21 and the Android SDK (platform 37.2,
+build-tools 37):
 
 ```bash
 cd android

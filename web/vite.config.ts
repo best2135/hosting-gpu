@@ -7,6 +7,7 @@ const target = process.env.COORDINATOR_URL ?? "http://127.0.0.1:7420"
 const apiProxy = {
   "/api": { target, ws: true },
   "/sessions": { target, ws: true },
+  "/download/": { target },
 }
 
 export default defineConfig({
