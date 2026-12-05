@@ -4,6 +4,10 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -30,6 +34,12 @@ class ApiError(val status: Int, message: String) : IOException(message)
 private val http = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
+    .build()
+
+/** Loads Tailscale profile photos through the app's OkHttp client. */
+fun photoLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(context)
+    .components { add(OkHttpNetworkFetcherFactory(callFactory = { http })) }
+    .crossfade(true)
     .build()
 
 /** The coordinator answers a first Improve post only once `t3 thread start` returns, after up to 300 s. */

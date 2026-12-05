@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,6 +21,9 @@ import org.robolectric.annotation.GraphicsMode
 class ScreenshotTest(private val dark: Boolean) {
     @get:Rule
     val compose = createComposeRule()
+
+    @Before
+    fun photos() = FakePhotos.install()
 
     private fun capture(name: String, tab: Tab?, screen: @Composable (PaddingValues) -> Unit) {
         compose.setContent {
@@ -72,13 +76,9 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun team() = capture("team", Tab.Team) {
-        val members = listOf(
-            Member("dhruv@github", "Dhruv", null, Fixtures.now - 3_600_000L * 24 * 30, Fixtures.now - 10_000L),
-            Member("maya@github", "Maya Chen", null, Fixtures.now - 3_600_000L * 24 * 20, Fixtures.now - 900_000L),
-        )
         TeamContent(
             view = TeamView(
-                members = members,
+                members = Fixtures.members,
                 hosts = Fixtures.hosts.map { it.host },
                 jobs = Fixtures.jobs,
                 me = "dhruv@github",
@@ -111,7 +111,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun improve() = capture("improve", Tab.Improve) {
-        ImproveContent(Fixtures.improve, null, "maya@github", emptyList(), TextFieldState(), false, null, it) {}
+        ImproveContent(Fixtures.improve, null, "maya@github", Fixtures.members.associateBy { m -> m.login }, emptyList(), TextFieldState(), false, null, it) {}
     }
 
     @Test

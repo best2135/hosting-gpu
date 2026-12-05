@@ -123,6 +123,7 @@ fun ImproveScreen(
     var fastUntil by remember { mutableLongStateOf(0L) }
     var login by remember(api) { mutableStateOf<String?>(null) }
     var outbox by remember(api) { mutableStateOf(Outbox()) }
+    val members = rememberPolled(api, intervalMs = { 300_000 }) { api.members().associateBy { it.login } }
     val state = rememberPolled(api, intervalMs = { state: ImproveState? ->
         if (improveStatus(state?.thread?.status) == "Working" || System.currentTimeMillis() < fastUntil) 3_000 else 15_000
     }) {
@@ -139,6 +140,7 @@ fun ImproveScreen(
         state = state.data,
         error = state.error,
         me = login,
+        members = members.data.orEmpty(),
         pending = outbox.pending,
         draft = draft,
         sending = sending,
@@ -176,12 +178,13 @@ fun ImproveScreen(
     )
 }
 
-/** [me] is this phone's login, which marks the messages it sent. */
+/** [me] is this phone's login, which marks the messages it sent. [members] by login give others their photos. */
 @Composable
 fun ImproveContent(
     state: ImproveState?,
     error: String?,
     me: String?,
+    members: Map<String, Member>,
     pending: List<Pending>,
     draft: TextFieldState,
     sending: Boolean,
@@ -251,8 +254,10 @@ fun ImproveContent(
                         )
                     }
                 }
-                items(messages) { message -> MessageRow(message, me, pending = false) }
-                items(pending, key = { it.id }) { sent -> MessageRow(ImproveMessage(ImproveRole.User, sent.text), me, pending = true) }
+                items(messages) { message -> MessageRow(message, me, members, pending = false) }
+                items(pending, key = { it.id }) { sent ->
+                    MessageRow(ImproveMessage(ImproveRole.User, sent.text), me, members, pending = true)
+                }
                 if (working) item { WorkingRow() }
             }
         }
@@ -336,7 +341,7 @@ private fun WorkingRow() {
 }
 
 @Composable
-private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
+private fun MessageRow(message: ImproveMessage, me: String?, members: Map<String, Member>, pending: Boolean) {
     val (sender, text) = improveSender(message)
     val user = message.role == ImproveRole.User
     val body = MaterialTheme.typography.bodyMedium
@@ -358,17 +363,18 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
         return
     }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(
-            Modifier
-                .size(28.dp)
-                .clip(if (user) CircleShape else RoundedCornerShape(7.dp))
-                .background(if (user) farmColors.selected else MaterialTheme.colorScheme.surfaceContainerHigh)
-                .border(1.dp, if (user) Color.Transparent else farmColors.border, if (user) CircleShape else RoundedCornerShape(7.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (user) {
-                Text(sender.take(1).uppercase(), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            } else {
+        if (user) {
+            val member = members[sender]
+            Avatar(sender, member?.displayName.orEmpty(), member?.profilePicUrl, 28.dp)
+        } else {
+            Box(
+                Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .border(1.dp, farmColors.border, RoundedCornerShape(7.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
                 Icon(painterResource(R.drawable.ic_bot), null, Modifier.size(14.dp), tint = farmColors.accent)
             }
         }
