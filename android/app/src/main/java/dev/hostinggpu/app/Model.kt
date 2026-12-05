@@ -308,3 +308,50 @@ enum class ChatBot {
     @SerialName("idle") Idle,
     @SerialName("working") Working,
 }
+
+@Serializable
+data class EnvVar(val key: String, val value: String)
+
+/** What a service runs. Changing any of it redeploys the container. */
+@Serializable
+data class ServiceSpec(
+    val image: String,
+    val command: List<String> = emptyList(),
+    val env: List<EnvVar> = emptyList(),
+    val inputs: List<InputFile> = emptyList(),
+    val useGpu: Boolean = false,
+    val persistData: Boolean = false,
+)
+
+@Serializable
+enum class ServiceState {
+    @SerialName("starting") Starting,
+    @SerialName("running") Running,
+    @SerialName("restarting") Restarting,
+    @SerialName("stopped") Stopped,
+    @SerialName("host_paused") HostPaused,
+    @SerialName("host_offline") HostOffline,
+    Unknown,
+}
+
+/** An always-on container pinned to one host. `running` is false after someone stopped it. */
+@Serializable
+data class Service(
+    val id: String,
+    val name: String,
+    val owner: String,
+    val host: String,
+    val spec: ServiceSpec,
+    val running: Boolean = true,
+    val revision: Long = 1,
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+    val state: ServiceState = ServiceState.Unknown,
+    val restartCount: Long = 0,
+    val exitCode: Long? = null,
+    val startedAt: Long? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class CreateService(val name: String, val host: String, val spec: ServiceSpec)

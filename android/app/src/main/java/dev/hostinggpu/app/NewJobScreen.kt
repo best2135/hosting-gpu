@@ -200,27 +200,30 @@ fun NewJobScreen(
     )
 }
 
-/** Uploads the draft's files the coordinator lacks, by SHA-256, then creates the job and returns its id. */
-private suspend fun submitDraft(api: Api, context: Context, draft: JobDraft, status: (String) -> Unit): String {
-    val inputs = mutableListOf<InputFile>()
-    if (draft.files.isNotEmpty()) {
-        status("Hashing ${draft.files.size} file(s)…")
-        val hashed = withContext(Dispatchers.IO) {
-            draft.files.map { f ->
-                val bytes = context.contentResolver.openInputStream(f.uri)?.use { it.readBytes() }
-                    ?: throw IOException("Couldn't read ${f.name}")
-                Triple(f.name, sha256Hex(bytes), bytes)
-            }
-        }
-        val missing = api.missingBlobs(hashed.map { it.second }).toSet()
-        hashed.forEachIndexed { idx, (name, hash, bytes) ->
-            if (hash in missing) {
-                status("Uploading $name (${idx + 1}/${hashed.size})…")
-                api.uploadBlob(hash, bytes)
-            }
-            inputs.add(InputFile(name, hash, bytes.size.toLong()))
+/** Uploads the files the coordinator lacks, by SHA-256, and returns them as inputs. */
+suspend fun uploadPicked(api: Api, context: Context, files: List<PickedFile>, status: (String) -> Unit): List<InputFile> {
+    if (files.isEmpty()) return emptyList()
+    status("Hashing ${files.size} file(s)…")
+    val hashed = withContext(Dispatchers.IO) {
+        files.map { f ->
+            val bytes = context.contentResolver.openInputStream(f.uri)?.use { it.readBytes() }
+                ?: throw IOException("Couldn't read ${f.name}")
+            Triple(f.name, sha256Hex(bytes), bytes)
         }
     }
+    val missing = api.missingBlobs(hashed.map { it.second }).toSet()
+    return hashed.mapIndexed { idx, (name, hash, bytes) ->
+        if (hash in missing) {
+            status("Uploading $name (${idx + 1}/${hashed.size})…")
+            api.uploadBlob(hash, bytes)
+        }
+        InputFile(name, hash, bytes.size.toLong())
+    }
+}
+
+/** Uploads the draft's files, then creates the job and returns its id. */
+private suspend fun submitDraft(api: Api, context: Context, draft: JobDraft, status: (String) -> Unit): String {
+    val inputs = uploadPicked(api, context, draft.files, status)
 
     status("Submitting job…")
     val payload = buildJsonObject {
@@ -653,7 +656,7 @@ fun NewJobContent(
 
 /** A labeled form field. Numbers use tabular figures; everything else but the job name is code, in monospace. */
 @Composable
-private fun FormInput(
+internal fun FormInput(
     label: String,
     state: TextFieldState,
     modifier: Modifier = Modifier,
@@ -676,7 +679,7 @@ private fun FormInput(
 
 /** A switch row in the iOS manner: label at the start, a green track when on. */
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+internal fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 40.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -699,7 +702,7 @@ private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean
     }
 }
 
-private fun queryFile(context: Context, uri: Uri): PickedFile {
+internal fun queryFile(context: Context, uri: Uri): PickedFile {
     var name = uri.lastPathSegment?.substringAfterLast('/') ?: "input.bin"
     var size = 0L
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
@@ -716,7 +719,7 @@ private fun queryFile(context: Context, uri: Uri): PickedFile {
 private fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-private fun splitShellWords(raw: String): List<String> {
+internal fun splitShellWords(raw: String): List<String> {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return emptyList()
     val out = mutableListOf<String>()

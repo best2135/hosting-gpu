@@ -72,6 +72,36 @@ class ScreenshotTest(private val dark: Boolean) {
     }
 
     @Test
+    fun services() = capture("services", Tab.Services) {
+        val hostnames = Fixtures.hosts.associate { h -> h.host.id to h.host.spec.hostname }
+        ServicesContent(ServicesView(Fixtures.services, hostnames), null, false, {}, it, Fixtures.now, {}, {}, topBar)
+    }
+
+    @Test
+    fun serviceDetail() = capture("service-detail", Tab.Services) {
+        ServiceDetailContent(
+            view = ServiceDetailView(Fixtures.services.first(), "juniper"),
+            logs = Fixtures.serviceLogs,
+            logsError = null,
+            error = null,
+            refreshing = false,
+            onRefresh = {},
+            contentPadding = it,
+            now = Fixtures.now,
+            busy = null,
+            onAction = {},
+            onBack = {},
+            onEdit = {},
+            zone = java.time.ZoneOffset.UTC,
+        )
+    }
+
+    @Test
+    fun newService() = capture("new-service", null) {
+        ServiceFormContent(Fixtures.hosts.map { h -> h.host }, null, it, onBack = {}, submit = { _, _ -> "" }, onSaved = {})
+    }
+
+    @Test
     fun newJob() = capture("new-job", null) {
         NewJobContent(Fixtures.hosts.map { h -> h.host }, it, onBack = {}, submit = { _, _ -> "" }, onSubmitted = {})
     }
