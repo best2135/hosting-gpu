@@ -23,7 +23,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     private fun capture(name: String, tab: Tab?, screen: @Composable (PaddingValues) -> Unit) {
         compose.setContent {
-            FarmTheme(dark) { AppFrame(tab, onTab = {}, content = screen) }
+            FarmTheme(if (dark) ThemeMode.Dark else ThemeMode.Light) { AppFrame(tab, onTab = {}, content = screen) }
         }
         compose.onRoot().captureRoboImage("screenshots/${name}-${if (dark) "dark" else "light"}.png")
     }

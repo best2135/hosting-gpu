@@ -221,6 +221,7 @@ private suspend fun Call.awaitBytes(): ByteArray = suspendCancellableCoroutine {
 
 private val Context.settings by preferencesDataStore("settings")
 private val COORDINATOR_URL = stringPreferencesKey("coordinator_url")
+private val THEME_MODE = stringPreferencesKey("theme_mode")
 
 /** `url` is null until the user saves one. */
 data class SavedUrl(val url: String?)
@@ -230,6 +231,14 @@ class Settings(private val context: Context) {
 
     suspend fun setCoordinatorUrl(url: String) {
         context.settings.edit { it[COORDINATOR_URL] = url }
+    }
+
+    val themeMode: Flow<ThemeMode> = context.settings.data.map { prefs ->
+        ThemeMode.entries.firstOrNull { it.name == prefs[THEME_MODE] } ?: ThemeMode.System
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.settings.edit { it[THEME_MODE] = mode.name }
     }
 }
 

@@ -2,7 +2,9 @@ package dev.hostinggpu.app
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -17,6 +19,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -69,17 +73,37 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
         val settings = Settings(applicationContext)
         setContent {
-            FarmTheme {
-                val saved by settings.coordinatorUrl.collectAsState(initial = null)
-                val scope = rememberCoroutineScope()
-                saved?.let { App(it.url) { url -> scope.launch { settings.setCoordinatorUrl(url) } } }
+            val saved by settings.coordinatorUrl.collectAsState(initial = null)
+            val theme by settings.themeMode.collectAsState(initial = null)
+            val scope = rememberCoroutineScope()
+            val url = saved ?: return@setContent
+            val mode = theme ?: return@setContent
+            val dark = mode.isDark(isSystemInDarkTheme())
+            // The bars follow the app's theme, not the phone's, so their icons stay legible on a forced theme.
+            DisposableEffect(dark) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT) { dark },
+                    navigationBarStyle = SystemBarStyle.auto(LIGHT_SCRIM, DARK_SCRIM) { dark },
+                )
+                onDispose {}
+            }
+            FarmTheme(mode) {
+                App(
+                    url = url.url,
+                    theme = mode,
+                    onSaveUrl = { scope.launch { settings.setCoordinatorUrl(it) } },
+                    onTheme = { scope.launch { settings.setThemeMode(it) } },
+                )
             }
         }
     }
 }
+
+/** The scrims `enableEdgeToEdge` draws behind three-button navigation by default. */
+private val LIGHT_SCRIM = AndroidColor.argb(0xE6, 0xFF, 0xFF, 0xFF)
+private val DARK_SCRIM = AndroidColor.argb(0x80, 0x1B, 0x1B, 0x1B)
 
 enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
     Hosts("Hosts", R.drawable.ic_server),
@@ -99,7 +123,7 @@ private sealed interface ScreenRoute {
 
 /** `url` is null on first launch, which opens settings until one is saved. */
 @Composable
-fun App(url: String?, onSaveUrl: (String) -> Unit) {
+fun App(url: String?, theme: ThemeMode, onSaveUrl: (String) -> Unit, onTheme: (ThemeMode) -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.Hosts) }
     var openHost by rememberSaveable { mutableStateOf<String?>(null) }
     var openJob by rememberSaveable { mutableStateOf<String?>(null) }
