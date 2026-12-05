@@ -128,7 +128,7 @@ data class GpuSpec(
     val vendor: String = "nvidia",
     val driverVersion: String = "",
     val cudaVersion: String? = null,
-    val powerLimitW: Int? = null,
+    val powerLimitW: Double? = null,
 )
 
 @Serializable

@@ -150,7 +150,7 @@ fun ConnectorsContent(
                                 } else ""
                                 Muted("${formatBytes(apk.sizeBytes)}$date")
                             } else {
-                                Muted("Not published yet — run fetch-agent-builds.sh --android")
+                                Muted("Not published yet. Run fetch-agent-builds.sh --android.")
                             }
                         }
                         if (apk != null) {

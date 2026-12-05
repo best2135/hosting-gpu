@@ -1,6 +1,7 @@
 import { Bot, Check, Clapperboard, Copy, Download, Film, Layers, Plug, Smartphone, Terminal } from "lucide-react"
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { Link } from "react-router"
+import { encode as encodeQr } from "uqr"
 import { useDashboard } from "@/app/dashboard-context"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { surface } from "@/components/ui/section-card"
@@ -10,7 +11,7 @@ import type { AgentOs } from "@/gen/AgentOs"
 import type { AndroidBuild } from "@/gen/AndroidBuild"
 import { detectedOs, initialOs, mcpInstallCommand } from "@/lib/agent-install"
 import { useJson } from "@/lib/api"
-import { coordinatorHttpUrl } from "@/lib/coordinator-url"
+import { coordinatorHttpUrl, phoneCoordinatorHttpUrl } from "@/lib/coordinator-url"
 import { formatBytes } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -172,6 +173,34 @@ function McpInstall({ coordinatorUrl }: { coordinatorUrl: string }) {
 
 const APK_PATH = "/download/android/hosting-gpu.apk"
 
+function QrCodeSvg({ value, label }: { value: string; label: string }) {
+  const { size, path } = useMemo(() => {
+    const qr = encodeQr(value, { ecc: "M", border: 2 })
+    const segments: string[] = []
+    for (let y = 0; y < qr.size; y++) {
+      for (let x = 0; x < qr.size; x++) {
+        if (qr.data[y][x]) segments.push(`M${x},${y}h1v1h-1z`)
+      }
+    }
+    return { size: qr.size, path: segments.join("") }
+  }, [value])
+
+  return (
+    <div className="flex flex-col items-center gap-2 rounded-xl bg-white p-2.5 text-zinc-950 shadow-xs ring-1 ring-border">
+      <svg
+        role="img"
+        aria-label={label}
+        viewBox={`0 0 ${size} ${size}`}
+        className="size-36"
+        shapeRendering="crispEdges"
+      >
+        <path d={path} fill="currentColor" />
+      </svg>
+      <span className="text-[11px] font-medium text-zinc-600">Scan to download APK</span>
+    </div>
+  )
+}
+
 /** A value to type or paste on the phone, with a copy button. */
 function CopyField({ value }: { value: string }) {
   return (
@@ -183,16 +212,17 @@ function CopyField({ value }: { value: string }) {
 }
 
 /** The Android app, sideloaded from this coordinator over the tailnet. */
-function PhoneApp({ coordinatorUrl }: { coordinatorUrl: string }) {
+function PhoneApp({ coordinatorUrl, phoneUrl }: { coordinatorUrl: string; phoneUrl: string }) {
   const { remote } = useJson<AndroidBuild | null>("/api/android/build")
   const apk = remote.status === "ok" ? remote.data : null
+  const apkDownloadUrl = `${phoneUrl}${APK_PATH}`
   const steps = [
     {
       text: "On the phone, open Tailscale and connect to this tailnet. The app reaches the farm only while it is on.",
     },
     {
-      text: "Open this link in the phone's browser, or tap Download APK if you are reading this on the phone.",
-      copy: `${coordinatorUrl}${APK_PATH}`,
+      text: "Scan the QR code with your phone camera, or tap Download APK if you are reading this on the phone.",
+      copy: apkDownloadUrl,
     },
     { text: "Open hosting-gpu.apk. When Android asks, allow your browser to install unknown apps, then tap Install." },
     { text: "Open hosting-gpu, paste this into Coordinator URL, and tap Save.", copy: coordinatorUrl },
@@ -228,22 +258,27 @@ function PhoneApp({ coordinatorUrl }: { coordinatorUrl: string }) {
         {remote.status === "loading" ? (
           <div aria-busy className="h-24 animate-pulse rounded-lg bg-muted" />
         ) : apk ? (
-          <ol className="flex flex-col gap-3 text-xs">
-            {steps.map((step, index) => (
-              <li key={step.text} className="relative flex items-start gap-2.5">
-                {index < steps.length - 1 && (
-                  <span aria-hidden className="absolute top-5 bottom-[-0.75rem] left-[9px] w-px bg-border" />
-                )}
-                <span className="relative grid size-[19px] shrink-0 place-items-center rounded-full bg-card font-mono text-[10px] font-semibold text-muted-foreground ring-1 ring-border tabular">
-                  {index + 1}
-                </span>
-                <div className="min-w-0 flex-1 pt-px">
-                  <p className="leading-relaxed text-foreground/85">{step.text}</p>
-                  {step.copy && <CopyField value={step.copy} />}
-                </div>
-              </li>
-            ))}
-          </ol>
+          <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
+            <ol className="flex min-w-0 flex-1 flex-col gap-3 text-xs">
+              {steps.map((step, index) => (
+                <li key={step.text} className="relative flex items-start gap-2.5">
+                  {index < steps.length - 1 && (
+                    <span aria-hidden className="absolute top-5 bottom-[-0.75rem] left-[9px] w-px bg-border" />
+                  )}
+                  <span className="relative grid size-[19px] shrink-0 place-items-center rounded-full bg-card font-mono text-[10px] font-semibold text-muted-foreground ring-1 ring-border tabular">
+                    {index + 1}
+                  </span>
+                  <div className="min-w-0 flex-1 pt-px">
+                    <p className="leading-relaxed text-foreground/85">{step.text}</p>
+                    {step.copy && <CopyField value={step.copy} />}
+                  </div>
+                </li>
+              ))}
+            </ol>
+            <div className="shrink-0 self-start">
+              <QrCodeSvg value={apkDownloadUrl} label={`QR code for ${apkDownloadUrl}`} />
+            </div>
+          </div>
         ) : (
           <p className="text-xs leading-relaxed text-muted-foreground">
             This coordinator has no Android app yet. Its owner can publish the latest build from CI by running{" "}
@@ -256,7 +291,9 @@ function PhoneApp({ coordinatorUrl }: { coordinatorUrl: string }) {
 }
 
 export function ConnectorsPage() {
-  const coordinatorUrl = coordinatorHttpUrl(useDashboard().coordinator)
+  const coordinator = useDashboard().coordinator
+  const coordinatorUrl = coordinatorHttpUrl(coordinator)
+  const phoneUrl = phoneCoordinatorHttpUrl(coordinator)
 
   return (
     <div className="flex flex-col gap-6">
@@ -344,7 +381,7 @@ export function ConnectorsPage() {
       </div>
 
       <McpInstall coordinatorUrl={coordinatorUrl} />
-      <PhoneApp coordinatorUrl={coordinatorUrl} />
+      <PhoneApp coordinatorUrl={coordinatorUrl} phoneUrl={phoneUrl} />
     </div>
   )
 }

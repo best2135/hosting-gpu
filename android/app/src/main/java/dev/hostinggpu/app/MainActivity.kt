@@ -468,7 +468,7 @@ fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: ((
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     StatusDot(farmColors.idle, 6.dp)
-                    Muted("Tailscale identifies you automatically — no login.", maxLines = 2)
+                    Muted("Tailscale identifies you automatically, no login needed.", maxLines = 2)
                 }
             }
 

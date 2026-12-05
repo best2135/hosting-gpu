@@ -17,6 +17,18 @@ export function coordinatorHttpUrl(info: CoordinatorInfo | null, at: BrowserLoca
   return `${at.protocol}//${shareableHost(info, at)}`
 }
 
+/**
+ * Plain HTTP URL for phone browsers: prefers the Tailscale IPv4 on HTTP so mobile Chrome
+ * does not auto-upgrade `.ts.net` to HTTPS and fail with ERR_SSL_PROTOCOL_ERROR.
+ */
+export function phoneCoordinatorHttpUrl(info: CoordinatorInfo | null, at: BrowserLocation = location): string {
+  if (at.protocol === "http:" && info?.tailscale_ipv4) {
+    const host = at.port ? `${info.tailscale_ipv4}:${at.port}` : info.tailscale_ipv4
+    return `http://${host}`
+  }
+  return coordinatorHttpUrl(info, at)
+}
+
 export function agentSocketUrl(info: CoordinatorInfo | null, at: BrowserLocation = location): string {
   return `${at.protocol === "https:" ? "wss" : "ws"}://${shareableHost(info, at)}/api/agent`
 }
