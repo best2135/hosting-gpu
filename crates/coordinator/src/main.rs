@@ -54,7 +54,8 @@ struct Args {
     #[arg(long, default_value = "web/dist")]
     web_dir: PathBuf,
     /// Agent binaries offered at /install.sh and /install.ps1, laid out as
-    /// `<target-triple>/hosting-gpu-agent[.exe]`. See scripts/build-agent.sh.
+    /// `<target-triple>/hosting-gpu-agent[.exe]`, and the Android app at
+    /// `android/hosting-gpu.apk`. See scripts/fetch-agent-builds.sh.
     #[arg(long, default_value = "./agent-dist")]
     agent_dir: PathBuf,
     /// T3 Code CLI executable for the Improve page.

@@ -1,13 +1,13 @@
 //! Agent and CLI binaries from `--agent-dir` and the install scripts that
 //! fetch them, so sharing a GPU or adding the MCP server to an AI agent needs
-//! neither the repo nor Rust.
+//! neither the repo nor Rust. The Android app is served from there too.
 
 use std::{
     collections::HashMap,
     io,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use protocol::{AgentArch, AgentBuild, AgentOs, CoordinatorInfo};
+use protocol::{AgentArch, AgentBuild, AgentOs, AndroidBuild, CoordinatorInfo};
 use sha2::{Digest, Sha256};
 use tokio::{fs::File, io::AsyncReadExt};
 use tracing::error;
@@ -52,6 +52,10 @@ const INSTALL_MCP_SH: &str = include_str!("install/install-mcp.sh");
 const INSTALL_MCP_PS1: &str = include_str!("install/install-mcp.ps1");
 const SKILL: &str = include_str!("../../../skills/hosting-gpu/SKILL.md");
 const SCRIPT_MIME: &str = "text/plain; charset=utf-8";
+/// The Android app, relative to `--agent-dir`.
+const APK: &str = "android/hosting-gpu.apk";
+const APK_NAME: &str = "hosting-gpu.apk";
+const APK_MIME: &str = "application/vnd.android.package-archive";
 
 /// A program the coordinator hands out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +102,8 @@ pub fn routes(dist: AgentDist, tailnet: CoordinatorInfo, port: u16) -> Router {
         .route("/api/cli/builds", get(cli_builds))
         .route("/download/agent/{target}", get(download_agent))
         .route("/download/cli/{target}", get(download_cli))
+        .route("/api/android/build", get(android_build))
+        .route("/download/android/hosting-gpu.apk", get(download_android))
         .route("/download/hosting-gpu-skill.md", get(skill))
         .route("/install.sh", get(install_sh))
         .route("/install.ps1", get(install_ps1))
@@ -124,7 +130,13 @@ impl AgentDist {
         target: &str,
         os: AgentOs,
     ) -> io::Result<Option<(File, std::fs::Metadata)>> {
-        let path = self.dir.join(target).join(tool.binary_name(os));
+        self.open(&FsPath::new(target).join(tool.binary_name(os)))
+            .await
+    }
+
+    /// A regular file under the dist directory, or `None` when it is missing.
+    async fn open(&self, rel: &FsPath) -> io::Result<Option<(File, std::fs::Metadata)>> {
+        let path = self.dir.join(rel);
         // Check the type before opening so a FIFO in the directory can't block a request.
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_file() => {}
@@ -210,6 +222,34 @@ async fn download_cli(
     Path(target): Path<String>,
 ) -> Result<Response, Response> {
     download(s, Tool::Cli, &target).await
+}
+
+async fn android_build(State(s): State<DistState>) -> Result<Json<Option<AndroidBuild>>, Response> {
+    let apk = s.dist.open(FsPath::new(APK)).await.map_err(internal)?;
+    Ok(Json(apk.map(|(_, meta)| {
+        AndroidBuild {
+            size_bytes: meta.len(),
+            modified_at: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as i64),
+        }
+    })))
+}
+
+async fn download_android(State(s): State<DistState>) -> Result<Response, Response> {
+    let (file, _) = s
+        .dist
+        .open(FsPath::new(APK))
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            (StatusCode::NOT_FOUND, "no Android app on this coordinator").into_response()
+        })?;
+    file_response(file, APK_MIME, Some(APK_NAME))
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 async fn download(s: DistState, tool: Tool, target: &str) -> Result<Response, Response> {
@@ -636,5 +676,39 @@ mod tests {
             let err = get(target).await.unwrap_err();
             assert_eq!(err.status(), StatusCode::NOT_FOUND, "{target}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_android_app_is_listed_and_served_only_once_it_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DistState {
+            dist: AgentDist::new(dir.path().into()),
+            tailnet: Arc::default(),
+            port: 7491,
+        };
+
+        let Json(absent) = android_build(State(state.clone())).await.unwrap();
+        assert_eq!(absent, None);
+        let missing = download_android(State(state.clone())).await.unwrap_err();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        std::fs::create_dir_all(dir.path().join("android")).unwrap();
+        std::fs::write(dir.path().join("android/hosting-gpu.apk"), b"PK apk").unwrap();
+        let Json(listed) = android_build(State(state.clone())).await.unwrap();
+        let listed = listed.unwrap();
+        assert_eq!(listed.size_bytes, 6);
+        assert!(listed.modified_at > 1_700_000_000_000);
+
+        let apk = download_android(State(state)).await.unwrap();
+        assert_eq!(
+            apk.headers()["content-type"],
+            "application/vnd.android.package-archive"
+        );
+        assert_eq!(
+            apk.headers()["content-disposition"],
+            "attachment; filename*=UTF-8''hosting%2Dgpu%2Eapk"
+        );
+        let body = axum::body::to_bytes(apk.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], b"PK apk");
     }
 }
