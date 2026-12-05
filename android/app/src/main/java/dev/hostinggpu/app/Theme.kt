@@ -12,6 +12,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -34,6 +35,12 @@ data class FarmColors(
     val offlineFg: Color,
     val failed: Color,
     val accent: Color,
+    /** Bar tracks. */
+    val track: Color,
+    /** The floating nav, which content scrolls under. */
+    val raised: Color,
+    /** The selected tab and filter, and your own messages. */
+    val selected: Color,
 )
 
 private val LightFarm = FarmColors(
@@ -50,6 +57,9 @@ private val LightFarm = FarmColors(
     offlineFg = Color(0xFF555555),
     failed = Color(0xFFE7000B),
     accent = Color(0xFF06B6D4),
+    track = Color(0xFFE5E7EB),
+    raised = Color(0xEBFFFFFF),
+    selected = Color(0xFFE9EBEF),
 )
 
 private val DarkFarm = FarmColors(
@@ -66,6 +76,9 @@ private val DarkFarm = FarmColors(
     offlineFg = Color(0xFFA4A4A4),
     failed = Color(0xFFFF6467),
     accent = Color(0xFF22D3EE),
+    track = Color(0xFF24262A),
+    raised = Color(0xEB1C1D21),
+    selected = Color(0xFF2A2C31),
 )
 
 private val LightScheme = lightColorScheme(
@@ -130,6 +143,9 @@ private val FarmTypography = Typography().run {
         titleSmall = titleSmall.copy(fontWeight = FontWeight.SemiBold),
     )
 }
+
+/** Numbers line up and keep their width as they change. */
+val Mono = TextStyle(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum")
 
 val LocalFarmColors = staticCompositionLocalOf { LightFarm }
 

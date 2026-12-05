@@ -6,13 +6,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,9 +34,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -102,10 +113,16 @@ fun <T> rememberPolled(key: Any?, intervalMs: (T?) -> Long = { 3_000 }, fetch: s
 val CardShape = RoundedCornerShape(14.dp)
 
 @Composable
-fun FarmCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+fun FarmCard(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    padding: PaddingValues = PaddingValues(14.dp),
+    spacing: Dp = 12.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val border = BorderStroke(1.dp, farmColors.border)
     val color = MaterialTheme.colorScheme.surfaceContainer
-    val body = @Composable { Column(Modifier.padding(16.dp), Arrangement.spacedBy(12.dp), content = content) }
+    val body = @Composable { Column(Modifier.padding(padding), Arrangement.spacedBy(spacing), content = content) }
     if (onClick == null) {
         Surface(modifier, CardShape, color, border = border) { body() }
     } else {
@@ -113,98 +130,180 @@ fun FarmCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, conte
     }
 }
 
+/** One card holding several rows split by hairlines, like a settings list. */
 @Composable
-fun Muted(text: String, modifier: Modifier = Modifier, maxLines: Int = 1) {
+fun <T> GroupCard(items: List<T>, row: @Composable (T) -> Unit) {
+    FarmCard(padding = PaddingValues(0.dp), spacing = 0.dp) {
+        items.forEachIndexed { i, item ->
+            if (i > 0) HorizontalDivider(color = farmColors.border)
+            row(item)
+        }
+    }
+}
+
+@Composable
+fun Muted(text: String, modifier: Modifier = Modifier, maxLines: Int = 1, textAlign: TextAlign? = null) {
     Text(
         text,
         modifier,
         color = farmColors.mutedForeground,
+        textAlign = textAlign,
         style = MaterialTheme.typography.bodySmall,
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
     )
 }
 
+/** A number in tabular monospace. */
 @Composable
-fun Pill(label: String, dot: Color, foreground: Color) {
+fun Num(
+    text: String,
+    modifier: Modifier = Modifier,
+    fontSize: TextUnit = 12.sp,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight = FontWeight.Normal,
+    textAlign: TextAlign? = null,
+) {
+    Text(
+        text,
+        modifier,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        textAlign = textAlign,
+        style = Mono,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+/** The one header row of a screen: a 24sp title, with [leading] before it and [actions] at the end. */
+@Composable
+fun TitleRow(
+    title: String,
+    modifier: Modifier = Modifier,
+    leading: @Composable RowScope.() -> Unit = {},
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Row(
+        modifier.fillMaxWidth().heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        leading()
+        Text(
+            title,
+            Modifier.weight(1f).semantics { heading() },
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.02).em,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        actions()
+    }
+}
+
+/** A small uppercase label above a group, with an optional count at the end. */
+@Composable
+fun SectionLabel(text: String, trailing: String? = null) {
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text.uppercase(),
+            Modifier.weight(1f).semantics { heading() },
+            color = farmColors.mutedForeground,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.06.em,
+            maxLines = 1,
+        )
+        if (trailing != null) Num(trailing, color = farmColors.mutedForeground)
+    }
+}
+
+/** A status as a word plus the dot and text colors that go with it. */
+data class Tone(val label: String, val dot: Color, val fg: Color)
+
+@Composable
+fun hostTone(status: HostStatus): Tone {
+    val c = farmColors
+    return when (status) {
+        HostStatus.Idle -> Tone("Idle", c.idle, c.idleFg)
+        HostStatus.Busy -> Tone("Busy", c.busy, c.busyFg)
+        HostStatus.Paused -> Tone("Paused", c.paused, c.pausedFg)
+        HostStatus.Offline -> Tone("Offline", c.offline, c.offlineFg)
+        HostStatus.Unknown -> Tone("Unknown", c.offline, c.offlineFg)
+    }
+}
+
+@Composable
+fun jobTone(status: JobStatus): Tone {
+    val c = farmColors
+    return when (status) {
+        JobStatus.Queued -> Tone("Queued", c.paused, c.pausedFg)
+        JobStatus.Running -> Tone("Running", c.busy, c.busyFg)
+        JobStatus.Succeeded -> Tone("Succeeded", c.idle, c.idleFg)
+        JobStatus.Failed -> Tone("Failed", c.failed, c.failed)
+        JobStatus.Cancelled -> Tone("Cancelled", c.offline, c.offlineFg)
+        JobStatus.Unknown -> Tone("Unknown", c.offline, c.offlineFg)
+    }
+}
+
+@Composable
+fun taskTone(status: TaskStatus): Tone = when (status) {
+    TaskStatus.Queued -> jobTone(JobStatus.Queued)
+    TaskStatus.Assigned -> Tone("Assigned", farmColors.busy, farmColors.busyFg)
+    TaskStatus.Running -> jobTone(JobStatus.Running)
+    TaskStatus.Succeeded -> jobTone(JobStatus.Succeeded)
+    TaskStatus.Failed -> jobTone(JobStatus.Failed)
+    TaskStatus.Cancelled -> jobTone(JobStatus.Cancelled)
+    TaskStatus.Unknown -> jobTone(JobStatus.Unknown)
+}
+
+@Composable
+fun StatusDot(color: Color, size: Dp = 8.dp) {
+    Box(Modifier.size(size).clip(CircleShape).background(color))
+}
+
+@Composable
+fun Pill(tone: Tone, shape: Shape = CircleShape, height: Dp = 28.dp) {
     Row(
         Modifier
-            .clip(CircleShape)
-            .background(dot.copy(alpha = 0.12f))
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .height(height)
+            .clip(shape)
+            .background(tone.dot.copy(alpha = 0.14f))
+            .padding(horizontal = if (shape == CircleShape) 10.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(dot))
-        Text(label, color = foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium, lineHeight = 14.sp)
-    }
-}
-
-@Composable
-fun HostStatusPill(status: HostStatus) {
-    val c = farmColors
-    when (status) {
-        HostStatus.Idle -> Pill("Idle", c.idle, c.idleFg)
-        HostStatus.Busy -> Pill("Busy", c.busy, c.busyFg)
-        HostStatus.Paused -> Pill("Paused", c.paused, c.pausedFg)
-        HostStatus.Offline -> Pill("Offline", c.offline, c.offlineFg)
-        HostStatus.Unknown -> Pill("Unknown", c.offline, c.offlineFg)
-    }
-}
-
-@Composable
-fun JobStatusPill(status: JobStatus) {
-    val c = farmColors
-    when (status) {
-        JobStatus.Queued -> Pill("Queued", c.paused, c.pausedFg)
-        JobStatus.Running -> Pill("Running", c.busy, c.busyFg)
-        JobStatus.Succeeded -> Pill("Succeeded", c.idle, c.idleFg)
-        JobStatus.Failed -> Pill("Failed", c.failed, c.failed)
-        JobStatus.Cancelled -> Pill("Cancelled", c.offline, c.offlineFg)
-        JobStatus.Unknown -> Pill("Unknown", c.offline, c.offlineFg)
-    }
-}
-
-@Composable
-fun TaskStatusPill(status: TaskStatus) {
-    when (status) {
-        TaskStatus.Queued -> JobStatusPill(JobStatus.Queued)
-        TaskStatus.Assigned -> Pill("Assigned", farmColors.busy, farmColors.busyFg)
-        TaskStatus.Running -> JobStatusPill(JobStatus.Running)
-        TaskStatus.Succeeded -> JobStatusPill(JobStatus.Succeeded)
-        TaskStatus.Failed -> JobStatusPill(JobStatus.Failed)
-        TaskStatus.Cancelled -> JobStatusPill(JobStatus.Cancelled)
-        TaskStatus.Unknown -> JobStatusPill(JobStatus.Unknown)
+        StatusDot(tone.dot, 6.dp)
+        Text(tone.label, color = tone.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
 @Composable
 fun EngineBadge(engine: String) {
-    Text(
-        engineLabel(engine),
-        Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Medium,
-        lineHeight = 14.sp,
-    )
+    Box(
+        Modifier.height(24.dp).clip(RoundedCornerShape(6.dp)).background(farmColors.track).padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(engineLabel(engine), fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
 }
 
 @Composable
-fun Bar(fraction: Float, color: Color, modifier: Modifier = Modifier, height: Int = 6) {
+fun Bar(fraction: Float, color: Color, modifier: Modifier = Modifier, height: Dp = 4.dp) {
     Box(
         modifier
             .fillMaxWidth()
-            .height(height.dp)
+            .height(height)
             .clip(CircleShape)
-            .background(farmColors.muted),
+            .background(farmColors.track),
     ) {
         Box(
             Modifier
                 .fillMaxWidth(fraction.coerceIn(0f, 1f))
-                .height(height.dp)
+                .height(height)
                 .clip(CircleShape)
                 .background(color),
         )
@@ -251,10 +350,9 @@ fun ErrorNote(message: String, modifier: Modifier = Modifier) {
     )
 }
 
-@Composable
-fun ScreenTitle(title: String, subtitle: String) {
-    Column(Modifier.padding(bottom = 4.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineSmall)
-        Muted(subtitle)
-    }
-}
+/**
+ * Padding for a screen's scrolling list inside [AppFrame]. The list starts below the status bar, which the caller
+ * pads outside the scroll so pull-to-refresh shows there, and ends above the floating nav it scrolls under.
+ */
+fun listPadding(frame: PaddingValues) =
+    PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = frame.calculateBottomPadding() + 16.dp)

@@ -157,6 +157,14 @@ fun formatBytes(bytes: Long, fractionDigits: Int = 1): String {
     return String.format(Locale.US, "%.${digits}f %s", value, BYTE_UNITS[unit])
 }
 
+/** `17.9/24 GiB`, naming the unit once when both sides share it. */
+fun formatUsage(used: Long, total: Long): String {
+    val usedText = formatBytes(used)
+    val totalText = formatBytes(total, 0)
+    val unit = totalText.substringAfter(' ')
+    return if (usedText.substringAfter(' ') == unit) "${usedText.substringBefore(' ')}/$totalText" else "$usedText/$totalText"
+}
+
 fun formatPct(pct: Double?) = pct?.let { "${it.roundToInt()}%" } ?: "—"
 
 fun formatTemp(celsius: Double?) = celsius?.let { "${it.roundToInt()} °C" } ?: "—"
