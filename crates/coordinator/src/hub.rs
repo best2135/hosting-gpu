@@ -117,6 +117,10 @@ enum Command {
         id: TaskId,
         reply: oneshot::Sender<Option<SessionUpstream>>,
     },
+    SwarmUpstreams {
+        job: JobId,
+        reply: oneshot::Sender<Vec<(TaskId, SessionUpstream)>>,
+    },
     Subscribe {
         reply: oneshot::Sender<(BrowserEvent, broadcast::Receiver<BrowserEvent>)>,
     },
@@ -295,6 +299,11 @@ impl Hub {
 
     pub async fn session_upstream(&self, id: TaskId) -> Option<SessionUpstream> {
         self.ask(|reply| Command::SessionUpstream { id, reply })
+            .await
+    }
+
+    pub async fn swarm_upstreams(&self, job: JobId) -> Vec<(TaskId, SessionUpstream)> {
+        self.ask(|reply| Command::SwarmUpstreams { job, reply })
             .await
     }
 
@@ -598,6 +607,10 @@ async fn handle(
         }
         Command::SessionUpstream { id, reply } => {
             let _ = reply.send(registry.session_upstream(id));
+            Effects::default()
+        }
+        Command::SwarmUpstreams { job, reply } => {
+            let _ = reply.send(registry.swarm_upstreams(job));
             Effects::default()
         }
         Command::Subscribe { reply } => {

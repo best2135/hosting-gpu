@@ -8,7 +8,8 @@ use std::{
 
 use protocol::{
     Artifact, CreateJob, EnvVar, HostId, InputFile, Job, JobId, JobSpec, JobStatus, OutputFile,
-    Task, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, UnixMs, UserLogin,
+    SessionRuntime, Task, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, UnixMs,
+    UserLogin,
 };
 use uuid::Uuid;
 
@@ -120,7 +121,6 @@ fn validate_video(video_fps: Option<u32>, video_crf: Option<u8>) -> Result<(), &
 enum Split {
     Frames { frames: Vec<i32>, chunk_size: usize },
     Batch(u32),
-    Single,
 }
 
 impl Split {
@@ -139,7 +139,6 @@ fn task_plan(
     spec: &JobSpec,
     paths: &BTreeSet<&str>,
     submitter: &UserLogin,
-    first_task: TaskId,
 ) -> Result<(TaskPayload, Split), &'static str> {
     let plan = match spec {
         JobSpec::Blender {
@@ -252,12 +251,19 @@ fn task_plan(
             use_gpu,
             min_cuda,
             whole_host,
+            replicas,
             ..
         } => {
             validate_image(image)?;
             validate_constraints(env, min_cuda.as_deref())?;
             if *port == 0 {
                 return Err("port must be positive");
+            }
+            if !(1..=64).contains(replicas) {
+                return Err("replicas must be between 1 and 64");
+            }
+            if *replicas > 1 && !matches!(runtime, SessionRuntime::Vllm | SessionRuntime::Custom) {
+                return Err("replicas above 1 need a stateless vllm or custom session");
             }
             let mut token = [0; 32];
             File::open("/dev/urandom")
@@ -272,12 +278,13 @@ fn task_plan(
                     port: *port,
                     persist_workspace: *persist_workspace,
                     owner: submitter.clone(),
-                    base_path: format!("/sessions/{}", first_task.0),
+                    // Each task gets its own path once its id exists. This one has the same length.
+                    base_path: session_base_path(TaskId(Uuid::nil())),
                     auth_token: hex::encode(token),
                     use_gpu: *use_gpu,
                     whole_host: *whole_host,
                 },
-                Split::Single,
+                Split::Batch(*replicas),
             )
         }
         JobSpec::Distributed {
@@ -419,6 +426,10 @@ pub fn whole_host(spec: &JobSpec) -> bool {
     )
 }
 
+fn session_base_path(id: TaskId) -> String {
+    format!("/sessions/{}", id.0)
+}
+
 pub fn live(task: &Task) -> bool {
     matches!(task.status, TaskStatus::Assigned | TaskStatus::Running)
 }
@@ -477,8 +488,7 @@ impl RenderJob {
         }
 
         let id = JobId(Uuid::new_v4());
-        let first_task = TaskId(Uuid::new_v4());
-        let (template, split) = task_plan(&request.spec, &paths, &submitter, first_task)?;
+        let (template, split) = task_plan(&request.spec, &paths, &submitter)?;
         let rendezvous_bytes = if matches!(template, TaskPayload::Distributed { .. }) {
             MAX_IP_BYTES
         } else {
@@ -508,7 +518,7 @@ impl RenderJob {
         }
 
         let template = sample.payload;
-        let (payloads, frames_total) = match split {
+        let (payloads, frames_total): (Vec<TaskPayload>, u32) = match split {
             Split::Frames { frames, chunk_size } => {
                 for chunk in frames.chunks(chunk_size) {
                     let frame_bytes = chunk
@@ -548,6 +558,7 @@ impl RenderJob {
                                 *task_index = index;
                             }
                             TaskPayload::Distributed { node_rank, .. } => *node_rank = index,
+                            TaskPayload::Session { .. } => {}
                             _ => unreachable!("batch payload"),
                         }
                         payload
@@ -555,37 +566,38 @@ impl RenderJob {
                     .collect();
                 (payloads, 0)
             }
-            Split::Single => (vec![template], 0),
         };
         let tasks: Vec<_> = payloads
             .into_iter()
             .enumerate()
-            .map(|(index, payload)| Task {
-                id: if index == 0 {
-                    first_task
-                } else {
-                    TaskId(Uuid::new_v4())
-                },
-                job_id: id,
-                index: index as u32,
-                max_attempts: if single_attempt(&payload) {
-                    1
-                } else {
-                    MAX_ATTEMPTS
-                },
-                payload,
-                status: TaskStatus::Queued,
-                attempt: 0,
-                host: None,
-                gpu_index: None,
-                frames_done: 0,
-                frame_progress: None,
-                failed_on: Vec::new(),
-                error: None,
-                started_at: None,
-                finished_at: None,
-                endpoint_url: None,
-                reclaim_deadline_at: None,
+            .map(|(index, mut payload)| {
+                let task_id = TaskId(Uuid::new_v4());
+                if let TaskPayload::Session { base_path, .. } = &mut payload {
+                    *base_path = session_base_path(task_id);
+                }
+                Task {
+                    id: task_id,
+                    job_id: id,
+                    index: index as u32,
+                    max_attempts: if single_attempt(&payload) {
+                        1
+                    } else {
+                        MAX_ATTEMPTS
+                    },
+                    payload,
+                    status: TaskStatus::Queued,
+                    attempt: 0,
+                    host: None,
+                    gpu_index: None,
+                    frames_done: 0,
+                    frame_progress: None,
+                    failed_on: Vec::new(),
+                    error: None,
+                    started_at: None,
+                    finished_at: None,
+                    endpoint_url: None,
+                    reclaim_deadline_at: None,
+                }
             })
             .collect();
         let job = Job {
@@ -1038,6 +1050,43 @@ mod tests {
                 TaskPayload::Distributed { node_rank, world_size: 3, master_addr, master_port: 29500, .. }
                     if *node_rank == rank as u32 && master_addr.is_empty()
             ));
+        }
+    }
+
+    #[test]
+    fn session_replicas_share_a_token_with_their_own_base_paths() {
+        let vllm = json!({"engine": "session", "runtime": "vllm", "image": "vllm", "port": 8000});
+        let mut swarm = vllm.clone();
+        swarm["replicas"] = json!(3);
+        let swarm = build(request(swarm)).unwrap();
+        assert_eq!(swarm.job.tasks_total, 3);
+        let tokens: BTreeSet<_> = swarm
+            .tasks
+            .iter()
+            .map(|task| {
+                assert_eq!(task.max_attempts, 1);
+                let TaskPayload::Session {
+                    base_path,
+                    auth_token,
+                    ..
+                } = &task.payload
+                else {
+                    panic!("expected a session task");
+                };
+                assert_eq!(base_path, &format!("/sessions/{}", task.id.0));
+                auth_token
+            })
+            .collect();
+        assert_eq!(tokens.len(), 1);
+
+        for (runtime, replicas) in [("vllm", 0), ("vllm", 65), ("jupyter", 2), ("comfy_ui", 2)] {
+            let mut invalid = vllm.clone();
+            invalid["runtime"] = json!(runtime);
+            invalid["replicas"] = json!(replicas);
+            assert!(
+                build(request(invalid)).is_err(),
+                "accepted {replicas} {runtime} replicas"
+            );
         }
     }
 

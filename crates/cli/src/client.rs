@@ -417,6 +417,15 @@ impl CoordinatorClient {
         }
     }
 
+    /// The swarm URL once any replica is ready, or the single session's URL.
+    pub fn session_url(&self, detail: &JobDetail) -> Option<String> {
+        let ready = detail
+            .tasks
+            .iter()
+            .find_map(|t| t.endpoint_url.as_deref())?;
+        Some(self.full_url(detail.job.swarm_path().as_deref().unwrap_or(ready)))
+    }
+
     pub async fn wait_session_ready(
         &self,
         job_id: JobId,
@@ -528,10 +537,7 @@ impl CoordinatorClient {
         let effective_job = detail
             .as_ref()
             .map_or_else(|| job.clone(), |d| d.job.clone());
-        let session_url = detail
-            .as_ref()
-            .and_then(|d| d.tasks.iter().find_map(|t| t.endpoint_url.as_deref()))
-            .map(|ep| self.full_url(ep));
+        let session_url = detail.as_ref().and_then(|d| self.session_url(d));
 
         let downloaded = match (detail.as_ref(), options.download_to.as_deref()) {
             (Some(d), Some(dir)) => self.download_outputs(d, dir).await?,

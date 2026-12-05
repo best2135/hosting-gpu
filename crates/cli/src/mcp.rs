@@ -241,11 +241,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             let a: Args = serde_json::from_value(args)?;
             let job_id = parse_job_id(&a.job_id)?;
             let detail = client.get_job(job_id).await?;
-            let session_url = detail
-                .tasks
-                .iter()
-                .find_map(|t| t.endpoint_url.as_deref())
-                .map(|ep| client.full_url(ep));
+            let session_url = client.session_url(&detail);
             Ok(json!({
                 "dashboard_url": client.full_url(&format!("/jobs/{}", job_id.0)),
                 "session_url": session_url,
@@ -398,6 +394,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                 target_hosts: Vec<String>,
                 wait_ready: Option<bool>,
                 timeout_seconds: Option<u64>,
+                replicas: Option<u32>,
             }
             let a: Args = serde_json::from_value(args)?;
             let (image, port) =
@@ -415,6 +412,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                 min_vram_bytes: vram_gb_to_bytes(a.min_vram_gb)?,
                 min_cuda: clean_opt(a.min_cuda),
                 whole_host: a.whole_host,
+                replicas: a.replicas.unwrap_or(1),
             };
             let outcome = client
                 .submit_and_optionally_wait(
@@ -813,7 +811,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "start_session",
-            "description": "Start a long-lived interactive GPU session (`jupyter`, `comfy_ui`, `vllm`, or `custom`) exposed via the coordinator reverse proxy, returning a clickable `session_url` once ready.",
+            "description": "Start a long-lived interactive GPU session (`jupyter`, `comfy_ui`, `vllm`, or `custom`) exposed via the coordinator reverse proxy, returning a clickable `session_url` once ready. With `replicas` above 1 (`vllm` or `custom` only), runs an inference swarm of identical containers and `session_url` spreads requests across the ready replicas.",
             "inputSchema": {
                 "type": "object",
                 "required": ["runtime"],
@@ -832,7 +830,8 @@ fn tool_definitions() -> Value {
                     "whole_host": { "type": "boolean" },
                     "target_hosts": { "type": "array", "items": { "type": "string" } },
                     "wait_ready": { "type": "boolean" },
-                    "timeout_seconds": { "type": "integer", "minimum": 1 }
+                    "timeout_seconds": { "type": "integer", "minimum": 1 },
+                    "replicas": { "type": "integer", "minimum": 1, "maximum": 64 }
                 }
             }
         },

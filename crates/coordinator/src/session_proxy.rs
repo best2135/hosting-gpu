@@ -1,6 +1,10 @@
 //! HTTP and WebSocket access to active session containers.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -14,7 +18,7 @@ use axum::{
     routing::any,
 };
 use futures_util::{SinkExt, StreamExt};
-use protocol::{SessionRuntime, TaskId};
+use protocol::{JobId, JobSpec, SessionRuntime, TaskId};
 use reqwest::{Client, Url};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -23,12 +27,58 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::hub::Hub;
+use crate::{hub::Hub, registry::SessionUpstream};
 
 #[derive(Clone)]
 struct Proxy {
     hub: Hub,
     client: Client,
+    load: Arc<Mutex<Load>>,
+}
+
+/// Requests and websockets each replica is serving, for picking the least loaded.
+#[derive(Default)]
+struct Load {
+    in_flight: HashMap<TaskId, usize>,
+    turn: usize,
+}
+
+/// One request or websocket counted against a replica until it drops.
+struct InFlight {
+    load: Arc<Mutex<Load>>,
+    id: TaskId,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut load = self.load.lock().unwrap();
+        if let Some(count) = load.in_flight.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                load.in_flight.remove(&self.id);
+            }
+        }
+    }
+}
+
+impl Proxy {
+    /// Counts a request against the replica with the fewest in flight, rotating among ties.
+    fn claim<'a>(
+        &self,
+        replicas: &'a [(TaskId, SessionUpstream)],
+    ) -> Option<(InFlight, &'a SessionUpstream)> {
+        let mut load = self.load.lock().unwrap();
+        load.turn = load.turn.wrapping_add(1);
+        let (id, upstream) = (0..replicas.len())
+            .map(|offset| &replicas[(load.turn + offset) % replicas.len()])
+            .min_by_key(|(id, _)| load.in_flight.get(id).copied().unwrap_or(0))?;
+        *load.in_flight.entry(*id).or_default() += 1;
+        let claim = InFlight {
+            load: self.load.clone(),
+            id: *id,
+        };
+        Some((claim, upstream))
+    }
 }
 
 pub fn routes(hub: Hub) -> reqwest::Result<Router> {
@@ -38,38 +88,95 @@ pub fn routes(hub: Hub) -> reqwest::Result<Router> {
         .connect_timeout(Duration::from_secs(10))
         .build()?;
     Ok(Router::new()
-        .route("/sessions/{task_id}", any(forward))
-        .route("/sessions/{task_id}/{*rest}", any(forward))
-        .route("/sessions/{task_id}/", any(forward))
-        .with_state(Proxy { hub, client }))
+        .route("/sessions/{task_id}", any(session))
+        .route("/sessions/{task_id}/{*rest}", any(session))
+        .route("/sessions/{task_id}/", any(session))
+        .route("/swarms/{job_id}", any(swarm))
+        .route("/swarms/{job_id}/{*rest}", any(swarm))
+        .route("/swarms/{job_id}/", any(swarm))
+        .with_state(Proxy {
+            hub,
+            client,
+            load: Arc::default(),
+        }))
 }
 
-async fn forward(
+fn parse_id(params: &HashMap<String, String>, key: &str) -> Result<Uuid, StatusCode> {
+    Uuid::parse_str(&params[key]).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn missing(found: anyhow::Result<bool>) -> StatusCode {
+    match found {
+        Ok(true) => StatusCode::SERVICE_UNAVAILABLE,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(error) => {
+            tracing::error!("looking up session: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+async fn session(
     State(proxy): State<Proxy>,
     Path(params): Path<HashMap<String, String>>,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    let id = TaskId(Uuid::parse_str(&params["task_id"]).map_err(|_| StatusCode::NOT_FOUND)?);
+    let id = TaskId(parse_id(&params, "task_id")?);
     let Some(upstream) = proxy.hub.session_upstream(id).await else {
-        return Err(match proxy.hub.store.session_task_exists(id).await {
-            Ok(true) => StatusCode::SERVICE_UNAVAILABLE,
-            Ok(false) => StatusCode::NOT_FOUND,
-            Err(error) => {
-                tracing::error!("looking up session task: {error:#}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        });
+        return Err(missing(proxy.hub.store.session_task_exists(id).await));
     };
+    let replicas = [(id, upstream)];
+    let (claim, upstream) = proxy.claim(&replicas).expect("one replica");
+    forward(
+        &proxy,
+        upstream,
+        &format!("/sessions/{}", id.0),
+        claim,
+        request,
+    )
+    .await
+}
 
+async fn swarm(
+    State(proxy): State<Proxy>,
+    Path(params): Path<HashMap<String, String>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let job = JobId(parse_id(&params, "job_id")?);
+    let replicas = proxy.hub.swarm_upstreams(job).await;
+    let Some((claim, upstream)) = proxy.claim(&replicas) else {
+        let found = proxy.hub.store.job(job).await;
+        return Err(missing(found.map(|job| {
+            job.is_some_and(|job| matches!(job.spec, JobSpec::Session { .. }))
+        })));
+    };
+    forward(
+        &proxy,
+        upstream,
+        &format!("/swarms/{}", job.0),
+        claim,
+        request,
+    )
+    .await
+}
+
+async fn forward(
+    proxy: &Proxy,
+    upstream: &SessionUpstream,
+    prefix: &str,
+    claim: InFlight,
+    request: Request,
+) -> Result<Response, StatusCode> {
     let (mut request, body) = request.into_parts();
-    let mut url = upstream.url;
+    let mut url = upstream.url.clone();
     let path = request.uri.path();
     let forwarded = match upstream.runtime {
         SessionRuntime::Jupyter => path,
+        // Drops the `/{sessions|swarms}/{id}` prefix.
         _ => path
-            .strip_prefix("/sessions/")
-            .and_then(|path| path.find('/').map(|slash| &path[slash..]))
-            .unwrap_or("/"),
+            .match_indices('/')
+            .nth(2)
+            .map_or("/", |(at, _)| &path[at..]),
     };
     url.set_path(forwarded);
     url.set_query(request.uri.query());
@@ -83,10 +190,7 @@ async fn forward(
     let mut headers = request.headers.clone();
     remove_hop_headers(&mut headers);
     headers.remove(header::HOST);
-    headers.insert(
-        "x-forwarded-prefix",
-        HeaderValue::from_str(&format!("/sessions/{}", id.0)).unwrap(),
-    );
+    headers.insert("x-forwarded-prefix", HeaderValue::from_str(prefix).unwrap());
     headers.entry("x-forwarded-proto").or_insert_with(|| {
         if request.uri.scheme_str() == Some("https") {
             HeaderValue::from_static("https")
@@ -100,7 +204,7 @@ async fn forward(
             Ok(upgrade) => upgrade,
             Err(error) => return Ok(error.into_response()),
         };
-        return forward_websocket(upgrade, url, headers).await;
+        return forward_websocket(upgrade, url, headers, claim).await;
     }
 
     let response = proxy
@@ -114,7 +218,12 @@ async fn forward(
     let status = response.status();
     let mut headers = response.headers().clone();
     remove_hop_headers(&mut headers);
-    let mut response = Response::new(Body::from_stream(response.bytes_stream()));
+    // The body holds the claim, so the replica stays loaded until it finishes streaming.
+    let body = response.bytes_stream().map(move |chunk| {
+        let _ = &claim;
+        chunk
+    });
+    let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
@@ -149,6 +258,7 @@ async fn forward_websocket(
     mut upgrade: WebSocketUpgrade,
     mut url: Url,
     mut headers: HeaderMap,
+    claim: InFlight,
 ) -> Result<Response, StatusCode> {
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
@@ -193,7 +303,10 @@ async fn forward_websocket(
     if let Some(protocol) = response.headers().get(header::SEC_WEBSOCKET_PROTOCOL) {
         upgrade.set_selected_protocol(protocol.clone());
     }
-    Ok(upgrade.on_upgrade(move |client| bridge(client, upstream)))
+    Ok(upgrade.on_upgrade(move |client| async move {
+        bridge(client, upstream).await;
+        drop(claim);
+    }))
 }
 
 async fn bridge(client: WebSocket, upstream: WebSocketStream<MaybeTlsStream<TcpStream>>) {

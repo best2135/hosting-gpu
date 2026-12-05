@@ -901,6 +901,23 @@ impl Registry {
         self.upstreams.get(&id).cloned()
     }
 
+    /// The job's ready session replicas, in task order.
+    pub fn swarm_upstreams(&self, job: JobId) -> Vec<(TaskId, SessionUpstream)> {
+        let mut replicas: Vec<_> = self
+            .upstreams
+            .iter()
+            .filter_map(|(id, upstream)| {
+                let task = self.jobs.task(*id).filter(|task| task.job_id == job)?;
+                Some((task.index, *id, upstream.clone()))
+            })
+            .collect();
+        replicas.sort_unstable_by_key(|(index, ..)| *index);
+        replicas
+            .into_iter()
+            .map(|(_, id, upstream)| (id, upstream))
+            .collect()
+    }
+
     pub fn output_path_conflicts(&self, id: TaskId, outputs: &[OutputFile]) -> bool {
         self.jobs.output_path_conflicts(id, outputs)
     }

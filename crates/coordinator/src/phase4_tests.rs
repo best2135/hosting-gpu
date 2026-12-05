@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -18,7 +19,7 @@ use reqwest::Client;
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::broadcast,
+    sync::{broadcast, watch},
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -530,6 +531,135 @@ async fn gang_assignments_and_sibling_cancellation_are_persisted_as_one_change()
                 .collect::<Vec<_>>(),
             [TaskStatus::Failed, TaskStatus::Cancelled]
         );
+    })
+    .await
+    .unwrap();
+}
+
+/// Answers with its name. `/slow` holds its body open until `release` turns true.
+fn replica(name: &'static str, release: watch::Receiver<bool>) -> Router {
+    Router::new().fallback(move |request: Request| {
+        let mut release = release.clone();
+        async move {
+            let slow = request.uri().path() == "/slow";
+            let body = futures_util::stream::once(async move {
+                if slow {
+                    release.wait_for(|released| *released).await.unwrap();
+                }
+                Ok::<_, std::io::Error>(name)
+            });
+            let mut response = Response::new(axum::body::Body::from_stream(body));
+            let headers = response.headers_mut();
+            headers.insert("x-target", request.uri().to_string().parse().unwrap());
+            if let Some(prefix) = request.headers().get("x-forwarded-prefix") {
+                headers.insert("x-forwarded-prefix", prefix.clone());
+            }
+            response
+        }
+    })
+}
+
+#[tokio::test]
+async fn swarm_spreads_requests_to_the_least_loaded_ready_replica() {
+    timeout(Duration::from_secs(5), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = Files::new(tmp.path().into());
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let hub = Hub::start(store.clone(), files.clone()).await.unwrap();
+        let addr = serve(
+            authenticated_routes(
+                hub.clone(),
+                crate::api::routes(
+                    hub.clone(),
+                    AllowedOrigins::default(),
+                    files,
+                    CoordinatorInfo::default(),
+                ),
+                CoordinatorInfo::default(),
+                Identity::new(Some(alice()), store.clone()),
+                AgentDist::new(tmp.path().join("agent-dist")),
+                0,
+            )
+            .unwrap(),
+        )
+        .await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (_, mut events) = hub.subscribe().await;
+        let job = submit(
+            &client,
+            addr,
+            json!({
+                "engine": "session", "runtime": "vllm", "image": "vllm", "port": 8000,
+                "use_gpu": false, "replicas": 3
+            }),
+        )
+        .await;
+        let swarm = format!("http://{addr}/swarms/{}", job.id.0);
+        let status = |url: String| {
+            let client = client.clone();
+            async move { client.get(url).send().await.unwrap().status() }
+        };
+        assert_eq!(
+            status(format!("{swarm}/")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for unknown in [Uuid::new_v4().to_string(), "not-a-job".into()] {
+            assert_eq!(
+                status(format!("http://{addr}/swarms/{unknown}/")).await,
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        let (release, released) = watch::channel(false);
+        let mut agents = Vec::new();
+        for (host, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let mut agent = connect_agent(addr, host_id(host as u128 + 1)).await;
+            let CoordinatorMessage::AssignTask { assignment } = next_command(&mut agent).await
+            else {
+                panic!("expected a replica assignment");
+            };
+            let upstream = serve(replica(name, released.clone())).await;
+            let (task_id, attempt) = (assignment.task_id, assignment.attempt);
+            send_agent(&mut agent, AgentMessage::TaskStarted { task_id, attempt }).await;
+            send_agent(
+                &mut agent,
+                AgentMessage::TaskEndpoint {
+                    task_id,
+                    attempt,
+                    upstream_url: format!("http://{upstream}"),
+                },
+            )
+            .await;
+            task_event(&mut events, task_id, |task| task.endpoint_url.is_some()).await;
+            agents.push(agent);
+        }
+
+        // Two held requests load two replicas, so every later request goes to the idle third.
+        let first = client.get(format!("{swarm}/slow")).send().await.unwrap();
+        let second = client.get(format!("{swarm}/slow")).send().await.unwrap();
+        let mut idle = BTreeSet::new();
+        for _ in 0..3 {
+            let response = client
+                .get(format!("{swarm}/v1/models?limit=1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["x-target"], "/v1/models?limit=1");
+            assert_eq!(
+                response.headers()["x-forwarded-prefix"],
+                format!("/swarms/{}", job.id.0)
+            );
+            idle.insert(response.text().await.unwrap());
+        }
+        assert_eq!(idle.len(), 1);
+        release.send(true).unwrap();
+        let mut served = vec![
+            first.text().await.unwrap(),
+            second.text().await.unwrap(),
+            idle.pop_first().unwrap(),
+        ];
+        served.sort();
+        assert_eq!(served, ["a", "b", "c"]);
     })
     .await
     .unwrap();
