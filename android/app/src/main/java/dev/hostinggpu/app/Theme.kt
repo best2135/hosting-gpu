@@ -12,6 +12,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -34,6 +36,12 @@ data class FarmColors(
     val offlineFg: Color,
     val failed: Color,
     val accent: Color,
+    /** Bar tracks. */
+    val track: Color,
+    /** The floating nav, which content scrolls under. */
+    val raised: Color,
+    /** The selected tab and filter, and your own messages. */
+    val selected: Color,
 )
 
 private val LightFarm = FarmColors(
@@ -50,6 +58,9 @@ private val LightFarm = FarmColors(
     offlineFg = Color(0xFF555555),
     failed = Color(0xFFE7000B),
     accent = Color(0xFF06B6D4),
+    track = Color(0xFFE5E7EB),
+    raised = Color(0xEBFFFFFF),
+    selected = Color(0xFFE9EBEF),
 )
 
 private val DarkFarm = FarmColors(
@@ -66,6 +77,9 @@ private val DarkFarm = FarmColors(
     offlineFg = Color(0xFFA4A4A4),
     failed = Color(0xFFFF6467),
     accent = Color(0xFF22D3EE),
+    track = Color(0xFF24262A),
+    raised = Color(0xEB1C1D21),
+    selected = Color(0xFF2A2C31),
 )
 
 private val LightScheme = lightColorScheme(
@@ -120,16 +134,45 @@ private val DarkScheme = darkColorScheme(
     onError = Color(0xFF121417),
 )
 
-private val Tight = TextStyle(letterSpacing = (-0.01).em)
+// Bundled from the rsms/inter and JetBrains/JetBrainsMono releases under the OFL, licenses in assets/licenses/.
+private val Inter = FontFamily(
+    Font(R.font.inter_regular, FontWeight.Normal),
+    Font(R.font.inter_medium, FontWeight.Medium),
+    Font(R.font.inter_semibold, FontWeight.SemiBold),
+    Font(R.font.inter_bold, FontWeight.Bold),
+)
+
+private val JetBrainsMono = FontFamily(
+    Font(R.font.jetbrainsmono_regular, FontWeight.Normal),
+    Font(R.font.jetbrainsmono_medium, FontWeight.Medium),
+)
+
+/** Inter is spaced for screens already, so Material's positive tracking goes. Titles tighten slightly. */
+private fun TextStyle.inter(tracking: Double = 0.0) = copy(fontFamily = Inter, letterSpacing = tracking.em)
 
 private val FarmTypography = Typography().run {
     copy(
-        headlineSmall = headlineSmall.merge(Tight).copy(fontWeight = FontWeight.SemiBold, fontSize = 24.sp),
-        titleLarge = titleLarge.merge(Tight).copy(fontWeight = FontWeight.SemiBold, fontSize = 20.sp),
-        titleMedium = titleMedium.merge(Tight).copy(fontWeight = FontWeight.SemiBold),
-        titleSmall = titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        displayLarge = displayLarge.inter(-0.02),
+        displayMedium = displayMedium.inter(-0.02),
+        displaySmall = displaySmall.inter(-0.02),
+        headlineLarge = headlineLarge.inter(-0.02),
+        headlineMedium = headlineMedium.inter(-0.02),
+        headlineSmall = headlineSmall.inter(-0.02).copy(fontWeight = FontWeight.Bold, fontSize = 24.sp),
+        titleLarge = titleLarge.inter(-0.01).copy(fontWeight = FontWeight.SemiBold, fontSize = 20.sp),
+        titleMedium = titleMedium.inter(-0.01).copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
+        titleSmall = titleSmall.inter().copy(fontWeight = FontWeight.SemiBold),
+        // Text without a style uses bodyLarge, so it sets the default size and line height.
+        bodyLarge = bodyLarge.inter().copy(fontSize = 15.sp, lineHeight = 21.sp),
+        bodyMedium = bodyMedium.inter().copy(fontSize = 14.sp, lineHeight = 20.sp),
+        bodySmall = bodySmall.inter().copy(fontSize = 12.sp, lineHeight = 16.sp),
+        labelLarge = labelLarge.inter(),
+        labelMedium = labelMedium.inter(),
+        labelSmall = labelSmall.inter(),
     )
 }
+
+/** Numbers line up and keep their width as they change. */
+val Mono = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum")
 
 val LocalFarmColors = staticCompositionLocalOf { LightFarm }
 

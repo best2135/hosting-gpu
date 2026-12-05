@@ -90,6 +90,8 @@ class FarmTest {
         assertEquals("24.0 GiB", formatBytes(24L shl 30))
         assertEquals("230 GiB", formatBytes(246960619520, 0))
         assertEquals("512 B", formatBytes(512))
+        assertEquals("17.9/24 GiB", formatUsage(19_220_000_000, 24L shl 30))
+        assertEquals("512 MiB/8 GiB", formatUsage(512L shl 20, 8L shl 30))
         assertEquals("2× RTX 4090", gpuSummary(HostSpec("h", List(2) { GpuSpec("NVIDIA GeForce RTX 4090", 1) })))
     }
 }

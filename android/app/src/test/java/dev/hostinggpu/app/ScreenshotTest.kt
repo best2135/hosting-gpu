@@ -1,6 +1,7 @@
 package dev.hostinggpu.app
 
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
@@ -22,14 +23,14 @@ class ScreenshotTest(private val dark: Boolean) {
 
     private fun capture(name: String, tab: Tab?, screen: @Composable (PaddingValues) -> Unit) {
         compose.setContent {
-            FarmTheme(dark) { AppFrame(tab, onTab = {}, onSettings = {}.takeIf { tab != null }, content = screen) }
+            FarmTheme(dark) { AppFrame(tab, onTab = {}, content = screen) }
         }
         compose.onRoot().captureRoboImage("screenshots/${name}-${if (dark) "dark" else "light"}.png")
     }
 
     @Test
     fun hosts() = capture("hosts", Tab.Hosts) {
-        HostsContent(Fleet(Fixtures.hosts, Fixtures.jobs), null, false, {}, it, Fixtures.now)
+        HostsContent(Fleet(Fixtures.hosts, Fixtures.jobs), null, false, {}, it, Fixtures.now) {}
     }
 
     @Test
@@ -46,7 +47,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun improve() = capture("improve", Tab.Improve) {
-        ImproveContent(Fixtures.improve, null, emptyList(), "", {}, false, null, it) {}
+        ImproveContent(Fixtures.improve, null, "maya@github", emptyList(), TextFieldState(), false, null, it) {}
     }
 
     @Test
