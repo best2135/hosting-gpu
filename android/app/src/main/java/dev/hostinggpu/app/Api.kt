@@ -37,40 +37,137 @@ private val improveHttp = http.newBuilder()
     .readTimeout(330, TimeUnit.SECONDS)
     .build()
 
+private val uploadHttp = http.newBuilder()
+    .writeTimeout(120, TimeUnit.SECONDS)
+    .readTimeout(120, TimeUnit.SECONDS)
+    .build()
+
 private val JSON = "application/json".toMediaType()
+private val OCTET = "application/octet-stream".toMediaType()
 
 @Serializable
 private data class ImprovePrompt(val message: String)
 
-/** Calls the coordinator's `/api` routes, the same ones web/src/lib/api.ts uses. */
-class Api(baseUrl: String) {
-    private val api = baseUrl.trimEnd('/').toHttpUrl().newBuilder().addPathSegment("api").build()
+@Serializable
+private data class PauseRequest(val paused: Boolean)
 
-    private suspend fun call(path: List<String>, body: RequestBody? = null, client: OkHttpClient = http): String {
-        val url = api.newBuilder().apply { path.forEach(::addPathSegment) }.build()
-        val request = Request.Builder().url(url).apply { if (body != null) post(body) }.build()
-        return client.newCall(request).await()
+@Serializable
+private data class AddEngineRequest(val engine: String, val path: String, val version: String? = null)
+
+/** Calls the coordinator's `/api` routes, the same ones web/src/lib/api.ts uses. */
+class Api(rawBaseUrl: String) {
+    val baseUrl: String = rawBaseUrl.trimEnd('/')
+    private val root = baseUrl.toHttpUrl()
+    private val api = root.newBuilder().addPathSegment("api").build()
+
+    private suspend fun call(
+        path: List<String>,
+        method: String = "GET",
+        body: RequestBody? = null,
+        query: Map<String, String> = emptyMap(),
+        client: OkHttpClient = http,
+    ): String {
+        val url = api.newBuilder().apply {
+            path.forEach(::addPathSegment)
+            query.forEach { (k, v) -> addQueryParameter(k, v) }
+        }.build()
+        val request = Request.Builder().url(url).method(method, body).build()
+        return client.newCall(request).awaitString()
     }
 
-    private suspend inline fun <reified T> get(vararg path: String): T {
-        val text = call(path.toList())
+    private suspend inline fun <reified T> get(vararg path: String, query: Map<String, String> = emptyMap()): T {
+        val text = call(path.toList(), query = query)
         return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(text) }
     }
 
+    fun resolve(relativeOrFull: String): String =
+        if (relativeOrFull.startsWith("http://") || relativeOrFull.startsWith("https://")) {
+            relativeOrFull
+        } else {
+            "$baseUrl/${relativeOrFull.trimStart('/')}"
+        }
+
     suspend fun hosts(): List<HostWithRecent> = get("hosts")
+
+    suspend fun hostHistory(id: String, minutes: Int): List<TelemetryRollup> =
+        get("hosts", id, "history", query = mapOf("minutes" to minutes.toString()))
+
+    suspend fun setHostPaused(id: String, paused: Boolean) {
+        val body = CoordinatorJson.encodeToString(PauseRequest.serializer(), PauseRequest(paused))
+        try {
+            call(listOf("hosts", id, "pause"), method = "POST", body = body.toRequestBody(JSON))
+        } catch (error: ApiError) {
+            throw PAUSE_ERRORS[error.status]?.let { ApiError(error.status, it) } ?: error
+        }
+    }
+
+    suspend fun addEngine(id: String, engine: String, path: String, version: String? = null): EngineInstall {
+        val body = CoordinatorJson.encodeToString(AddEngineRequest.serializer(), AddEngineRequest(engine, path, version))
+        val text = call(listOf("hosts", id, "engines"), method = "POST", body = body.toRequestBody(JSON))
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(text) }
+    }
+
+    suspend fun removeEngine(id: String, path: String) {
+        call(listOf("hosts", id, "engines"), method = "DELETE", query = mapOf("path" to path))
+    }
 
     suspend fun jobs(): List<Job> = get("jobs")
 
     suspend fun job(id: String): JobDetail = get("jobs", id)
 
+    suspend fun taskLog(id: String): String = call(listOf("tasks", id, "log"))
+
+    suspend fun createJob(jsonPayload: String): Job {
+        val text = call(listOf("jobs"), method = "POST", body = jsonPayload.toRequestBody(JSON))
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(text) }
+    }
+
+    suspend fun missingBlobs(hashes: List<String>): List<String> {
+        if (hashes.isEmpty()) return emptyList()
+        val body = CoordinatorJson.encodeToString(BlobList.serializer(), BlobList(hashes))
+        val text = call(listOf("blobs", "missing"), method = "POST", body = body.toRequestBody(JSON))
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString<BlobList>(text).hashes }
+    }
+
+    suspend fun uploadBlob(hash: String, bytes: ByteArray) {
+        call(listOf("blobs", hash), method = "PUT", body = bytes.toRequestBody(OCTET), client = uploadHttp)
+    }
+
+    suspend fun blobBytes(hash: String, name: String? = null): ByteArray {
+        val url = api.newBuilder()
+            .addPathSegment("blobs")
+            .addPathSegment(hash)
+            .apply {
+                if (name != null) addQueryParameter("name", name)
+                addQueryParameter("inline", "1")
+            }
+            .build()
+        val request = Request.Builder().url(url).get().build()
+        return http.newCall(request).awaitBytes()
+    }
+
     suspend fun improve(): ImproveState = get("improve")
 
     suspend fun me(): Me = get("me")
 
+    suspend fun members(): List<Member> = get("members")
+
+    suspend fun coordinatorInfo(): CoordinatorInfo = get("coordinator")
+
+    suspend fun agentBuilds(): List<AgentBuild> = get("agent", "builds")
+
+    suspend fun cliBuilds(): List<AgentBuild> = get("cli", "builds")
+
+    suspend fun androidBuild(): AndroidBuild? {
+        val text = call(listOf("android", "build")).trim()
+        if (text.isEmpty() || text == "null") return null
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString<AndroidBuild>(text) }
+    }
+
     /** A job that has already ended (409) needs no cancel, so that is not an error. */
     suspend fun cancelJob(id: String) {
         try {
-            call(listOf("jobs", id, "cancel"), ByteArray(0).toRequestBody())
+            call(listOf("jobs", id, "cancel"), method = "POST", body = ByteArray(0).toRequestBody())
         } catch (error: ApiError) {
             if (error.status == 409) return
             throw CANCEL_ERRORS[error.status]?.let { ApiError(error.status, it) } ?: error
@@ -80,7 +177,7 @@ class Api(baseUrl: String) {
     /** Throws [java.io.InterruptedIOException] on a timeout, after which the coordinator may still deliver it. */
     suspend fun sendImprove(message: String) {
         val body = CoordinatorJson.encodeToString(ImprovePrompt.serializer(), ImprovePrompt(message))
-        call(listOf("improve"), body.toRequestBody(JSON), improveHttp)
+        call(listOf("improve"), method = "POST", body = body.toRequestBody(JSON), client = improveHttp)
     }
 }
 
@@ -89,23 +186,33 @@ private val CANCEL_ERRORS = mapOf(
     404 to "This job no longer exists.",
 )
 
+private val PAUSE_ERRORS = mapOf(
+    403 to "Only the host's owner can pause it.",
+    404 to "This host no longer exists.",
+    409 to "This host is offline.",
+    503 to "The host's agent isn't responding. Try again in a few seconds.",
+)
+
+private suspend fun Call.awaitString(): String = awaitBytes().toString(Charsets.UTF_8)
+
 /** Runs the call on OkHttp's threads and cancels it, body read included, when the coroutine is cancelled. */
-private suspend fun Call.await(): String = suspendCancellableCoroutine { continuation ->
+private suspend fun Call.awaitBytes(): ByteArray = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
 
         override fun onResponse(call: Call, response: Response) {
-            val text = try {
-                response.use { it.body.string() }
+            val bytes = try {
+                response.use { it.body.bytes() }
             } catch (e: IOException) {
                 return continuation.resumeWithException(e)
             }
             if (response.isSuccessful) {
-                continuation.resume(text)
+                continuation.resume(bytes)
             } else {
+                val text = bytes.toString(Charsets.UTF_8).trim()
                 continuation.resumeWithException(
-                    ApiError(response.code, text.trim().ifEmpty { "${response.code} ${response.message}" }),
+                    ApiError(response.code, text.ifEmpty { "${response.code} ${response.message}" }),
                 )
             }
         }

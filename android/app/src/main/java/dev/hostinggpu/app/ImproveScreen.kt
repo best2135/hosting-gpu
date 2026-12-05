@@ -2,6 +2,7 @@ package dev.hostinggpu.app
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +48,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -110,7 +112,12 @@ private fun scrolledOut(old: List<ImproveMessage>, new: List<ImproveMessage>): I
 }
 
 @Composable
-fun ImproveScreen(api: Api, contentPadding: PaddingValues) {
+fun ImproveScreen(
+    api: Api,
+    contentPadding: PaddingValues,
+    onConnectors: () -> Unit = {},
+    onSettings: () -> Unit = {},
+) {
     // T3 may still report idle right after a send, so poll fast for a while, as the web does.
     var fastUntil by remember { mutableLongStateOf(0L) }
     var login by remember(api) { mutableStateOf<String?>(null) }
@@ -128,14 +135,16 @@ fun ImproveScreen(api: Api, contentPadding: PaddingValues) {
     val scope = rememberCoroutineScope()
 
     ImproveContent(
-        state.data,
-        state.error,
-        login,
-        outbox.pending,
-        draft,
-        sending,
-        sendError,
-        contentPadding,
+        state = state.data,
+        error = state.error,
+        me = login,
+        pending = outbox.pending,
+        draft = draft,
+        sending = sending,
+        sendError = sendError,
+        contentPadding = contentPadding,
+        onConnectors = onConnectors,
+        onSettings = onSettings,
         onSend = send@{
             val text = draft.text.trim().toString()
             val me = login
@@ -177,6 +186,8 @@ fun ImproveContent(
     sending: Boolean,
     sendError: String?,
     contentPadding: PaddingValues,
+    onConnectors: () -> Unit = {},
+    onSettings: () -> Unit = {},
     onSend: () -> Unit,
 ) {
     val thread = state?.thread
@@ -197,15 +208,24 @@ fun ImproveContent(
 
     Box(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         Column(Modifier.fillMaxSize()) {
-            Column(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp)) {
-                TitleRow("Improve", actions = {
-                    if (state?.available == true) {
-                        val busy = status == "Working"
-                        Pill(Tone(status, if (busy) farmColors.busy else farmColors.mutedForeground,
-                            if (busy) farmColors.busyFg else farmColors.mutedForeground))
-                    }
-                })
-                Muted("Ask for a fix or feature. T3 Code opens a pull request for the owner to merge.", maxLines = 2)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (state?.available == true) {
+                    val busy = status == "Working"
+                    Pill(
+                        Tone(
+                            status,
+                            if (busy) farmColors.busy else farmColors.mutedForeground,
+                            if (busy) farmColors.busyFg else farmColors.mutedForeground,
+                        ),
+                    )
+                } else {
+                    Box(Modifier.size(1.dp))
+                }
+                TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
             }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
@@ -346,7 +366,13 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(sender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(sender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                message.createdAt?.let { ts ->
+                    val short = ts.substringAfter('T', "").take(5)
+                    if (short.isNotEmpty()) Muted(short)
+                }
+            }
             if (user) {
                 Text(
                     text,
@@ -361,7 +387,40 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
                 )
             } else {
                 Text(text, style = body.copy(lineHeight = 21.sp))
+                val prLinks = extractPrLinks(text)
+                if (prLinks.isNotEmpty()) {
+                    val context = LocalContext.current
+                    Row(
+                        Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        prLinks.forEach { (number, url) ->
+                            Row(
+                                Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(farmColors.accent.copy(alpha = 0.14f))
+                                    .border(1.dp, farmColors.accent.copy(alpha = 0.28f), RoundedCornerShape(9.dp))
+                                    .clickable { openExternalUrl(context, url) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Num("PR #$number", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
+                                Icon(painterResource(R.drawable.ic_external), null, Modifier.size(12.dp), tint = farmColors.accent)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
+
+private val PR_URL_REGEX = Regex("""https://github\.com/[^\s)]+/pull/(\d+)""")
+
+/** Extracts unique `(number, url)` pairs from GitHub PR links in an assistant reply. */
+fun extractPrLinks(text: String): List<Pair<String, String>> =
+    PR_URL_REGEX.findAll(text)
+        .map { it.groupValues[1] to it.value }
+        .distinctBy { it.second }
+        .toList()

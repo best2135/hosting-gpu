@@ -94,4 +94,22 @@ class FarmTest {
         assertEquals("512 MiB/8 GiB", formatUsage(512L shl 20, 8L shl 30))
         assertEquals("2× RTX 4090", gpuSummary(HostSpec("h", List(2) { GpuSpec("NVIDIA GeForce RTX 4090", 1) })))
     }
+
+    @Test
+    fun extractsPrLinksAndShareableUrls() {
+        val text = "Opened https://github.com/best2135/hosting-gpu/pull/18 and https://github.com/best2135/hosting-gpu/pull/19."
+        assertEquals(
+            listOf(
+                "18" to "https://github.com/best2135/hosting-gpu/pull/18",
+                "19" to "https://github.com/best2135/hosting-gpu/pull/19",
+            ),
+            extractPrLinks(text),
+        )
+        assertEquals(
+            "http://renderbox.tail.ts.net:7420",
+            shareableCoordinatorUrl("http://100.65.213.80:7420", CoordinatorInfo("renderbox.tail.ts.net", "100.65.213.80")),
+        )
+        assertTrue(isImageArtifact("out/frame_00001.png"))
+        assertTrue(!isImageArtifact("out/output.mp4"))
+    }
 }

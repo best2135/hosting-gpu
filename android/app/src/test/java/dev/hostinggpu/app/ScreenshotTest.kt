@@ -34,15 +34,74 @@ class ScreenshotTest(private val dark: Boolean) {
     }
 
     @Test
+    fun hostDetail() = capture("host-detail", Tab.Hosts) {
+        val entry = Fixtures.hosts.first()
+        HostDetailContent(
+            view = HostDetailView(entry, emptyList(), entry.host.owner),
+            error = null,
+            refreshing = false,
+            onRefresh = {},
+            range = HistoryRange.H1,
+            onRange = {},
+            contentPadding = it,
+            now = Fixtures.now,
+            actionBusy = false,
+            onBack = {},
+            onTogglePause = {},
+            onAddEngine = { _, _ -> },
+            onRemoveEngine = {},
+        )
+    }
+
+    @Test
     fun jobs() = capture("jobs", Tab.Jobs) {
-        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now) {}
+        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now, onOpen = {})
     }
 
     @Test
     fun jobDetail() = capture("job-detail", Tab.Jobs) {
         val detail = Fixtures.details.values.first { it.job.status == JobStatus.Running && it.job.framesTotal > 0 }
         val hostnames = Fixtures.hosts.associate { h -> h.host.id to h.host.spec.hostname }
-        JobDetailContent(JobView(detail, hostnames), null, false, {}, it, Fixtures.now, {}, cancelling = false) {}
+        JobDetailContent(JobView(detail, hostnames), null, false, {}, it, Fixtures.now, {}, cancelling = false, onCancel = {})
+    }
+
+    @Test
+    fun team() = capture("team", Tab.Team) {
+        val members = listOf(
+            Member("dhruv@github", "Dhruv", null, Fixtures.now - 3_600_000L * 24 * 30, Fixtures.now - 10_000L),
+            Member("maya@github", "Maya Chen", null, Fixtures.now - 3_600_000L * 24 * 20, Fixtures.now - 900_000L),
+        )
+        TeamContent(
+            view = TeamView(
+                members = members,
+                hosts = Fixtures.hosts.map { it.host },
+                jobs = Fixtures.jobs,
+                me = "dhruv@github",
+                shareUrl = "http://omarchy.tailb93eae.ts.net:7420",
+                agentBuilds = emptyList(),
+            ),
+            error = null,
+            refreshing = false,
+            onRefresh = {},
+            contentPadding = it,
+            now = Fixtures.now,
+        )
+    }
+
+    @Test
+    fun connectors() = capture("connectors", null) {
+        ConnectorsContent(
+            view = ConnectorsView(
+                coordinatorUrl = "http://omarchy.tailb93eae.ts.net:7420",
+                cliBuilds = emptyList(),
+                androidBuild = AndroidBuild(15_917_258L, Fixtures.now - 3_600_000L),
+            ),
+            error = null,
+            refreshing = false,
+            onRefresh = {},
+            contentPadding = it,
+            onBack = {},
+        )
     }
 
     @Test
