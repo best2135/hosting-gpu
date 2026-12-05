@@ -1,4 +1,4 @@
-import { Bot, Check, Clapperboard, Copy, Download, Film, Layers, Plug, Terminal } from "lucide-react"
+import { Bot, Check, Clapperboard, Copy, Download, Film, Layers, Plug, Smartphone, Terminal } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
 import { useDashboard } from "@/app/dashboard-context"
@@ -7,9 +7,11 @@ import { surface } from "@/components/ui/section-card"
 import { InstallTabs } from "@/components/team/agent-install"
 import type { AgentBuild } from "@/gen/AgentBuild"
 import type { AgentOs } from "@/gen/AgentOs"
+import type { AndroidBuild } from "@/gen/AndroidBuild"
 import { detectedOs, initialOs, mcpInstallCommand } from "@/lib/agent-install"
 import { useJson } from "@/lib/api"
 import { coordinatorHttpUrl } from "@/lib/coordinator-url"
+import { formatBytes } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 type ConnectorSpec = {
@@ -168,6 +170,91 @@ function McpInstall({ coordinatorUrl }: { coordinatorUrl: string }) {
   )
 }
 
+const APK_PATH = "/download/android/hosting-gpu.apk"
+
+/** A value to type or paste on the phone, with a copy button. */
+function CopyField({ value }: { value: string }) {
+  return (
+    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-muted/50 py-1 pr-1 pl-3 ring-1 ring-border ring-inset">
+      <span className="min-w-0 truncate font-mono text-[11px] text-foreground">{value}</span>
+      <CopyButton value={value} />
+    </div>
+  )
+}
+
+/** The Android app, sideloaded from this coordinator over the tailnet. */
+function PhoneApp({ coordinatorUrl }: { coordinatorUrl: string }) {
+  const { remote } = useJson<AndroidBuild | null>("/api/android/build")
+  const apk = remote.status === "ok" ? remote.data : null
+  const steps = [
+    {
+      text: "On the phone, open Tailscale and connect to this tailnet. The app reaches the farm only while it is on.",
+    },
+    {
+      text: "Open this link in the phone's browser, or tap Download APK if you are reading this on the phone.",
+      copy: `${coordinatorUrl}${APK_PATH}`,
+    },
+    { text: "Open hosting-gpu.apk. When Android asks, allow your browser to install unknown apps, then tap Install." },
+    { text: "Open hosting-gpu, paste this into Coordinator URL, and tap Save.", copy: coordinatorUrl },
+  ]
+
+  return (
+    <section className={cn(surface, "flex flex-col gap-4 p-5 lg:flex-row lg:gap-8")}>
+      <div className="flex shrink-0 items-start gap-3 lg:w-72">
+        <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-foreground ring-1 ring-border ring-inset">
+          <Smartphone aria-hidden className="size-5" />
+        </div>
+        <div className="min-w-0">
+          <h2 className="text-[15px] font-semibold tracking-tight">Phone app</h2>
+          <p className="mt-0.5 text-[11px] font-medium text-muted-foreground">Android 8.0+</p>
+          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+            Watch hosts and jobs from your phone. Installed straight from this coordinator, not an app store.
+          </p>
+          {apk && (
+            <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+              <a href={APK_PATH} download="hosting-gpu.apk" className={buttonVariants({ variant: "brand", size: "sm" })}>
+                <Download data-icon="inline-start" />
+                Download APK
+              </a>
+              <span className="font-mono text-[11px] text-muted-foreground tabular">
+                {formatBytes(apk.size_bytes)}
+                {apk.modified_at > 0 && ` · ${new Date(apk.modified_at).toLocaleDateString(undefined, { dateStyle: "medium" })}`}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="min-w-0 flex-1">
+        {remote.status === "loading" ? (
+          <div aria-busy className="h-24 animate-pulse rounded-lg bg-muted" />
+        ) : apk ? (
+          <ol className="flex flex-col gap-3 text-xs">
+            {steps.map((step, index) => (
+              <li key={step.text} className="relative flex items-start gap-2.5">
+                {index < steps.length - 1 && (
+                  <span aria-hidden className="absolute top-5 bottom-[-0.75rem] left-[9px] w-px bg-border" />
+                )}
+                <span className="relative grid size-[19px] shrink-0 place-items-center rounded-full bg-card font-mono text-[10px] font-semibold text-muted-foreground ring-1 ring-border tabular">
+                  {index + 1}
+                </span>
+                <div className="min-w-0 flex-1 pt-px">
+                  <p className="leading-relaxed text-foreground/85">{step.text}</p>
+                  {step.copy && <CopyField value={step.copy} />}
+                </div>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            This coordinator has no Android app yet. Its owner can publish the latest build from CI by running{" "}
+            <code className="font-mono">scripts/fetch-agent-builds.sh --android</code>.
+          </p>
+        )}
+      </div>
+    </section>
+  )
+}
+
 export function ConnectorsPage() {
   const coordinatorUrl = coordinatorHttpUrl(useDashboard().coordinator)
 
@@ -177,8 +264,8 @@ export function ConnectorsPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Connectors</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Native submitters for Blender, Unity, and Unreal Engine 5, and an MCP server for AI agents, that send jobs
-            straight to this farm.
+            Native submitters for Blender, Unity, and Unreal Engine 5, an MCP server for AI agents, and an Android app
+            for this farm.
           </p>
         </div>
         <Link to="/jobs/new" className={buttonVariants({ variant: "outline" })}>
@@ -257,6 +344,7 @@ export function ConnectorsPage() {
       </div>
 
       <McpInstall coordinatorUrl={coordinatorUrl} />
+      <PhoneApp coordinatorUrl={coordinatorUrl} />
     </div>
   )
 }
