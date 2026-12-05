@@ -1,9 +1,9 @@
 mod agent_dist;
 mod api;
+mod chat;
 mod files;
 mod hub;
 mod identity;
-mod improve;
 mod jobs;
 mod registry;
 mod rollup;
@@ -58,10 +58,10 @@ struct Args {
     /// `android/hosting-gpu.apk`. See scripts/fetch-agent-builds.sh.
     #[arg(long, default_value = "./agent-dist")]
     agent_dir: PathBuf,
-    /// T3 Code CLI executable for the Improve page.
+    /// T3 Code CLI executable for the chat bot.
     #[arg(long, default_value = "t3")]
     t3_bin: PathBuf,
-    /// Repository registered as a T3 Code project.
+    /// Repository registered as a T3 Code project, where the chat bot works.
     #[arg(long, default_value = ".")]
     improve_project: PathBuf,
     /// T3 provider instance to use if the project has no default model.
@@ -111,7 +111,7 @@ async fn run() -> anyhow::Result<()> {
     let store = Store::open(&args.db).await?;
     let files = files::Files::new(args.data_dir);
     let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
-    let improve = improve::Improve::routes(
+    let chat = chat::Chat::routes(
         store.clone(),
         args.t3_bin,
         args.improve_project,
@@ -124,7 +124,7 @@ async fn run() -> anyhow::Result<()> {
         .with_context(|| format!("binding {listen}"))?;
     let listen = listener.local_addr()?;
     let origins = api::AllowedOrigins(args.allow_origins.into());
-    let web_api = api::routes(hub.clone(), origins, files, tailnet.clone()).merge(improve);
+    let web_api = api::routes(hub.clone(), origins, files, tailnet.clone()).merge(chat);
     let dist = agent_dist::AgentDist::new(args.agent_dir);
     let mut app =
         authenticated_routes(hub.clone(), web_api, tailnet, identity, dist, listen.port())?;
