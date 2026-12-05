@@ -3,9 +3,16 @@ import { Disclosure } from "@/components/ui/collapsible"
 import { Field, FieldGrid, SwitchField } from "@/components/ui/field"
 import { Input, Textarea } from "@/components/ui/input"
 import { SectionCard } from "@/components/ui/section-card"
-import { SESSION_RUNTIME_META } from "@/lib/workloads"
+import { SESSION_RUNTIME_META, swarmable } from "@/lib/workloads"
 import { ArgvPreview, EnvEditor, GpuConstraintsFields, Segmented } from "../fields"
-import { gpuConstraintsSummary, parseWholeNumber, type DraftFormProps, type SessionDraft } from "../model"
+import {
+  gpuConstraintsSummary,
+  MAX_SESSION_REPLICAS,
+  parseWholeNumber,
+  sessionReplicas,
+  type DraftFormProps,
+  type SessionDraft,
+} from "../model"
 import { SESSION_RUNTIMES } from "../presets"
 
 const SESSION_ENV = ["SESSION_PORT", "SESSION_BASE_PATH", "SESSION_TOKEN", "HF_HOME"] as const
@@ -48,6 +55,27 @@ export function SessionForm({ draft, patch, disabled }: DraftFormProps<SessionDr
           />
         </Field>
       </FieldGrid>
+      {swarmable(draft.runtime) && (
+        <Field
+          label="Replicas"
+          htmlFor="session-replicas"
+          aside={`1–${MAX_SESSION_REPLICAS}`}
+          hint="Identical containers across the farm's GPUs. Above 1, one swarm URL sends each request to the least busy replica."
+        >
+          <Input
+            id="session-replicas"
+            type="number"
+            min={1}
+            max={MAX_SESSION_REPLICAS}
+            step={1}
+            value={draft.replicas}
+            disabled={disabled}
+            aria-invalid={sessionReplicas(draft) === null}
+            onChange={(event) => patch({ replicas: event.target.value })}
+            className="w-36"
+          />
+        </Field>
+      )}
       <div>
         <SwitchField
           id="session-persist-workspace"

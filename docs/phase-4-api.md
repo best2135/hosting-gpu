@@ -35,6 +35,7 @@ Serialized values: `"jupyter"`, `"comfy_ui"`, `"vllm"`, `"custom"`.
   - `min_vram_bytes: u64` (default `0`)
   - `min_cuda: Option<String>` (default `None`)
   - `whole_host: bool` (default `false`)
+  - `replicas: u32` (default `1`, `1..=64`). Above 1 only for `Vllm` and `Custom`. See [Inference swarms](#inference-swarms-swarmsjob_id).
 - `JobSpec::Distributed`:
   - `image: String` (non-empty, no whitespace or NUL)
   - `command: Vec<String>` (`#[serde(default)]`)
@@ -81,8 +82,8 @@ Serialized values: `"jupyter"`, `"comfy_ui"`, `"vllm"`, `"custom"`.
 
 ### Submission Validation (`POST /api/jobs`)
 - `JobSpec::Session`:
-  - Reject empty image, whitespace/NUL in image, invalid `env` keys, invalid `min_cuda`, or `port == 0`.
-  - Create **1 task** with `max_attempts: 1`, `frames_total: 0`, `base_path = format!("/sessions/{}", task_id.0)`, and a cryptographically/randomly generated 32-byte lowercase hex `auth_token`.
+  - Reject empty image, whitespace/NUL in image, invalid `env` keys, invalid `min_cuda`, `port == 0`, `replicas` outside `1..=64`, or `replicas > 1` for `Jupyter` or `ComfyUi`.
+  - Create **`replicas` tasks**, each with its own `task_id` and `max_attempts: 1`, `frames_total: 0`, `base_path = format!("/sessions/{}", task_id.0)`, and one cryptographically/randomly generated 32-byte lowercase hex `auth_token` shared by every replica.
 - `JobSpec::Distributed`:
   - Reject empty image, whitespace/NUL in image, `nodes` outside `1..=64`, `master_port == 0`, invalid `env` keys, or invalid `min_cuda`.
   - Create **`nodes` tasks** (`index = 0..nodes`, `node_rank = 0..nodes`, `world_size = nodes`, `master_addr = String::new()`, `master_port`, `max_attempts: 1`, `frames_total: 0`).
@@ -119,6 +120,14 @@ Serialized values: `"jupyter"`, `"comfy_ui"`, `"vllm"`, `"custom"`.
     - `ComfyUi`, `Vllm`, `Custom`: strip the `/sessions/{task_id}` prefix (e.g. `/sessions/<id>/v1/models` -> `<upstream>/v1/models`, `/sessions/<id>` or `/sessions/<id>/` -> `<upstream>/`).
   - Forward HTTP method, query parameters, streaming body (`reqwest`), and non-hop-by-hop headers (inject/preserve `X-Forwarded-Prefix: /sessions/{task_id}`, `X-Forwarded-Proto`, `Host` rewritten appropriately).
   - If request is a WebSocket upgrade (`axum::extract::ws::WebSocketUpgrade`), connect upstream via `tokio_tungstenite::connect_async` (converting `http://` -> `ws://`, `https://` -> `wss://`, forwarding query string & `Sec-WebSocket-Protocol` if present) and bridge frames bidirectionally.
+
+### Inference swarms (`/swarms/{job_id}`)
+A `Vllm` or `Custom` session with `replicas > 1` runs that many identical containers, placed like any other session tasks, so they spread across the farm's GPUs. `/swarms/{job_id}`, `/swarms/{job_id}/` and `/swarms/{job_id}/{*rest}` give the swarm one stable URL:
+- Strip the `/swarms/{job_id}` prefix and forward through the same code as `/sessions/{task_id}`, with `X-Forwarded-Prefix: /swarms/{job_id}`.
+- Pick the ready replica with the fewest requests and websockets in flight, rotating among ties. A request counts until its response body finishes, and a websocket until it closes. Requests through a replica's own `/sessions/{task_id}` URL count too.
+- No ready replica: `503` for a known session job, `404` for an unknown one. A failed request is not retried on another replica.
+- Replicas are single-attempt like any session, so one replica failing ends the whole job and cancels its siblings. Reclaim of one replica's host cancels the job the same way.
+- The CLI and MCP report the swarm URL as `session_url`. The dashboard shows it with the count of ready replicas.
 
 ---
 

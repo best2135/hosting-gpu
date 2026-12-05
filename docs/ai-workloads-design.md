@@ -26,6 +26,12 @@ The user reaches Jupyter through the coordinator, which proxies the connection t
 
 There is no time limit and no idle shutdown. The dashboard shows how long each session has run and its current GPU use, so friends can see who is holding what.
 
+## Inference swarms
+
+A vLLM or custom session can ask for several replicas. The coordinator runs that many identical containers on whichever GPUs are free, each holding the same model, and serves them behind one URL, `/swarms/{job_id}/`. Each request goes to the replica with the fewest requests in flight. That splits an inference workload across friends' GPUs without a separate load balancer.
+
+Swarms are only for stateless HTTP servers. A notebook or ComfyUI graph lives in one container, so those stay single. The replicas share one job, so stopping the job, or a replica failing, stops them all. The API contract is in `docs/phase-4-api.md`.
+
 ## Owner takes the GPU back
 
 Renders stop instantly when an owner pauses. AI work gets 60 seconds: the agent sends SIGTERM, waits 60 s, then kills the container. The notebook shows a banner telling the user to save to `/workspace`.

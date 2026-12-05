@@ -741,6 +741,7 @@ mod tests {
             min_vram_bytes: 12_000_000_000,
             min_cuda: Some("12.0".into()),
             whole_host: false,
+            replicas: 1,
         };
         let dist_spec = JobSpec::Distributed {
             image: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-runtime".into(),
@@ -893,6 +894,7 @@ mod tests {
                 persist_workspace: true,
                 use_gpu: true,
                 whole_host: false,
+                replicas: 1,
                 ..
             }
         ));
@@ -1141,6 +1143,11 @@ pub enum JobSpec {
         min_cuda: Option<String>,
         #[serde(default)]
         whole_host: bool,
+        /// Identical containers to run. Above 1 (vLLM or custom only), the coordinator
+        /// spreads requests to `/swarms/{job_id}/` across the ready replicas.
+        #[serde(default = "default_one")]
+        #[ts(as = "Option<u32>", optional)]
+        replicas: u32,
     },
     /// Gang-scheduled multi-node distributed compute/training job (PyTorch DDP/FSDP, NCCL, etc.).
     Distributed {
@@ -1203,6 +1210,14 @@ pub struct Job {
     pub created_at: UnixMs,
     #[ts(type = "number | null")]
     pub finished_at: Option<UnixMs>,
+}
+
+impl Job {
+    /// Coordinator path that spreads requests across a session's replicas.
+    pub fn swarm_path(&self) -> Option<String> {
+        matches!(self.spec, JobSpec::Session { replicas: 2.., .. })
+            .then(|| format!("/swarms/{}/", self.id.0))
+    }
 }
 
 /// The engine-specific slice of a job that one task executes.

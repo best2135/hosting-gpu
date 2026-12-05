@@ -34,6 +34,7 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
    - **Interactive GPU session (`start_session` / `hosting-gpu session`):**
      Long-lived **JupyterLab** (`jupyter`, port `8888`), **ComfyUI** (`comfy_ui`, port `8188`), **vLLM** (`vllm`, port `8000`), or **custom** container exposed safely through the coordinator reverse proxy.
      - Returns a clickable `session_url` (e.g. `http://<coordinator>/sessions/<task_id>/...`).
+     - **Inference swarm:** for `vllm` or `custom`, pass `replicas` (`--replicas`, `1..64`) to run identical containers across the farm's GPUs. `session_url` is then `http://<coordinator>/swarms/<job_id>/`, which sends each request to the least busy ready replica.
      - Persistent per-user storage is mounted at `/workspace` (keep checkpoints/notebooks there — owner pause gives a 60-second soft-reclaim countdown before stopping).
    - **Multi-node gang job (`run_distributed` / `hosting-gpu distributed`):**
      All-or-nothing gang scheduling across `nodes` distinct matching hosts (`1..64`). Injects `MASTER_ADDR`, `MASTER_PORT`, `WORLD_SIZE`, `NODE_RANK`, `RANK`, `LOCAL_WORLD_SIZE`, and `NCCL_SOCKET_IFNAME=tailscale0` on tailnet hosts.

@@ -202,6 +202,9 @@ enum Cmd {
         no_wait: bool,
         #[arg(long, default_value_t = 120)]
         timeout_secs: u64,
+        /// Identical containers behind one swarm URL (vllm or custom only).
+        #[arg(long, default_value_t = 1)]
+        replicas: u32,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -488,6 +491,9 @@ async fn main() -> anyhow::Result<()> {
                 detail.job.frames_total,
             );
             println!("Dashboard: {}", client.full_url(&format!("/jobs/{}", id.0)));
+            if let Some(swarm) = detail.job.swarm_path() {
+                println!("Swarm: {}", client.full_url(&swarm));
+            }
             for task in &detail.tasks {
                 println!(
                     "  task {} #{}: status={:?} host={} gpu={:?} ep={} reclaim={:?}",
@@ -693,6 +699,7 @@ async fn main() -> anyhow::Result<()> {
             target_hosts,
             no_wait,
             timeout_secs,
+            replicas,
             command,
         } => {
             let rt: SessionRuntime = runtime.into();
@@ -708,6 +715,7 @@ async fn main() -> anyhow::Result<()> {
                 min_vram_bytes: vram_gb_to_bytes(min_vram_gb)?,
                 min_cuda,
                 whole_host,
+                replicas,
             };
             let outcome = client
                 .submit_and_optionally_wait(

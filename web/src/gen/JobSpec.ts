@@ -74,7 +74,12 @@ port: number,
 /**
  * Mount persistent per-user `/workspace` volume on the host.
  */
-persist_workspace: boolean, use_gpu: boolean, min_vram_bytes: number, min_cuda: string | null, whole_host: boolean, } | { "engine": "distributed", image: string, command: Array<string>, env: Array<EnvVar>, 
+persist_workspace: boolean, use_gpu: boolean, min_vram_bytes: number, min_cuda: string | null, whole_host: boolean, 
+/**
+ * Identical containers to run. Above 1 (vLLM or custom only), the coordinator
+ * spreads requests to `/swarms/{job_id}/` across the ready replicas.
+ */
+replicas?: number, } | { "engine": "distributed", image: string, command: Array<string>, env: Array<EnvVar>, 
 /**
  * Number of hosts (nodes) to reserve simultaneously (`WORLD_SIZE` / `NNODES`).
  */

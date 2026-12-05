@@ -2398,28 +2398,37 @@ const server = createServer(async (request, response) => {
         if (!Number.isInteger(spec.port) || spec.port < 1 || spec.port > 65535) {
           return text(response, 400, "port must be between 1 and 65535")
         }
-        const taskId = randomUUID()
+        const replicas = spec.replicas ?? 1
+        if (!Number.isInteger(replicas) || replicas < 1 || replicas > 64) {
+          return text(response, 400, "replicas must be between 1 and 64")
+        }
+        if (replicas > 1 && spec.runtime !== "vllm" && spec.runtime !== "custom") {
+          return text(response, 400, "replicas above 1 need a stateless vllm or custom session")
+        }
         const authToken = randomBytes(32).toString("hex")
-        pushTask(
-          0,
-          {
-            engine: "session",
-            runtime: spec.runtime,
-            image: spec.image,
-            command: spec.command ?? [],
-            env: spec.env ?? [],
-            port: spec.port,
-            persist_workspace: Boolean(spec.persist_workspace),
-            owner: me.login,
-            base_path: `/sessions/${taskId}`,
-            auth_token: authToken,
-            use_gpu: Boolean(spec.use_gpu),
-            whole_host: Boolean(spec.whole_host),
-          },
-          false,
-          1,
-          taskId,
-        )
+        for (let i = 0; i < replicas; i += 1) {
+          const taskId = randomUUID()
+          pushTask(
+            i,
+            {
+              engine: "session",
+              runtime: spec.runtime,
+              image: spec.image,
+              command: spec.command ?? [],
+              env: spec.env ?? [],
+              port: spec.port,
+              persist_workspace: Boolean(spec.persist_workspace),
+              owner: me.login,
+              base_path: `/sessions/${taskId}`,
+              auth_token: authToken,
+              use_gpu: Boolean(spec.use_gpu),
+              whole_host: Boolean(spec.whole_host),
+            },
+            false,
+            1,
+            taskId,
+          )
+        }
         break
       }
 

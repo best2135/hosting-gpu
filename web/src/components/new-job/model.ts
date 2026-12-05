@@ -8,6 +8,7 @@ import type { InputBlobCandidate, UploadProgress } from "../../lib/upload.ts"
 import {
   parseCudaVersion,
   parseShellArgs,
+  swarmable,
   type HostMatchQuery,
   type WorkloadEngine,
 } from "../../lib/workloads.ts"
@@ -59,6 +60,7 @@ export type SessionDraft = {
   command: string
   persistWorkspace: boolean
   useGpu: boolean
+  replicas: string
   env: EnvRow[]
   gpu: GpuConstraintsDraft
 }
@@ -291,6 +293,7 @@ export function engineError(engine: WorkloadEngine, drafts: Drafts): string | nu
       if (parseWholeNumber(draft.port, 1, 65535) === null) {
         return "Container port must be a whole number between 1 and 65535."
       }
+      if (sessionReplicas(draft) === null) return `Replicas must be 1–${MAX_SESSION_REPLICAS}.`
       return gpuError(draft.gpu, draft.env)
     }
     case "distributed": {
@@ -385,11 +388,17 @@ export function taskCountFor(engine: WorkloadEngine, drafts: Drafts): number | n
     case "unity":
       return parseWholeNumber(drafts.unity.tasks, 1, MAX_UNITY_TASKS)
     case "session":
-      return 1
+      return sessionReplicas(drafts.session)
   }
 }
 
 export const MAX_UNITY_TASKS = 256
+export const MAX_SESSION_REPLICAS = 64
+
+/** Replicas the session will run. Runtimes that can't swarm always run one. */
+export function sessionReplicas(draft: SessionDraft): number | null {
+  return swarmable(draft.runtime) ? parseWholeNumber(draft.replicas, 1, MAX_SESSION_REPLICAS) : 1
+}
 export const MAX_TASKS_PER_GPU = 8
 
 export function perGpuError(raw: string): string | null {
@@ -468,6 +477,7 @@ export function buildJobSpec(engine: WorkloadEngine, drafts: Drafts): JobSpec {
         min_vram_bytes: parseGpuConstraints(draft.gpu).minVramBytes,
         min_cuda: draft.gpu.minCuda.trim() || null,
         whole_host: draft.gpu.wholeHost,
+        replicas: sessionReplicas(draft) ?? 1,
       }
     }
     case "distributed": {
@@ -565,10 +575,12 @@ export function summaryRows(engine: WorkloadEngine, drafts: Drafts): Array<[labe
     case "session": {
       const draft = drafts.session
       const port = parseWholeNumber(draft.port, 1, 65535)
+      const replicas = sessionReplicas(draft) ?? 1
       return [
         ["Image", `${draft.image.trim() || "—"}:${port ?? "?"}`],
+        ...(replicas > 1 ? [["Swarm", `${replicas} replicas behind one URL`] as [string, string]] : []),
         ["/workspace", draft.persistWorkspace ? "Persistent" : "Ephemeral"],
-        ["Compute", compute(draft.useGpu, draft.gpu.wholeHost, "")],
+        ["Compute", compute(draft.useGpu, draft.gpu.wholeHost, replicas > 1 ? " / replica" : "")],
         ...gpuLine(draft.gpu),
       ]
     }

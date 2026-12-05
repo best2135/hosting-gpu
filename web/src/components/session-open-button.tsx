@@ -1,12 +1,11 @@
 import { ExternalLink, LoaderCircle } from "lucide-react"
 import { Button, buttonVariants } from "@/components/ui/button"
-import type { Task } from "@/gen/Task"
 
 /** "Open Session" once the proxy endpoint exists, a disabled "Starting container…" before that. */
-export function SessionOpenButton({ task, size = "default" }: { task: Task | undefined; size?: "default" | "sm" }) {
-  if (task?.endpoint_url) {
+export function SessionOpenButton({ url, size = "default" }: { url: string | null | undefined; size?: "default" | "sm" }) {
+  if (url) {
     return (
-      <a href={task.endpoint_url} target="_blank" rel="noopener noreferrer" className={buttonVariants({ variant: "brand", size })}>
+      <a href={url} target="_blank" rel="noopener noreferrer" className={buttonVariants({ variant: "brand", size })}>
         <ExternalLink data-icon="inline-start" />
         Open Session
       </a>

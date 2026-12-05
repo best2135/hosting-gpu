@@ -184,6 +184,21 @@ test("script, container, session, distributed specs carry GPU constraints and en
   assert.ok(summaryRows("distributed", d).some(([label, value]) => label === "Compute" && value === "All GPUs / node"))
 })
 
+test("vLLM and custom sessions run replicas behind a swarm, others run one", () => {
+  const swarm = drafts((d) => (d.session = { ...d.session, runtime: "vllm", replicas: "3" }))
+  const spec = buildJobSpec("session", swarm)
+  assert.equal(spec.engine === "session" && spec.replicas, 3)
+  assert.equal(taskCountFor("session", swarm), 3)
+  assert.ok(summaryRows("session", swarm).some(([label, value]) => label === "Swarm" && value === "3 replicas behind one URL"))
+  assert.equal(engineError("session", drafts((d) => (d.session = { ...d.session, runtime: "custom", replicas: "65" }))), "Replicas must be 1–64.")
+
+  const notebook = drafts((d) => (d.session = { ...d.session, runtime: "jupyter", replicas: "3" }))
+  const single = buildJobSpec("session", notebook)
+  assert.equal(single.engine === "session" && single.replicas, 1)
+  assert.equal(taskCountFor("session", notebook), 1)
+  assert.equal(engineError("session", drafts((d) => (d.session = { ...d.session, runtime: "jupyter", replicas: "x" }))), null)
+})
+
 test("GPU engine validation messages are preserved", () => {
   assert.equal(engineError("command", drafts((d) => (d.command.script = "  "))), "Enter a shell script to execute.")
   assert.equal(engineError("command", drafts((d) => (d.command.tasks = "1001"))), "Tasks must be a whole number between 1 and 1000.")

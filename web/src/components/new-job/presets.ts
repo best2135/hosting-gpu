@@ -358,6 +358,7 @@ export function sessionFromPreset(p: SessionPreset): SessionDraft {
     command: p.command,
     persistWorkspace: p.persistWorkspace,
     useGpu: p.useGpu,
+    replicas: "1",
     ...gpuFields(p),
   }
 }
