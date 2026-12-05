@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,16 +22,21 @@ class ScreenshotTest(private val dark: Boolean) {
     @get:Rule
     val compose = createComposeRule()
 
+    @Before
+    fun photos() = FakePhotos.install()
+
+    private val topBar get() = TopBarState(Fixtures.me, dark, onProfile = {}, onDark = {})
+
     private fun capture(name: String, tab: Tab?, screen: @Composable (PaddingValues) -> Unit) {
         compose.setContent {
-            FarmTheme(dark) { AppFrame(tab, onTab = {}, content = screen) }
+            FarmTheme(if (dark) ThemeMode.Dark else ThemeMode.Light) { AppFrame(tab, onTab = {}, content = screen) }
         }
         compose.onRoot().captureRoboImage("screenshots/${name}-${if (dark) "dark" else "light"}.png")
     }
 
     @Test
     fun hosts() = capture("hosts", Tab.Hosts) {
-        HostsContent(Fleet(Fixtures.hosts, Fixtures.jobs), null, false, {}, it, Fixtures.now) {}
+        HostsContent(Fleet(Fixtures.hosts, Fixtures.jobs), null, false, {}, it, Fixtures.now, topBar = topBar)
     }
 
     @Test
@@ -55,7 +61,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun jobs() = capture("jobs", Tab.Jobs) {
-        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now, onOpen = {})
+        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now, onOpen = {}, topBar = topBar)
     }
 
     @Test
@@ -72,13 +78,9 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun team() = capture("team", Tab.Team) {
-        val members = listOf(
-            Member("dhruv@github", "Dhruv", null, Fixtures.now - 3_600_000L * 24 * 30, Fixtures.now - 10_000L),
-            Member("maya@github", "Maya Chen", null, Fixtures.now - 3_600_000L * 24 * 20, Fixtures.now - 900_000L),
-        )
         TeamContent(
             view = TeamView(
-                members = members,
+                members = Fixtures.members,
                 hosts = Fixtures.hosts.map { it.host },
                 jobs = Fixtures.jobs,
                 me = "dhruv@github",
@@ -90,6 +92,7 @@ class ScreenshotTest(private val dark: Boolean) {
             onRefresh = {},
             contentPadding = it,
             now = Fixtures.now,
+            topBar = topBar,
         )
     }
 
@@ -111,12 +114,27 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun improve() = capture("improve", Tab.Improve) {
-        ImproveContent(Fixtures.improve, null, "maya@github", emptyList(), TextFieldState(), false, null, it) {}
+        ImproveContent(Fixtures.improve, null, "maya@github", Fixtures.members.associateBy { m -> m.login }, emptyList(), TextFieldState(), false, null, it, topBar) {}
     }
 
     @Test
     fun settings() = capture("settings", null) {
         SettingsScreen("http://omarchy.tailb93eae.ts.net:7420", it, onCancel = {}) {}
+    }
+
+    @Test
+    fun profile() = capture("profile", null) {
+        ProfileContent(
+            me = Fixtures.me,
+            link = CoordinatorLink.Connected,
+            coordinatorUrl = "http://omarchy.tailb93eae.ts.net:7420",
+            theme = if (dark) ThemeMode.Dark else ThemeMode.System,
+            onTheme = {},
+            contentPadding = it,
+            onBack = {},
+            onSettings = {},
+            onConnectors = {},
+        )
     }
 
     companion object {

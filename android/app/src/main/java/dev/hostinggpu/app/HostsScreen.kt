@@ -41,8 +41,7 @@ fun HostsScreen(
     contentPadding: PaddingValues,
     onOpenHost: (String) -> Unit,
     onOpenJob: (String) -> Unit,
-    onConnectors: () -> Unit,
-    onSettings: () -> Unit,
+    topBar: TopBarState,
 ) {
     val fleet = rememberPolled(api) {
         coroutineScope {
@@ -61,8 +60,7 @@ fun HostsScreen(
         coordinatorBaseUrl = api.baseUrl,
         onOpenHost = onOpenHost,
         onOpenJob = onOpenJob,
-        onConnectors = onConnectors,
-        onSettings = onSettings,
+        topBar = topBar,
     )
 }
 
@@ -78,8 +76,7 @@ fun HostsContent(
     coordinatorBaseUrl: String = "",
     onOpenHost: (String) -> Unit = {},
     onOpenJob: (String) -> Unit = {},
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit,
+    topBar: TopBarState,
 ) {
     PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         LazyColumn(
@@ -87,16 +84,7 @@ fun HostsContent(
             contentPadding = listPadding(contentPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    BrandMark()
-                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
-                }
-            }
+            item { TopBar(topBar) }
             if (error != null) item { ErrorNote("Couldn't reach the coordinator. $error") }
             if (fleet != null) {
                 item { FleetSummary(fleetStats(fleet.hosts, fleet.jobs)) }

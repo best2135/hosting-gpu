@@ -61,8 +61,7 @@ fun TeamScreen(
     api: Api,
     contentPadding: PaddingValues,
     onOpenHost: (String) -> Unit,
-    onConnectors: () -> Unit,
-    onSettings: () -> Unit,
+    topBar: TopBarState,
 ) {
     val view = rememberPolled(api, intervalMs = { 20_000 }) {
         coroutineScope {
@@ -84,8 +83,7 @@ fun TeamScreen(
         contentPadding = contentPadding,
         now = System.currentTimeMillis(),
         onOpenHost = onOpenHost,
-        onConnectors = onConnectors,
-        onSettings = onSettings,
+        topBar = topBar,
     )
 }
 
@@ -99,8 +97,7 @@ fun TeamContent(
     contentPadding: PaddingValues,
     now: Long,
     onOpenHost: (String) -> Unit = {},
-    onConnectors: () -> Unit = {},
-    onSettings: () -> Unit = {},
+    topBar: TopBarState,
 ) {
     var osTab by rememberSaveable { mutableStateOf("linux") }
     var showInvite by remember { mutableStateOf(false) }
@@ -112,11 +109,7 @@ fun TeamContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                TopBar(topBar) {
                     val inviteInteraction = remember { MutableInteractionSource() }
                     val invitePressed by inviteInteraction.collectIsPressedAsState()
                     LiquidGlassSurface(
@@ -136,7 +129,6 @@ fun TeamContent(
                             Text("Invite", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
                 }
             }
 
@@ -198,30 +190,12 @@ private fun MemberCard(
     onOpenHost: (String) -> Unit,
 ) {
     val activeNow = now - member.lastSeenMs < 2 * 60_000L
-    val initials = (member.displayName.ifBlank { member.login })
-        .split(' ', '@', '.')
-        .filter { it.isNotEmpty() }
-        .take(2)
-        .joinToString("") { it.take(1).uppercase() }
     val onlineHosts = hosts.count { it.status != HostStatus.Offline }
     val gpuCount = hosts.sumOf { it.spec.gpus.size }
 
     FarmCard(spacing = 14.dp) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box(
-                Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(if (isMe) farmColors.busy.copy(alpha = 0.14f) else farmColors.selected),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    initials,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isMe) farmColors.busyFg else MaterialTheme.colorScheme.onSurface,
-                )
-            }
+            Avatar(member.login, member.displayName, member.profilePicUrl, 42.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(

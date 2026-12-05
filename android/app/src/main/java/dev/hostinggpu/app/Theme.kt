@@ -183,8 +183,22 @@ val LocalFarmColors = staticCompositionLocalOf { LightFarm }
 val farmColors: FarmColors
     @Composable get() = LocalFarmColors.current
 
+/** The saved appearance. [System] follows the phone until the user picks [Light] or [Dark]. */
+enum class ThemeMode {
+    System,
+    Light,
+    Dark;
+
+    fun isDark(systemDark: Boolean): Boolean = when (this) {
+        System -> systemDark
+        Light -> false
+        Dark -> true
+    }
+}
+
 @Composable
-fun FarmTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+fun FarmTheme(mode: ThemeMode, content: @Composable () -> Unit) {
+    val dark = mode.isDark(isSystemInDarkTheme())
     val scheme: ColorScheme = if (dark) DarkScheme else LightScheme
     CompositionLocalProvider(LocalFarmColors provides if (dark) DarkFarm else LightFarm) {
         MaterialTheme(colorScheme = scheme, typography = FarmTypography, content = content)

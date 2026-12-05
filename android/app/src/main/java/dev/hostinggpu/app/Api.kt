@@ -4,6 +4,10 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -30,6 +34,12 @@ class ApiError(val status: Int, message: String) : IOException(message)
 private val http = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
+    .build()
+
+/** Loads Tailscale profile photos through the app's OkHttp client. */
+fun photoLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(context)
+    .components { add(OkHttpNetworkFetcherFactory(callFactory = { http })) }
+    .crossfade(true)
     .build()
 
 /** The coordinator answers a first Improve post only once `t3 thread start` returns, after up to 300 s. */
@@ -221,6 +231,7 @@ private suspend fun Call.awaitBytes(): ByteArray = suspendCancellableCoroutine {
 
 private val Context.settings by preferencesDataStore("settings")
 private val COORDINATOR_URL = stringPreferencesKey("coordinator_url")
+private val THEME_MODE = stringPreferencesKey("theme_mode")
 
 /** `url` is null until the user saves one. */
 data class SavedUrl(val url: String?)
@@ -230,6 +241,14 @@ class Settings(private val context: Context) {
 
     suspend fun setCoordinatorUrl(url: String) {
         context.settings.edit { it[COORDINATOR_URL] = url }
+    }
+
+    val themeMode: Flow<ThemeMode> = context.settings.data.map { prefs ->
+        ThemeMode.entries.firstOrNull { it.name == prefs[THEME_MODE] } ?: ThemeMode.System
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.settings.edit { it[THEME_MODE] = mode.name }
     }
 }
 
