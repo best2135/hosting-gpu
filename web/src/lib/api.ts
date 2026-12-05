@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from "react"
 import type { Engine } from "@/gen/Engine"
 import type { EngineInstall } from "@/gen/EngineInstall"
 import type { HostId } from "@/gen/HostId"
-import type { ImproveState } from "@/gen/ImproveState"
+import type { ChatMessage } from "@/gen/ChatMessage"
+import type { ChatState } from "@/gen/ChatState"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { JobId } from "@/gen/JobId"
 import type { TaskId } from "@/gen/TaskId"
@@ -85,19 +86,21 @@ async function failure(response: Response): Promise<HttpError> {
   return new HttpError(response, body || undefined)
 }
 
-export async function fetchImproveState(signal: AbortSignal): Promise<ImproveState> {
-  const response = await fetch("/api/improve", { signal })
+/** The latest chat messages, or only those after `after`. */
+export async function fetchChat(after: number | undefined, signal: AbortSignal): Promise<ChatState> {
+  const response = await fetch(after === undefined ? "/api/chat" : `/api/chat?after=${after}`, { signal })
   if (!response.ok) throw await failure(response)
   return response.json()
 }
 
-export async function sendImproveMessage(message: string): Promise<void> {
-  const response = await fetch("/api/improve", {
+export async function sendChatMessage(text: string): Promise<ChatMessage> {
+  const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ text }),
   })
   if (!response.ok) throw await failure(response)
+  return response.json()
 }
 
 /** Resolves once the host's agent has checked and saved the path. */
