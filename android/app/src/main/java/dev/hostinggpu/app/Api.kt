@@ -77,7 +77,12 @@ class Api(rawBaseUrl: String) {
             query.forEach { (k, v) -> addQueryParameter(k, v) }
         }.build()
         val request = Request.Builder().url(url).method(method, body).build()
-        return client.newCall(request).awaitString()
+        val text = client.newCall(request).awaitString()
+        // An older coordinator answers routes it doesn't know with the web app's index.html.
+        if (text.startsWith("<!doctype html", ignoreCase = true)) {
+            throw ApiError(404, "The coordinator doesn't have this yet. Ask its owner to update and restart it.")
+        }
+        return text
     }
 
     private suspend inline fun <reified T> get(vararg path: String, query: Map<String, String> = emptyMap()): T {

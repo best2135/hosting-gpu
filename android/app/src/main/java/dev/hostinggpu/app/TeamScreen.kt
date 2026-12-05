@@ -110,6 +110,7 @@ fun TeamContent(
         ) {
             item {
                 TopBar(topBar) {
+                    Text("Team", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, maxLines = 1)
                     val inviteInteraction = remember { MutableInteractionSource() }
                     val invitePressed by inviteInteraction.collectIsPressedAsState()
                     LiquidGlassSurface(
@@ -200,6 +201,7 @@ private fun MemberCard(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         member.displayName.ifBlank { member.login },
+                        Modifier.weight(1f, fill = false),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -212,7 +214,7 @@ private fun MemberCard(
                                 .background(farmColors.busy.copy(alpha = 0.14f))
                                 .padding(horizontal = 7.dp, vertical = 2.dp),
                         ) {
-                            Text("You", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = farmColors.busyFg)
+                            Text("You", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = farmColors.busyFg, maxLines = 1, softWrap = false)
                         }
                     }
                 }

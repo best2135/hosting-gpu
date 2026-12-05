@@ -25,7 +25,7 @@ object Fixtures {
 
     /** Maya has no Tailscale photo, so she shows her initials. */
     val members = listOf(
-        Member("dhruv@github", "Dhruv K", photo("dhruv"), now - 3_600_000L * 24 * 30, now - 10_000L),
+        Member("dhruv@github", "Dhruv Kathiravan", photo("dhruv"), now - 3_600_000L * 24 * 30, now - 10_000L),
         Member("maya@github", "Maya Chen", null, now - 3_600_000L * 24 * 20, now - 900_000L),
         Member("alex@github", "Alex Rivera", photo("alex"), now - 3_600_000L * 24 * 10, now - 7_200_000L),
     )
