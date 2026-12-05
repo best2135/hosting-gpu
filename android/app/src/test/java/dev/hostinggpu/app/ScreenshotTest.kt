@@ -66,6 +66,11 @@ class ScreenshotTest(private val dark: Boolean) {
     }
 
     @Test
+    fun newJob() = capture("new-job", null) {
+        NewJobContent(Fixtures.hosts.map { h -> h.host }, it, onBack = {}, submit = { _, _ -> "" }, onSubmitted = {})
+    }
+
+    @Test
     fun team() = capture("team", Tab.Team) {
         val members = listOf(
             Member("dhruv@github", "Dhruv", null, Fixtures.now - 3_600_000L * 24 * 30, Fixtures.now - 10_000L),

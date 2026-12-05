@@ -2,7 +2,6 @@ package dev.hostinggpu.app
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +29,7 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -209,7 +210,7 @@ fun ImproveContent(
     Box(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 10.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -236,7 +237,7 @@ fun ImproveContent(
                     top = 16.dp,
                     bottom = composerBottom + with(density) { composerHeight.toDp() } + 12.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 if (error != null) item { ErrorNote("Couldn't load the thread. $error") }
                 when {
@@ -276,16 +277,17 @@ fun ImproveContent(
 
 @Composable
 private fun Composer(draft: TextFieldState, sending: Boolean, onSend: () -> Unit) {
-    val shape = RoundedCornerShape(24.dp)
+    val shape = RoundedCornerShape(26.dp)
     val label = "Suggest a fix or improvement"
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
+            .heightIn(min = 52.dp)
+            .shadow(6.dp, shape, ambientColor = Color(0x1F000000), spotColor = Color(0x1F000000))
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .border(1.dp, MaterialTheme.colorScheme.outline, shape)
-            .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            .border(1.dp, farmColors.border, shape)
+            .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -309,6 +311,10 @@ private fun Composer(draft: TextFieldState, sending: Boolean, onSend: () -> Unit
             Modifier.size(40.dp),
             enabled = !sending && draft.text.isNotBlank(),
             shape = CircleShape,
+            colors = IconButtonDefaults.filledIconButtonColors(
+                disabledContainerColor = farmColors.selected,
+                disabledContentColor = farmColors.mutedForeground,
+            ),
         ) {
             Icon(painterResource(R.drawable.ic_arrow_up), "Send", Modifier.size(18.dp))
         }
@@ -339,21 +345,22 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
             Text(
                 text,
                 Modifier
-                    .fillMaxWidth(0.8f)
+                    .fillMaxWidth(0.82f)
                     .wrapContentWidth(Alignment.End)
-                    .clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
-                    .background(farmColors.selected)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                    .background(MaterialTheme.colorScheme.primary)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                color = MaterialTheme.colorScheme.onPrimary,
                 style = body,
             )
-            Muted(if (pending) "You · Pending" else "You")
+            Muted(if (pending) "You · Pending" else "You", Modifier.padding(end = 4.dp))
         }
         return
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(
             Modifier
-                .size(24.dp)
+                .size(28.dp)
                 .clip(if (user) CircleShape else RoundedCornerShape(7.dp))
                 .background(if (user) farmColors.selected else MaterialTheme.colorScheme.surfaceContainerHigh)
                 .border(1.dp, if (user) Color.Transparent else farmColors.border, if (user) CircleShape else RoundedCornerShape(7.dp)),
@@ -367,7 +374,7 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(sender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(sender, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 message.createdAt?.let { ts ->
                     val short = ts.substringAfter('T', "").take(5)
                     if (short.isNotEmpty()) Muted(short)
@@ -379,10 +386,10 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
                     Modifier
                         .fillMaxWidth(0.92f)
                         .wrapContentWidth(Alignment.Start)
-                        .clip(RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainer)
-                        .border(1.dp, farmColors.border, RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .clip(RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .border(1.dp, farmColors.border, RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     style = body,
                 )
             } else {
@@ -395,19 +402,7 @@ private fun MessageRow(message: ImproveMessage, me: String?, pending: Boolean) {
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         prLinks.forEach { (number, url) ->
-                            Row(
-                                Modifier
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(farmColors.accent.copy(alpha = 0.14f))
-                                    .border(1.dp, farmColors.accent.copy(alpha = 0.28f), RoundedCornerShape(9.dp))
-                                    .clickable { openExternalUrl(context, url) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Num("PR #$number", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
-                                Icon(painterResource(R.drawable.ic_external), null, Modifier.size(12.dp), tint = farmColors.accent)
-                            }
+                            SmallAction("PR #$number", { openExternalUrl(context, url) }, icon = R.drawable.ic_external, tint = farmColors.busyFg)
                         }
                     }
                 }

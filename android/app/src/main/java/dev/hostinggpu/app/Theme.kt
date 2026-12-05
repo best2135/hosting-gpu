@@ -45,8 +45,8 @@ data class FarmColors(
 )
 
 private val LightFarm = FarmColors(
-    border = Color(0xFFDFE1E5),
-    muted = Color(0xFFF1F2F5),
+    border = Color(0xFFE3E5E9),
+    muted = Color(0xFFF3F4F6),
     mutedForeground = Color(0xFF67696C),
     idle = Color(0xFF00AD65),
     idleFg = Color(0xFF006D48),
@@ -91,9 +91,10 @@ private val LightScheme = lightColorScheme(
     onSecondary = Color(0xFFFAFAFA),
     secondaryContainer = Color(0xFFEEF0F3),
     onSecondaryContainer = Color(0xFF17181B),
-    background = Color(0xFFF9FAFB),
+    // A grouped-list canvas a step below white, so white cards read as raised without heavy borders.
+    background = Color(0xFFF3F4F6),
     onBackground = Color(0xFF0E0F12),
-    surface = Color(0xFFF9FAFB),
+    surface = Color(0xFFF3F4F6),
     onSurface = Color(0xFF0E0F12),
     surfaceVariant = Color(0xFFF1F2F5),
     onSurfaceVariant = Color(0xFF67696C),
@@ -135,7 +136,7 @@ private val DarkScheme = darkColorScheme(
 )
 
 // Bundled from the rsms/inter and JetBrains/JetBrainsMono releases under the OFL, licenses in assets/licenses/.
-private val Inter = FontFamily(
+val Inter = FontFamily(
     Font(R.font.inter_regular, FontWeight.Normal),
     Font(R.font.inter_medium, FontWeight.Medium),
     Font(R.font.inter_semibold, FontWeight.SemiBold),
@@ -171,8 +172,11 @@ private val FarmTypography = Typography().run {
     )
 }
 
-/** Numbers line up and keep their width as they change. */
-val Mono = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum")
+/** Code, paths, URLs and logs, without ligatures so `://` and `->` read as typed. */
+val Mono = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum, calt 0, liga 0")
+
+/** Metrics in Inter's tabular figures: they line up and keep their width as they change, without monospace gaps. */
+val Tabular = TextStyle(fontFamily = Inter, fontFeatureSettings = "tnum")
 
 val LocalFarmColors = staticCompositionLocalOf { LightFarm }
 
