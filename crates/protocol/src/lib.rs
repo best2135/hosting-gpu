@@ -351,6 +351,7 @@ pub enum BrowserEvent {
         #[serde(default)]
         active_tasks: Vec<Task>,
         #[serde(default)]
+        #[ts(as = "Option<Vec<Service>>", optional)]
         services: Vec<Service>,
     },
     HostUpserted {

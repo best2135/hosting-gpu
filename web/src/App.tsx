@@ -12,6 +12,11 @@ const HostDetailPage = lazy(() => import("@/components/host-detail-page").then((
 const JobsPage = lazy(() => import("@/components/jobs-page").then((m) => ({ default: m.JobsPage })))
 const NewJobPage = lazy(() => import("@/components/new-job/new-job-page").then((m) => ({ default: m.NewJobPage })))
 const JobDetailPage = lazy(() => import("@/components/job-detail/job-detail-page").then((m) => ({ default: m.JobDetailPage })))
+const ServicesPage = lazy(() => import("@/components/services/services-page").then((m) => ({ default: m.ServicesPage })))
+const ServiceDetailPage = lazy(() =>
+  import("@/components/services/service-detail-page").then((m) => ({ default: m.ServiceDetailPage })),
+)
+const ServiceFormPage = lazy(() => import("@/components/services/service-form-page").then((m) => ({ default: m.ServiceFormPage })))
 const ConnectorsPage = lazy(() => import("@/components/connectors-page").then((m) => ({ default: m.ConnectorsPage })))
 const TeamPage = lazy(() => import("@/components/team/team-page").then((m) => ({ default: m.TeamPage })))
 const ChatPage = lazy(() => import("@/components/chat-page").then((m) => ({ default: m.ChatPage })))
@@ -34,6 +39,10 @@ export function App() {
                   <Route path="/jobs" element={<JobsPage />} />
                   <Route path="/jobs/new" element={<NewJobPage />} />
                   <Route path="/jobs/:id" element={<JobDetailPage />} />
+                  <Route path="/services" element={<ServicesPage />} />
+                  <Route path="/services/new" element={<ServiceFormPage />} />
+                  <Route path="/services/:id" element={<ServiceDetailPage />} />
+                  <Route path="/services/:id/edit" element={<ServiceFormPage />} />
                   <Route path="/connectors" element={<ConnectorsPage />} />
                   <Route path="/team" element={<TeamPage />} />
                   <Route path="/chat" element={<ChatPage />} />

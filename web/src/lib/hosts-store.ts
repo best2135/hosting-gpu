@@ -5,6 +5,7 @@ import type { JobDetail } from "@/gen/JobDetail"
 import type { TaskId } from "@/gen/TaskId"
 import type { Telemetry } from "@/gen/Telemetry"
 import { initialJobsState, jobsReducer, type JobsState } from "./jobs-store.ts"
+import { servicesReducer, type ServicesMap } from "./services.ts"
 
 export const RING_SIZE = 120
 /** A sample this much older than the latest means the agent's clock went back, not a late delivery. */
@@ -29,6 +30,8 @@ export type DashboardState = {
   /** Null until the first snapshot arrives. */
   hosts: ReadonlyMap<HostId, HostEntry> | null
   jobs: JobsState
+  /** Null until the first snapshot arrives. */
+  services: ServicesMap | null
   connection: Connection
 }
 
@@ -43,6 +46,7 @@ export type DashboardAction =
 export const initialDashboardState: DashboardState = {
   hosts: null,
   jobs: initialJobsState,
+  services: null,
   connection: { state: "connecting" },
 }
 
@@ -113,7 +117,10 @@ export function dashboardReducer(state: DashboardState, action: DashboardAction)
     case "event": {
       const hosts = applyEvent(state.hosts, action.event, action.receivedAt)
       const jobs = jobsReducer(state.jobs, { type: "event", event: action.event })
-      return hosts === state.hosts && jobs === state.jobs ? state : { ...state, hosts, jobs }
+      const services = servicesReducer(state.services, action.event)
+      return hosts === state.hosts && jobs === state.jobs && services === state.services
+        ? state
+        : { ...state, hosts, jobs, services }
     }
     case "connection":
       return { ...state, connection: action.connection }
