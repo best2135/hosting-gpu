@@ -152,8 +152,8 @@ half4 main(float2 fragCoord) {
     refracted = clamp(mix(half3(luma), refracted, half(1.20)), half3(0.0), half3(1.0));
 
     // Sheer, crystal-clear glass body tint (no foggy haze).
-    half3 glassTint = mix(half3(0.98, 0.99, 1.0), half3(0.07, 0.08, 0.10), half(darkMode));
-    half tintAlpha = mix(half(0.32), half(0.22), half(darkMode));
+    half3 glassTint = mix(half3(0.99, 0.995, 1.0), half3(0.07, 0.08, 0.10), half(darkMode));
+    half tintAlpha = mix(half(0.40), half(0.24), half(darkMode));
     half3 col = mix(refracted, glassTint, tintAlpha);
 
     // Razor-sharp 45° opposing diagonal Fresnel specular rim (top-left + bottom-right).
@@ -180,12 +180,16 @@ fun rememberLiquidBackdropState(): LiquidBackdropState {
     return remember(layer) { LiquidBackdropState(layer) }
 }
 
-/** Records the wrapped screen content into [backdrop] every frame so floating glass pills can refract it live. */
-fun Modifier.liquidBackdropSource(backdrop: LiquidBackdropState): Modifier =
+/**
+ * Records the wrapped screen content into [backdrop] every frame so floating glass pills can refract it live.
+ * The layer starts from [background], so glass over empty space samples the page color rather than transparent black.
+ */
+fun Modifier.liquidBackdropSource(backdrop: LiquidBackdropState, background: Color): Modifier =
     this
         .onGloballyPositioned { backdrop.rootOrigin = it.boundsInRoot().topLeft }
         .drawWithContent {
             backdrop.layer.record {
+                drawRect(background)
                 this@drawWithContent.drawContent()
             }
             drawLayer(backdrop.layer)
@@ -269,7 +273,7 @@ fun LiquidGlassSurface(
         null
     }
 
-    val shadowColor = if (dark) Color(0x99000000) else Color(0x260F172A)
+    val shadowColor = if (dark) Color(0x99000000) else Color(0x1A0F172A)
     // Opposing 45° diagonal specular glass edge: crisp top-left + subtle bottom-right bounce.
     val rimBrush = if (dark) {
         Brush.linearGradient(
@@ -279,11 +283,12 @@ fun LiquidGlassSurface(
             1.0f to Color(0x36FFFFFF),
         )
     } else {
+        // A faint cool edge keeps white glass defined on a white page without reading as a grey outline.
         Brush.linearGradient(
             0.0f to Color(0xFFFFFFFF),
-            0.35f to Color(0x1E000000),
-            0.70f to Color(0x10000000),
-            1.0f to Color(0xCCFFFFFF),
+            0.35f to Color(0x140F172A),
+            0.70f to Color(0x0D0F172A),
+            1.0f to Color(0xE6FFFFFF),
         )
     }
 
@@ -294,7 +299,7 @@ fun LiquidGlassSurface(
                 pixelSize = coords.size
             }
             .shadow(
-                elevation = if (elevated) 14.dp else 4.dp,
+                elevation = if (elevated) (if (dark) 14.dp else 10.dp) else 3.dp,
                 shape = shape,
                 ambientColor = shadowColor,
                 spotColor = shadowColor,
@@ -319,9 +324,9 @@ fun LiquidGlassSurface(
             )
         } else {
             val fallbackFill = if (dark) {
-                Color(0xD615171C)
+                Color(0xE0141519)
             } else {
-                Color(0xEBFAFBFE)
+                Color(0xF2FFFFFF)
             }
             Box(Modifier.matchParentSize().background(fallbackFill))
         }
@@ -450,18 +455,18 @@ fun LiquidNavBar(
                 )
 
                 // Clean, whisper-thin active glass capsule matching Apple / Dribbble Liquid Glass.
-                val lensFill = if (dark) Color(0x1FFFFFFF) else Color(0xB8E6ECF5)
+                val lensFill = if (dark) Color(0x1CFFFFFF) else Color(0x0F0E1015)
                 val lensRim = if (dark) {
                     Brush.linearGradient(
-                        0.0f to Color(0x47FFFFFF),
-                        0.45f to Color(0x10FFFFFF),
-                        1.0f to Color(0x2BFFFFFF),
+                        0.0f to Color(0x40FFFFFF),
+                        0.45f to Color(0x0DFFFFFF),
+                        1.0f to Color(0x26FFFFFF),
                     )
                 } else {
                     Brush.linearGradient(
-                        0.0f to Color(0xFFFFFFFF),
-                        0.50f to Color(0x14000000),
-                        1.0f to Color(0xCCFFFFFF),
+                        0.0f to Color(0xB3FFFFFF),
+                        0.50f to Color(0x0A0E1015),
+                        1.0f to Color(0x99FFFFFF),
                     )
                 }
 
@@ -488,7 +493,7 @@ fun LiquidNavBar(
                             targetValue = if (active) {
                                 if (dark) Color.White else Color(0xFF0E1015)
                             } else {
-                                if (dark) Color(0x99FFFFFF) else Color(0xFF6B7079)
+                                if (dark) Color(0xA6FFFFFF) else Color(0xFF5E636B)
                             },
                             animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                             label = "tabColor",
@@ -512,14 +517,14 @@ fun LiquidNavBar(
                                     indication = null,
                                     role = Role.Tab,
                                 ) { onTab(entry) },
-                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Icon(
                                 painterResource(entry.icon),
                                 contentDescription = null,
                                 modifier = Modifier
-                                    .size(18.dp)
+                                    .size(20.dp)
                                     .graphicsLayer {
                                         scaleX = iconScale
                                         scaleY = iconScale
@@ -529,8 +534,9 @@ fun LiquidNavBar(
                             Text(
                                 entry.label,
                                 color = color,
-                                fontSize = 10.sp,
+                                fontSize = 10.5.sp,
                                 lineHeight = 12.sp,
+                                letterSpacing = 0.01.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                             )
@@ -562,7 +568,7 @@ fun LiquidNavBar(
                 Icon(
                     painterResource(R.drawable.ic_plus),
                     contentDescription = "New job",
-                    modifier = Modifier.size(22.dp),
+                    modifier = Modifier.size(24.dp),
                     tint = if (dark) Color.White else Color(0xFF0E1015),
                 )
             }
@@ -581,13 +587,13 @@ fun TopGlassActions(
     modifier: Modifier = Modifier,
 ) {
     LiquidGlassSurface(
-        modifier = modifier.height(38.dp),
+        modifier = modifier.height(40.dp),
         shape = CircleShape,
         backdrop = null,
         elevated = false,
     ) {
         Row(
-            Modifier.fillMaxHeight().padding(horizontal = 4.dp),
+            Modifier.fillMaxHeight().padding(horizontal = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -603,7 +609,7 @@ private fun GlassActionIcon(icon: Int, description: String, onClick: () -> Unit)
     val pressed by interaction.collectIsPressedAsState()
     Box(
         Modifier
-            .size(32.dp)
+            .size(34.dp)
             .springPress(pressed, pressedScale = 0.85f)
             .clip(CircleShape)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
@@ -612,8 +618,8 @@ private fun GlassActionIcon(icon: Int, description: String, onClick: () -> Unit)
         Icon(
             painterResource(icon),
             contentDescription = description,
-            modifier = Modifier.size(17.dp),
-            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
         )
     }
 }

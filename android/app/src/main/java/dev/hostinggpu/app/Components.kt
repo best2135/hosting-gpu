@@ -4,9 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,7 +27,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +53,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
@@ -126,13 +137,13 @@ fun <T> rememberPolled(key: Any?, intervalMs: (T?) -> Long = { 3_000 }, fetch: s
     return polled
 }
 
-val CardShape = RoundedCornerShape(14.dp)
+val CardShape = RoundedCornerShape(18.dp)
 
 @Composable
 fun FarmCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
-    padding: PaddingValues = PaddingValues(14.dp),
+    padding: PaddingValues = PaddingValues(16.dp),
     spacing: Dp = 12.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -179,7 +190,7 @@ fun Muted(text: String, modifier: Modifier = Modifier, maxLines: Int = 1, textAl
     )
 }
 
-/** A number in tabular monospace. */
+/** A number in Inter's tabular figures. */
 @Composable
 fun Num(
     text: String,
@@ -196,13 +207,19 @@ fun Num(
         fontSize = fontSize,
         fontWeight = fontWeight,
         textAlign = textAlign,
-        style = Mono,
+        style = Tabular,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
 }
 
-/** The one header row of a screen: a 24sp title, with [leading] before it and [actions] at the end. */
+/** A URL, path, filename or command in monospace. */
+@Composable
+fun Code(text: String, modifier: Modifier = Modifier, fontSize: TextUnit = 12.sp, color: Color = Color.Unspecified) {
+    Text(text, modifier, color = color, fontSize = fontSize, style = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+/** The one header row of a screen: a 26sp title, with [leading] before it and [actions] at the end. */
 @Composable
 fun TitleRow(
     title: String,
@@ -219,9 +236,9 @@ fun TitleRow(
         Text(
             title,
             Modifier.weight(1f).semantics { heading() },
-            fontSize = 24.sp,
+            fontSize = 26.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.02).em,
+            letterSpacing = (-0.025).em,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -229,21 +246,196 @@ fun TitleRow(
     }
 }
 
-/** A small uppercase label above a group, with an optional count at the end. */
+/** A small uppercase label above a group, with an optional count or [action] at the end. */
 @Composable
-fun SectionLabel(text: String, trailing: String? = null) {
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+fun SectionLabel(text: String, trailing: String? = null, action: (@Composable () -> Unit)? = null) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(start = 4.dp, top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             text.uppercase(),
             Modifier.weight(1f).semantics { heading() },
             color = farmColors.mutedForeground,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.06.em,
+            letterSpacing = 0.07.em,
             maxLines = 1,
         )
-        if (trailing != null) Num(trailing, color = farmColors.mutedForeground)
+        if (trailing != null) Num(trailing, Modifier.padding(end = 4.dp), color = farmColors.mutedForeground)
+        action?.invoke()
     }
+}
+
+/**
+ * One selectable chip, used for every filter, engine, runtime, OS and host choice. The selected chip fills with the
+ * ink color, so the choice reads at a glance in both themes.
+ */
+@Composable
+fun ChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    role: Role = Role.Tab,
+    count: String? = null,
+    dot: Color? = null,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val bg by animateColorAsState(if (selected) scheme.primary else scheme.surfaceContainerHigh, spring(), label = "chipBg")
+    val fg by animateColorAsState(if (selected) scheme.onPrimary else scheme.onSurface, spring(), label = "chipFg")
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    Row(
+        modifier
+            .springPress(pressed, pressedScale = 0.95f)
+            .height(34.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .border(1.dp, if (selected) Color.Transparent else farmColors.border, CircleShape)
+            .selectable(selected, interactionSource = interaction, indication = null, role = role, onClick = onClick)
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (dot != null) StatusDot(dot, 6.dp)
+        Text(label, color = fg, fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
+        if (count != null) Num(count, fontSize = 13.sp, color = fg.copy(alpha = 0.6f))
+    }
+}
+
+/** A compact capsule button for secondary actions beside a label or inside a card. */
+@Composable
+fun SmallAction(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: Int? = null,
+    tint: Color? = null,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val fg = tint ?: MaterialTheme.colorScheme.onSurface
+    Row(
+        modifier
+            .springPress(pressed, pressedScale = 0.93f)
+            .height(30.dp)
+            .clip(CircleShape)
+            .background(tint?.copy(alpha = 0.14f) ?: farmColors.selected)
+            .clickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (icon != null) Icon(painterResource(icon), null, Modifier.size(13.dp), tint = fg)
+        Text(label, color = fg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/** The app mark at the top left of the Hosts tab and first-run setup. */
+@Composable
+fun BrandMark() {
+    val shape = RoundedCornerShape(11.dp)
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(1.dp, farmColors.border, shape),
+        contentAlignment = Alignment.Center,
+    ) { Image(painterResource(R.drawable.ic_logo), "hosting-gpu", Modifier.size(23.dp)) }
+}
+
+/**
+ * A text field on a soft well that rings in the accent while focused and in red when [isError]. [code] sets it in
+ * monospace for images, commands and paths; otherwise numbers use tabular figures.
+ */
+@Composable
+fun FarmTextField(
+    state: TextFieldState,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    code: Boolean = false,
+    multiline: Boolean = false,
+    isError: Boolean = false,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    onKeyboardAction: KeyboardActionHandler? = null,
+    fontSize: TextUnit = 13.sp,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(12.dp)
+    val ring by animateColorAsState(
+        when {
+            isError -> farmColors.failed
+            focused -> farmColors.accent
+            else -> farmColors.border
+        },
+        spring(),
+        label = "fieldRing",
+    )
+    val style = (if (code) Mono else Tabular).copy(
+        fontSize = fontSize,
+        lineHeight = fontSize * 1.4f,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+    Box(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = if (multiline) 96.dp else 44.dp)
+            .clip(shape)
+            .background(farmColors.muted)
+            .border(if (focused) 1.5.dp else 1.dp, ring, shape)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        contentAlignment = if (multiline) Alignment.TopStart else Alignment.CenterStart,
+    ) {
+        BasicTextField(
+            state = state,
+            modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+            lineLimits = if (multiline) TextFieldLineLimits.MultiLine(3, 8) else TextFieldLineLimits.SingleLine,
+            textStyle = style,
+            cursorBrush = SolidColor(farmColors.accent),
+            keyboardOptions = keyboardOptions,
+            onKeyboardAction = onKeyboardAction,
+            decorator = { inner ->
+                if (state.text.isEmpty() && placeholder.isNotEmpty()) {
+                    Text(placeholder, style = style, color = farmColors.mutedForeground.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                inner()
+            },
+        )
+    }
+}
+
+/** A field with a small label above it. */
+@Composable
+fun LabeledField(label: String, modifier: Modifier = Modifier, field: @Composable () -> Unit) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, color = farmColors.mutedForeground, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        field()
+    }
+}
+
+/** Material's alert dialog on the app's raised surface, with larger corners and the app's type. */
+@Composable
+fun FarmDialog(
+    onDismiss: () -> Unit,
+    title: String,
+    confirm: @Composable () -> Unit,
+    dismiss: (@Composable () -> Unit)? = null,
+    body: @Composable () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = confirm,
+        dismissButton = dismiss,
+        title = { Text(title, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.01).em) },
+        text = body,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+    )
 }
 
 /** A status as a word plus the dot and text colors that go with it. */
@@ -296,8 +488,8 @@ fun Pill(tone: Tone, shape: Shape = CircleShape, height: Dp = 28.dp) {
         Modifier
             .height(height)
             .clip(shape)
-            .background(tone.dot.copy(alpha = 0.14f))
-            .padding(horizontal = if (shape == CircleShape) 10.dp else 8.dp),
+            .background(tone.dot.copy(alpha = 0.13f))
+            .padding(horizontal = if (shape == CircleShape) 11.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -309,10 +501,10 @@ fun Pill(tone: Tone, shape: Shape = CircleShape, height: Dp = 28.dp) {
 @Composable
 fun EngineBadge(engine: String) {
     Box(
-        Modifier.height(24.dp).clip(RoundedCornerShape(6.dp)).background(farmColors.track).padding(horizontal = 8.dp),
+        Modifier.height(24.dp).clip(RoundedCornerShape(7.dp)).background(farmColors.selected).padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(engineLabel(engine), fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        Text(engineLabel(engine), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
@@ -340,15 +532,15 @@ fun Bar(fraction: Float, color: Color, modifier: Modifier = Modifier, height: Dp
     }
 }
 
-/** Compact rounded back badge matching the app's header mark. */
+/** A round back button sized to match the top glass capsule. */
 @Composable
 fun BackBadge(onBack: () -> Unit, description: String = "Back") {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val shape = RoundedCornerShape(8.dp)
+    val shape = CircleShape
     Box(
         Modifier
-            .size(32.dp)
+            .size(38.dp)
             .springPress(pressed, pressedScale = 0.88f)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
@@ -356,7 +548,7 @@ fun BackBadge(onBack: () -> Unit, description: String = "Back") {
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onBack),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(painterResource(R.drawable.ic_arrow_left), description, Modifier.size(18.dp))
+        Icon(painterResource(R.drawable.ic_arrow_left), description, Modifier.size(19.dp))
     }
 }
 
@@ -376,14 +568,14 @@ fun CopyPill(value: String, label: String = "Copy") {
     Row(
         Modifier
             .springPress(pressed, pressedScale = 0.92f)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(CircleShape)
             .background(if (copied) farmColors.idle.copy(alpha = 0.16f) else farmColors.selected)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText(label, value))
                 copied = true
             }
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -443,9 +635,9 @@ fun ErrorNote(message: String, modifier: Modifier = Modifier) {
         message,
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(farmColors.failed.copy(alpha = 0.10f))
-            .padding(12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         color = farmColors.failed,
         style = MaterialTheme.typography.bodySmall,
     )

@@ -1,7 +1,6 @@
 package dev.hostinggpu.app
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,9 +13,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -29,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -121,7 +119,11 @@ fun ConnectorsContent(
         ) {
             item {
                 TitleRow("Connectors", leading = { BackBadge(onBack) })
-                Muted("Submitters for Blender, Unity, UE5, AI agents (MCP), and the Android APK.", maxLines = 2)
+                Muted(
+                    "Submitters for Blender, Unity, UE5, AI agents (MCP), and the Android APK.",
+                    Modifier.padding(start = 2.dp, top = 4.dp),
+                    maxLines = 2,
+                )
             }
             if (error != null) item { ErrorNote(error) }
             if (view == null) {
@@ -131,7 +133,7 @@ fun ConnectorsContent(
 
             item {
                 FarmCard(spacing = 8.dp) {
-                    CopyRow("Coordinator URL (paste into any connector)", view.coordinatorUrl)
+                    CopyRow("Coordinator URL, for any connector", view.coordinatorUrl)
                 }
             }
 
@@ -140,10 +142,10 @@ fun ConnectorsContent(
             item {
                 val apk = view.androidBuild
                 val apkUrl = "${view.coordinatorUrl}/download/android/hosting-gpu.apk"
-                FarmCard(spacing = 10.dp) {
+                FarmCard(spacing = 14.dp) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Android APK", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Android APK", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                             if (apk != null) {
                                 val date = if (apk.modifiedAt > 0) {
                                     " · ${DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(apk.modifiedAt))}"
@@ -154,22 +156,11 @@ fun ConnectorsContent(
                             }
                         }
                         if (apk != null) {
-                            Row(
-                                Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(farmColors.accent.copy(alpha = 0.16f))
-                                    .clickable(role = Role.Button) { openExternalUrl(context, apkUrl) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(painterResource(R.drawable.ic_download), null, Modifier.size(13.dp), tint = farmColors.accent)
-                                Text("APK", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
-                            }
+                            SmallAction("Download", { openExternalUrl(context, apkUrl) }, icon = R.drawable.ic_download, tint = farmColors.busyFg)
                         }
                     }
                     if (apk != null) {
-                        CopyRow("Share APK link with friends", apkUrl)
+                        CopyRow("Share the APK link", apkUrl)
                     }
                 }
             }
@@ -182,23 +173,13 @@ fun ConnectorsContent(
                 } else {
                     "curl -fsSL ${view.coordinatorUrl}/install-mcp.sh | sh"
                 }
-                FarmCard(spacing = 10.dp) {
-                    Muted("Installs hosting-gpu CLI & registers MCP with Claude Code, Codex, and Antigravity.", maxLines = 2)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("linux" to "Linux", "macos" to "macOS", "windows" to "Windows").forEach { (id, label) ->
-                            val on = mcpOs == id
-                            Box(
-                                Modifier
-                                    .clip(CircleShape)
-                                    .background(if (on) farmColors.selected else farmColors.muted)
-                                    .border(1.dp, if (on) farmColors.accent else farmColors.border, CircleShape)
-                                    .clickable { mcpOs = id }
-                                    .padding(horizontal = 11.dp, vertical = 5.dp),
-                            ) {
-                                Text(label, fontSize = 11.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium)
-                            }
-                        }
-                    }
+                FarmCard(spacing = 14.dp) {
+                    Text(
+                        "Installs the hosting-gpu CLI and registers MCP with Claude Code, Codex, and Antigravity.",
+                        color = farmColors.mutedForeground,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    OsChips(mcpOs) { mcpOs = it }
                     CopyRow("One-line install", cmd)
                 }
             }
@@ -212,19 +193,22 @@ fun ConnectorsContent(
                         Modifier
                             .fillMaxWidth()
                             .clickable { openExternalUrl(context, dlUrl) }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(conn.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                Muted("· ${conn.compat}")
-                            }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(conn.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(conn.compat, color = farmColors.busyFg, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             Muted(conn.summary, maxLines = 2)
-                            Num(conn.filename, fontSize = 11.sp, color = farmColors.mutedForeground)
+                            Code(conn.filename, Modifier.padding(top = 2.dp), fontSize = 11.sp, color = farmColors.mutedForeground)
                         }
-                        Icon(painterResource(R.drawable.ic_download), "Download ${conn.filename}", Modifier.size(16.dp), tint = farmColors.mutedForeground)
+                        Box(
+                            Modifier.size(34.dp).clip(CircleShape).background(farmColors.selected),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(painterResource(R.drawable.ic_download), "Download ${conn.filename}", Modifier.size(16.dp))
+                        }
                     }
                 }
             }

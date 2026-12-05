@@ -2,7 +2,6 @@ package dev.hostinggpu.app
 
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,16 +22,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -53,11 +50,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -154,30 +151,7 @@ fun JobsContent(
 private fun FilterChips(jobs: List<Job>, selected: JobFilter, onSelect: (JobFilter) -> Unit) {
     Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         JobFilter.entries.forEach { entry ->
-            val on = entry == selected
-            // The chip draws 32dp tall inside a 44dp touch target.
-            Box(
-                Modifier.height(44.dp).selectable(on, role = Role.Tab, indication = null, interactionSource = null) {
-                    onSelect(entry)
-                },
-                contentAlignment = Alignment.Center,
-            ) {
-                val shape = RoundedCornerShape(10.dp)
-                Row(
-                    Modifier
-                        .height(32.dp)
-                        .clip(shape)
-                        .background(if (on) farmColors.selected else Color.Transparent)
-                        .border(1.dp, if (on) Color.Transparent else farmColors.border, shape)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val color = if (on) MaterialTheme.colorScheme.onSurface else farmColors.mutedForeground
-                    Text(entry.label, color = color, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Num("${jobs.count(entry.matches)}", fontSize = 13.sp, color = farmColors.mutedForeground)
-                }
-            }
+            ChoiceChip(entry.label, entry == selected, { onSelect(entry) }, count = "${jobs.count(entry.matches)}")
         }
     }
 }
@@ -192,8 +166,8 @@ private fun ActiveJobRow(job: Job, now: Long, onClick: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .clickable(onClickLabel = "Open job", onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -204,9 +178,9 @@ private fun ActiveJobRow(job: Job, now: Long, onClick: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Num(progress.shortLabel)
+            Num(progress.shortLabel, fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
-        Bar(progress.pct / 100f, jobProgressColor(job.status))
+        Bar(progress.pct / 100f, jobProgressColor(job.status), height = 5.dp)
         val queued = if (job.status == JobStatus.Queued) "Queued · " else ""
         Muted(queued + jobMeta(job, now))
     }
@@ -217,20 +191,20 @@ private fun FinishedJobRow(job: Job, now: Long, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = 60.dp)
             .clickable(onClickLabel = "Open job", onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         val tone = jobTone(job.status)
         StatusDot(tone.dot)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(job.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(job.name, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val status = if (job.status == JobStatus.Succeeded) "" else "${tone.label} · "
             Muted(status + jobMeta(job, now) + (job.error?.let { " · $it" } ?: ""))
         }
-        Num(jobProgress(job).shortLabel, color = farmColors.mutedForeground)
+        Num(jobProgress(job).shortLabel, fontSize = 13.sp, color = farmColors.mutedForeground)
     }
 }
 
@@ -358,34 +332,18 @@ fun JobDetailContent(
             }
             if (artifacts.isNotEmpty()) {
                 item {
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            "OUTPUTS (${artifacts.size})",
-                            color = farmColors.mutedForeground,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (coordinatorBaseUrl.isNotEmpty()) {
-                            Row(
-                                Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(farmColors.selected)
-                                    .clickable(role = Role.Button) {
-                                        openExternalUrl(context, "$coordinatorBaseUrl/api/jobs/${job.id}/outputs.zip")
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(painterResource(R.drawable.ic_download), null, Modifier.size(13.dp))
-                                Text("Download zip", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    SectionLabel(
+                        "Outputs · ${artifacts.size}",
+                        action = if (coordinatorBaseUrl.isNotEmpty()) {
+                            {
+                                SmallAction("Download zip", {
+                                    openExternalUrl(context, "$coordinatorBaseUrl/api/jobs/${job.id}/outputs.zip")
+                                }, icon = R.drawable.ic_download)
                             }
-                        }
-                    }
+                        } else {
+                            null
+                        },
+                    )
                 }
                 val images = artifacts.filter { isImageArtifact(it.relPath) }.take(8)
                 if (images.isNotEmpty() && fetchArtifactPreview != null) {
@@ -408,12 +366,12 @@ fun JobDetailContent(
                                 .clickable(enabled = coordinatorBaseUrl.isNotEmpty()) {
                                     openExternalUrl(context, "$coordinatorBaseUrl/api/blobs/${art.hash}?name=${art.relPath}")
                                 }
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(art.relPath, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Code(art.relPath, fontSize = 13.sp)
                                 val meta = listOfNotNull(
                                     art.frame?.let { "Frame $it" },
                                     formatBytes(art.sizeBytes),
@@ -430,15 +388,18 @@ fun JobDetailContent(
         }
     }
     if (confirming) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text("Cancel this job?") },
-            text = { Text("Running tasks stop and queued tasks never start.") },
-            confirmButton = {
-                TextButton({ confirming = false; onCancel() }) { Text("Cancel job", color = farmColors.failed) }
+        FarmDialog(
+            onDismiss = { confirming = false },
+            title = "Cancel this job?",
+            confirm = {
+                TextButton({ confirming = false; onCancel() }) {
+                    Text("Cancel job", color = farmColors.failed, fontWeight = FontWeight.SemiBold)
+                }
             },
-            dismissButton = { TextButton({ confirming = false }) { Text("Keep running") } },
-        )
+            dismiss = { TextButton({ confirming = false }) { Text("Keep running") } },
+        ) {
+            Text("Running tasks stop and queued tasks never start.", color = farmColors.mutedForeground, fontSize = 14.sp)
+        }
     }
 }
 
@@ -461,10 +422,10 @@ private fun SessionDetailPanel(
     val swarm = swarmPath(job)
     val openPath = if (swarm != null) (if (ready) swarm else null) else primaryTask?.endpointUrl
 
-    FarmCard(spacing = 10.dp) {
+    FarmCard(spacing = 12.dp) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(sessionRuntimeLabel(job.spec.runtime), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(sessionRuntimeLabel(job.spec.runtime), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 val meta = listOfNotNull(
                     job.spec.image?.let { img -> job.spec.port?.let { "$img:$it" } ?: img },
                     if (swarm != null) "$readyCount/${tasks.size} replicas ready" else null,
@@ -475,8 +436,9 @@ private fun SessionDetailPanel(
             if (active && openPath != null && baseUrl.isNotEmpty()) {
                 Button(
                     onClick = { openExternalUrl(context, "$baseUrl$openPath") },
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.height(38.dp),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = farmColors.accent,
                         contentColor = Color.Black,
@@ -507,14 +469,14 @@ private fun SessionDetailPanel(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(farmColors.muted)
-                    .border(1.dp, farmColors.border, RoundedCornerShape(10.dp))
-                    .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    .border(1.dp, farmColors.border, RoundedCornerShape(12.dp))
+                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Num(fullUrl, Modifier.weight(1f), fontSize = 11.sp)
+                Code(fullUrl, Modifier.weight(1f), fontSize = 11.sp)
                 CopyPill(fullUrl)
             }
         }
@@ -524,9 +486,9 @@ private fun SessionDetailPanel(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(farmColors.paused.copy(alpha = 0.14f))
-                    .padding(10.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 Text(
                     "Host owner is reclaiming this GPU (${secs}s left). Save your work.",
@@ -557,10 +519,10 @@ private fun ArtifactThumbnail(
     }
     Box(
         Modifier
-            .size(112.dp, 76.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .size(120.dp, 80.dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(farmColors.muted)
-            .border(1.dp, farmColors.border, RoundedCornerShape(10.dp))
+            .border(1.dp, farmColors.border, RoundedCornerShape(12.dp))
             .clickable(enabled = baseUrl.isNotEmpty()) {
                 openExternalUrl(context, "$baseUrl/api/blobs/${artifact.hash}?inline=1&name=${artifact.relPath}")
             },
@@ -578,29 +540,43 @@ private fun ArtifactThumbnail(
 @Composable
 private fun JobSummary(job: Job, tasks: List<Task>, now: Long, cancelling: Boolean, onCancel: () -> Unit) {
     val progress = jobProgress(job, tasks)
-    FarmCard {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FarmCard(spacing = 14.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             EngineBadge(job.spec.engine)
-            Pill(jobTone(job.status), RoundedCornerShape(6.dp), height = 24.dp)
+            Pill(jobTone(job.status), RoundedCornerShape(7.dp), height = 24.dp)
             Muted("${job.submitter} · ${formatAgo(job.createdAt, now)}", Modifier.weight(1f), textAlign = TextAlign.End)
         }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Num("${progress.pct}%", Modifier.weight(1f), fontSize = 28.sp, fontWeight = FontWeight.Medium)
-                Num(progress.label, Modifier.padding(bottom = 4.dp), fontSize = 13.sp, color = farmColors.mutedForeground)
+                Text(
+                    "${progress.pct}%",
+                    Modifier.weight(1f),
+                    fontSize = 40.sp,
+                    lineHeight = 44.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.035).em,
+                    style = Tabular,
+                    maxLines = 1,
+                )
+                Num(progress.label, Modifier.padding(bottom = 6.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = farmColors.mutedForeground)
             }
             Bar(progress.pct / 100f, jobProgressColor(job.status), height = 6.dp)
         }
         job.error?.let { ErrorNote(it) }
         if (job.status.active) {
-            OutlinedButton(
+            Button(
                 onCancel,
-                Modifier.fillMaxWidth().height(44.dp),
+                Modifier.fillMaxWidth().height(46.dp),
                 enabled = !cancelling,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = farmColors.failed),
-                border = BorderStroke(1.dp, farmColors.failed.copy(alpha = if (cancelling) 0.2f else 0.35f)),
-            ) { Text(if (cancelling) "Cancelling…" else "Cancel job") }
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = farmColors.failed.copy(alpha = 0.12f),
+                    contentColor = farmColors.failed,
+                    disabledContainerColor = farmColors.failed.copy(alpha = 0.06f),
+                    disabledContentColor = farmColors.failed.copy(alpha = 0.5f),
+                ),
+                elevation = null,
+            ) { Text(if (cancelling) "Cancelling…" else "Cancel job", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
         }
     }
 }
@@ -635,26 +611,26 @@ private fun TaskRow(
         Modifier
             .fillMaxWidth()
             .clickable(enabled = fetchTaskLog != null, onClick = onToggleLog)
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 16.dp),
     ) {
         Row(
-            Modifier.heightIn(min = 52.dp).padding(vertical = 6.dp),
+            Modifier.heightIn(min = 58.dp).padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Num("#${task.index + 1}", Modifier.width(28.dp), color = farmColors.mutedForeground)
-            Column(Modifier.weight(1f)) {
+            Num("${task.index + 1}", Modifier.width(18.dp), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = farmColors.mutedForeground)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     task.host?.let { hostnames[it] ?: it.take(8) } ?: "Unassigned",
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Muted(meta)
             }
-            Bar(taskProgressPct(task) / 100f, taskProgressColor(task.status), Modifier.width(56.dp))
-            Num(taskProgressText(task), Modifier.widthIn(min = 42.dp), color = countColor, textAlign = TextAlign.End)
+            Bar(taskProgressPct(task) / 100f, taskProgressColor(task.status), Modifier.width(48.dp), height = 5.dp)
+            Num(taskProgressText(task), Modifier.widthIn(min = 42.dp), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = countColor, textAlign = TextAlign.End)
             if (fetchTaskLog != null) {
                 Icon(
                     painterResource(R.drawable.ic_terminal),
@@ -665,7 +641,7 @@ private fun TaskRow(
             }
         }
         task.error?.let {
-            Text(it, Modifier.padding(start = 38.dp, bottom = 10.dp), color = farmColors.failed,
+            Text(it, Modifier.padding(start = 28.dp, bottom = 10.dp), color = farmColors.failed,
                 style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
         }
         AnimatedVisibility(visible = expanded && fetchTaskLog != null) {
@@ -686,11 +662,11 @@ private fun TaskLogPanel(task: Task, fetchTaskLog: suspend (String) -> String) {
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(bottom = 12.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF0A0B0E))
-            .border(1.dp, farmColors.border, RoundedCornerShape(10.dp))
-            .padding(10.dp),
+            .padding(bottom = 14.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF0B0C10))
+            .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(12.dp))
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {

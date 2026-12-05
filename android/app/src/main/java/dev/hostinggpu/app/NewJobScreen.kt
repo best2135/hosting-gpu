@@ -5,15 +5,10 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,13 +18,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -48,14 +41,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.IOException
@@ -65,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -80,7 +71,10 @@ enum class NewJobEngine(val wire: String, val label: String) {
     Unreal("unreal", "UE5"),
 }
 
-private data class PickedFile(val uri: Uri, val name: String, val sizeBytes: Long)
+data class PickedFile(val uri: Uri, val name: String, val sizeBytes: Long)
+
+/** A job the form built: its `spec` for `POST /api/jobs`, plus the files to upload and list as its inputs. */
+data class JobDraft(val name: String, val spec: JsonObject, val files: List<PickedFile>, val targetHosts: List<String>)
 
 private data class JobPreset(
     val label: String,
@@ -196,7 +190,65 @@ fun NewJobScreen(
     onSubmitted: (String) -> Unit,
 ) {
     val hostsPolled = rememberPolled(api, intervalMs = { 15_000 }) { api.hosts() }
-    val hosts = hostsPolled.data.orEmpty().map { it.host }
+    val context = LocalContext.current
+    NewJobContent(
+        hosts = hostsPolled.data.orEmpty().map { it.host },
+        contentPadding = contentPadding,
+        onBack = onBack,
+        submit = { draft, status -> submitDraft(api, context, draft, status) },
+        onSubmitted = onSubmitted,
+    )
+}
+
+/** Uploads the draft's files the coordinator lacks, by SHA-256, then creates the job and returns its id. */
+private suspend fun submitDraft(api: Api, context: Context, draft: JobDraft, status: (String) -> Unit): String {
+    val inputs = mutableListOf<InputFile>()
+    if (draft.files.isNotEmpty()) {
+        status("Hashing ${draft.files.size} file(s)…")
+        val hashed = withContext(Dispatchers.IO) {
+            draft.files.map { f ->
+                val bytes = context.contentResolver.openInputStream(f.uri)?.use { it.readBytes() }
+                    ?: throw IOException("Couldn't read ${f.name}")
+                Triple(f.name, sha256Hex(bytes), bytes)
+            }
+        }
+        val missing = api.missingBlobs(hashed.map { it.second }).toSet()
+        hashed.forEachIndexed { idx, (name, hash, bytes) ->
+            if (hash in missing) {
+                status("Uploading $name (${idx + 1}/${hashed.size})…")
+                api.uploadBlob(hash, bytes)
+            }
+            inputs.add(InputFile(name, hash, bytes.size.toLong()))
+        }
+    }
+
+    status("Submitting job…")
+    val payload = buildJsonObject {
+        put("name", draft.name)
+        put("spec", draft.spec)
+        put("inputs", buildJsonArray {
+            inputs.forEach { input ->
+                add(buildJsonObject {
+                    put("rel_path", input.relPath)
+                    put("hash", input.hash)
+                    put("size_bytes", input.sizeBytes)
+                })
+            }
+        })
+        put("target_hosts", JsonArray(draft.targetHosts.map { JsonPrimitive(it) }))
+    }.toString()
+    return api.createJob(payload).id
+}
+
+/** The New Job form. [submit] sends a draft, reporting progress through its callback, and returns the job id. */
+@Composable
+fun NewJobContent(
+    hosts: List<Host>,
+    contentPadding: PaddingValues,
+    onBack: () -> Unit,
+    submit: suspend (JobDraft, (String) -> Unit) -> String,
+    onSubmitted: (String) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -264,7 +316,7 @@ fun NewJobScreen(
         error = null
     }
 
-    fun submit() {
+    fun send() {
         val jobName = nameState.text.toString().trim()
         if (jobName.isEmpty()) {
             error = "Enter a job name."
@@ -277,29 +329,6 @@ fun NewJobScreen(
         error = null
         scope.launch {
             try {
-                // Upload any selected input files with SHA-256 deduplication.
-                val inputs = mutableListOf<InputFile>()
-                if (pickedFiles.isNotEmpty()) {
-                    submitStatus = "Hashing ${pickedFiles.size} file(s)…"
-                    val hashed = withContext(Dispatchers.IO) {
-                        pickedFiles.map { f ->
-                            val bytes = context.contentResolver.openInputStream(f.uri)?.use { it.readBytes() }
-                                ?: throw IOException("Couldn't read ${f.name}")
-                            val hash = sha256Hex(bytes)
-                            Triple(f.name, hash, bytes)
-                        }
-                    }
-                    val missing = api.missingBlobs(hashed.map { it.second }).toSet()
-                    hashed.forEachIndexed { idx, (name, hash, bytes) ->
-                        if (hash in missing) {
-                            submitStatus = "Uploading $name (${idx + 1}/${hashed.size})…"
-                            api.uploadBlob(hash, bytes)
-                        }
-                        inputs.add(InputFile(name, hash, bytes.size.toLong()))
-                    }
-                }
-
-                submitStatus = "Submitting job…"
                 val cmdArgs = splitShellWords(commandState.text.toString())
                 val specJson = when (engine) {
                     NewJobEngine.Session -> buildJsonObject {
@@ -391,23 +420,8 @@ fun NewJobScreen(
                     }
                 }
 
-                val payload = buildJsonObject {
-                    put("name", jobName)
-                    put("spec", specJson)
-                    put("inputs", buildJsonArray {
-                        inputs.forEach { input ->
-                            add(buildJsonObject {
-                                put("rel_path", input.relPath)
-                                put("hash", input.hash)
-                                put("size_bytes", input.sizeBytes)
-                            })
-                        }
-                    })
-                    put("target_hosts", JsonArray(selectedHosts.map { JsonPrimitive(it) }))
-                }.toString()
-
-                val created = api.createJob(payload)
-                onSubmitted(created.id)
+                val draft = JobDraft(jobName, specJson, pickedFiles.toList(), selectedHosts.toList())
+                onSubmitted(submit(draft) { submitStatus = it })
             } catch (e: IOException) {
                 error = e.message ?: e.toString()
             } finally {
@@ -435,44 +449,29 @@ fun NewJobScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         TitleRow("New job", leading = { BackBadge(onBack, "Close") })
-        Muted("Dispatch compute, interactive sessions, or renders across your farm.", maxLines = 2)
 
         if (error != null) ErrorNote(error!!)
 
-        // Workload selector strip
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+        // Every workload stays visible, wrapping instead of scrolling off the edge.
+        SectionLabel("Workload")
+        FlowRow(
+            Modifier.fillMaxWidth().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             NewJobEngine.entries.forEach { entry ->
-                val selected = entry == engine
-                val bg by animateColorAsState(if (selected) farmColors.selected else farmColors.muted, spring(), label = "engBg")
-                Box(
-                    Modifier
-                        .clip(CircleShape)
-                        .background(bg)
-                        .border(1.dp, if (selected) farmColors.accent else farmColors.border, CircleShape)
-                        .selectable(selected, role = Role.Tab) {
-                            engineName = entry.name
-                            when (entry) {
-                                NewJobEngine.Session -> applyPreset(MOBILE_SESSION_PRESETS[0])
-                                NewJobEngine.Command -> applyPreset(MOBILE_SCRIPT_PRESETS[0])
-                                NewJobEngine.Container -> applyPreset(MOBILE_CONTAINER_PRESETS[0])
-                                NewJobEngine.Distributed -> applyPreset(MOBILE_CLUSTER_PRESETS[0])
-                                NewJobEngine.Blender -> nameState.setTextAndPlaceCursorAtEnd("Blender Render")
-                                NewJobEngine.Unity -> nameState.setTextAndPlaceCursorAtEnd("Unity Build")
-                                NewJobEngine.Unreal -> nameState.setTextAndPlaceCursorAtEnd("UE5 MRQ Render")
-                            }
-                        }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        entry.label,
-                        fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) MaterialTheme.colorScheme.onSurface else farmColors.mutedForeground,
-                    )
-                }
+                ChoiceChip(entry.label, entry == engine, {
+                    engineName = entry.name
+                    when (entry) {
+                        NewJobEngine.Session -> applyPreset(MOBILE_SESSION_PRESETS[0])
+                        NewJobEngine.Command -> applyPreset(MOBILE_SCRIPT_PRESETS[0])
+                        NewJobEngine.Container -> applyPreset(MOBILE_CONTAINER_PRESETS[0])
+                        NewJobEngine.Distributed -> applyPreset(MOBILE_CLUSTER_PRESETS[0])
+                        NewJobEngine.Blender -> nameState.setTextAndPlaceCursorAtEnd("Blender Render")
+                        NewJobEngine.Unity -> nameState.setTextAndPlaceCursorAtEnd("Unity Build")
+                        NewJobEngine.Unreal -> nameState.setTextAndPlaceCursorAtEnd("UE5 MRQ Render")
+                    }
+                })
             }
         }
 
@@ -487,123 +486,107 @@ fun NewJobScreen(
         if (presets.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Muted("Presets", Modifier.padding(start = 4.dp, end = 4.dp))
                 presets.forEach { preset ->
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(farmColors.accent.copy(alpha = 0.12f))
-                            .border(1.dp, farmColors.accent.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
-                            .clickable(role = Role.Button) { applyPreset(preset) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text(preset.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
-                    }
+                    SmallAction(preset.label, { applyPreset(preset) }, tint = farmColors.busyFg)
                 }
             }
         }
 
         SectionLabel("Configuration")
-        FarmCard(spacing = 12.dp) {
-            MonoInput("Job name", nameState, placeholder = "My GPU job")
+        FarmCard(spacing = 14.dp) {
+            FormInput("Job name", nameState, placeholder = "My GPU job", code = false)
 
             when (engine) {
                 NewJobEngine.Session -> {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("jupyter" to "Jupyter", "comfy_ui" to "ComfyUI", "vllm" to "vLLM", "custom" to "Custom").forEach { (id, lbl) ->
-                            val on = sessionRuntime == id
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (on) farmColors.selected else farmColors.muted)
-                                    .border(1.dp, if (on) farmColors.accent else farmColors.border, RoundedCornerShape(8.dp))
-                                    .clickable { sessionRuntime = id }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    LabeledField("Runtime") {
+                        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("jupyter" to "Jupyter", "comfy_ui" to "ComfyUI", "vllm" to "vLLM", "custom" to "Custom").forEach { (id, lbl) ->
+                                ChoiceChip(lbl, sessionRuntime == id, { sessionRuntime = id }, role = Role.RadioButton)
                             }
                         }
                     }
-                    MonoInput("Docker image", imageState, placeholder = "vllm/vllm-openai:latest")
+                    FormInput("Docker image", imageState, placeholder = "vllm/vllm-openai:latest")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Port", portState, Modifier.weight(1f), numeric = true)
+                        FormInput("Port", portState, Modifier.weight(1f), numeric = true)
                         if (sessionRuntime == "vllm" || sessionRuntime == "custom") {
-                            MonoInput("Swarm replicas", replicasState, Modifier.weight(1f), numeric = true)
+                            FormInput("Swarm replicas", replicasState, Modifier.weight(1f), numeric = true)
                         }
                     }
-                    MonoInput("Command / args (optional)", commandState, placeholder = "--model ...")
+                    FormInput("Command / args (optional)", commandState, placeholder = "--model ...")
                     ToggleRow("Persist /workspace", persistWorkspace) { persistWorkspace = it }
                     ToggleRow("Request GPU", useGpu) { useGpu = it }
                     if (useGpu) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            MonoInput("Min VRAM (GiB)", minVramState, Modifier.weight(1f), numeric = true)
+                            FormInput("Min VRAM (GiB)", minVramState, Modifier.weight(1f), numeric = true)
                         }
                         ToggleRow("Whole host (all GPUs)", wholeHost) { wholeHost = it }
                     }
                 }
                 NewJobEngine.Command -> {
-                    MonoInput("Shell script", scriptState, multiline = true, placeholder = "nvidia-smi")
+                    FormInput("Shell script", scriptState, multiline = true, placeholder = "nvidia-smi")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Tasks", tasksState, Modifier.weight(1f), numeric = true)
-                        MonoInput("Min VRAM (GiB)", minVramState, Modifier.weight(1f), numeric = true)
+                        FormInput("Tasks", tasksState, Modifier.weight(1f), numeric = true)
+                        FormInput("Min VRAM (GiB)", minVramState, Modifier.weight(1f), numeric = true)
                     }
                     ToggleRow("Whole host (all GPUs)", wholeHost) { wholeHost = it }
                 }
                 NewJobEngine.Container -> {
-                    MonoInput("Docker image", imageState, placeholder = "pytorch/pytorch:latest")
-                    MonoInput("Command", commandState, placeholder = "python3 train.py")
+                    FormInput("Docker image", imageState, placeholder = "pytorch/pytorch:latest")
+                    FormInput("Command", commandState, placeholder = "python3 train.py")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Tasks", tasksState, Modifier.weight(1f), numeric = true)
-                        MonoInput("Min VRAM (GiB)", minVramState, Modifier.weight(1f), numeric = true)
+                        FormInput("Tasks", tasksState, Modifier.weight(1f), numeric = true)
+                        FormInput("Min VRAM (GiB)", minVramState, Modifier.weight(1f), numeric = true)
                     }
                     ToggleRow("Request GPU", useGpu) { useGpu = it }
                     if (useGpu) ToggleRow("Whole host (all GPUs)", wholeHost) { wholeHost = it }
                 }
                 NewJobEngine.Distributed -> {
-                    MonoInput("Docker image", imageState, placeholder = "pytorch/pytorch:latest")
-                    MonoInput("Command", commandState, placeholder = "torchrun ...")
+                    FormInput("Docker image", imageState, placeholder = "pytorch/pytorch:latest")
+                    FormInput("Command", commandState, placeholder = "torchrun ...")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Nodes", nodesState, Modifier.weight(1f), numeric = true)
-                        MonoInput("Master port", masterPortState, Modifier.weight(1f), numeric = true)
+                        FormInput("Nodes", nodesState, Modifier.weight(1f), numeric = true)
+                        FormInput("Master port", masterPortState, Modifier.weight(1f), numeric = true)
                     }
-                    MonoInput("Min VRAM (GiB)", minVramState, numeric = true)
+                    FormInput("Min VRAM (GiB)", minVramState, numeric = true)
                     ToggleRow("Request GPU", useGpu) { useGpu = it }
                     ToggleRow("Whole host per rank", wholeHost) { wholeHost = it }
                 }
                 NewJobEngine.Blender -> {
-                    MonoInput(".blend filename (pick below)", blendFileState, placeholder = "scene.blend")
+                    FormInput(".blend filename (pick below)", blendFileState, placeholder = "scene.blend")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Frames", framesState, Modifier.weight(1f), placeholder = "1-100")
-                        MonoInput("Chunk size", chunkState, Modifier.weight(1f), numeric = true)
+                        FormInput("Frames", framesState, Modifier.weight(1f), placeholder = "1-100")
+                        FormInput("Chunk size", chunkState, Modifier.weight(1f), numeric = true)
                     }
                     ToggleRow("Encode output.mp4", encodeVideo) { encodeVideo = it }
                 }
                 NewJobEngine.Unity -> {
-                    MonoInput("Execute method", unityMethodState, placeholder = "BuildScript.PerformBuild")
+                    FormInput("Execute method", unityMethodState, placeholder = "BuildScript.PerformBuild")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Build target", unityTargetState, Modifier.weight(1f), placeholder = "StandaloneLinux64")
-                        MonoInput("Tasks", tasksState, Modifier.weight(1f), numeric = true)
+                        FormInput("Build target", unityTargetState, Modifier.weight(1f), placeholder = "StandaloneLinux64")
+                        FormInput("Tasks", tasksState, Modifier.weight(1f), numeric = true)
                     }
                     ToggleRow("Disable GPU (-nographics)", unityNoGraphics) { unityNoGraphics = it }
                 }
                 NewJobEngine.Unreal -> {
-                    MonoInput(".uproject path", ueProjectState, placeholder = "MyGame.uproject")
-                    MonoInput("Map", ueMapState)
-                    MonoInput("Sequence", ueSeqState)
-                    MonoInput("MRQ Config", ueConfigState)
+                    FormInput(".uproject path", ueProjectState, placeholder = "MyGame.uproject")
+                    FormInput("Map", ueMapState)
+                    FormInput("Sequence", ueSeqState)
+                    FormInput("MRQ Config", ueConfigState)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MonoInput("Frames", framesState, Modifier.weight(1f), placeholder = "1-120")
-                        MonoInput("Chunk size", chunkState, Modifier.weight(1f), numeric = true)
+                        FormInput("Frames", framesState, Modifier.weight(1f), placeholder = "1-120")
+                        FormInput("Chunk size", chunkState, Modifier.weight(1f), numeric = true)
                     }
                     ToggleRow("Encode output.mp4", encodeVideo) { encodeVideo = it }
                 }
             }
         }
 
-        // Input files upload card
-        SectionLabel("Input files", if (pickedFiles.isEmpty()) "optional" else "${pickedFiles.size}")
-        FarmCard(spacing = 8.dp) {
+        SectionLabel("Input files", if (pickedFiles.isEmpty()) "Optional" else "${pickedFiles.size}")
+        FarmCard(spacing = 12.dp) {
             if (pickedFiles.isEmpty()) {
                 Muted("Attach scripts, .blend scenes, or datasets to stage on the worker.", maxLines = 2)
             } else {
@@ -611,81 +594,49 @@ fun NewJobScreen(
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(file.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Code(file.name, fontSize = 13.sp)
                             Muted(formatBytes(file.sizeBytes))
                         }
-                        Text(
-                            "Remove",
-                            modifier = Modifier.clickable { pickedFiles.remove(file) }.padding(6.dp),
-                            color = farmColors.failed,
-                            fontSize = 12.sp,
-                        )
+                        SmallAction("Remove", { pickedFiles.remove(file) }, tint = farmColors.failed)
                     }
                 }
             }
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(farmColors.selected)
-                    .clickable(role = Role.Button) { picker.launch(arrayOf("*/*")) }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Text("+ Pick files from phone", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
+            SmallAction("Add files", { picker.launch(arrayOf("*/*")) }, icon = R.drawable.ic_plus)
         }
 
-        // Target hosts & eligibility
         SectionLabel("Target hosts", "${eligibleHosts.size} eligible")
-        FarmCard(spacing = 8.dp) {
+        FarmCard(spacing = 10.dp) {
             if (hosts.isEmpty()) {
                 Muted("No hosts online right now.")
             } else {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                FlowRow(
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val anySelected = selectedHosts.isEmpty()
-                    Box(
-                        Modifier
-                            .clip(CircleShape)
-                            .background(if (anySelected) farmColors.selected else farmColors.muted)
-                            .border(1.dp, if (anySelected) farmColors.accent else farmColors.border, CircleShape)
-                            .clickable { selectedHosts.clear() }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("Any eligible", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
+                    ChoiceChip("Any eligible", selectedHosts.isEmpty(), { selectedHosts.clear() }, role = Role.Checkbox)
                     hosts.forEach { host ->
                         val picked = host.id in selectedHosts
-                        val matches = host in eligibleHosts
-                        Box(
-                            Modifier
-                                .clip(CircleShape)
-                                .background(if (picked) farmColors.selected else farmColors.muted)
-                                .border(1.dp, if (picked) farmColors.accent else farmColors.border, CircleShape)
-                                .clickable {
-                                    if (picked) selectedHosts.remove(host.id) else selectedHosts.add(host.id)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                StatusDot(if (matches) farmColors.idle else farmColors.offline, 5.dp)
-                                Text(host.spec.hostname, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
+                        ChoiceChip(
+                            host.spec.hostname,
+                            picked,
+                            { if (picked) selectedHosts.remove(host.id) else selectedHosts.add(host.id) },
+                            role = Role.Checkbox,
+                            dot = if (host in eligibleHosts) farmColors.idle else farmColors.offline,
+                        )
                     }
                 }
             }
         }
 
         Button(
-            onClick = ::submit,
+            onClick = ::send,
             enabled = !submitting,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(52.dp),
+            shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -693,63 +644,58 @@ fun NewJobScreen(
         ) {
             Text(
                 submitStatus ?: "Submit ${engine.label.lowercase()} job",
-                fontSize = 14.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
             )
         }
     }
 }
 
+/** A labeled form field. Numbers use tabular figures; everything else but the job name is code, in monospace. */
 @Composable
-private fun MonoInput(
+private fun FormInput(
     label: String,
-    state: androidx.compose.foundation.text.input.TextFieldState,
+    state: TextFieldState,
     modifier: Modifier = Modifier,
     placeholder: String = "",
     multiline: Boolean = false,
     numeric: Boolean = false,
+    code: Boolean = !numeric,
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(label, color = farmColors.mutedForeground, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-        val shape = RoundedCornerShape(10.dp)
-        val style = Mono.copy(fontSize = 12.sp, lineHeight = 17.sp, color = MaterialTheme.colorScheme.onSurface)
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(min = if (multiline) 92.dp else 42.dp)
-                .clip(shape)
-                .background(farmColors.muted)
-                .border(1.dp, MaterialTheme.colorScheme.outline, shape)
-                .padding(horizontal = 11.dp, vertical = 10.dp),
-            contentAlignment = if (multiline) Alignment.TopStart else Alignment.CenterStart,
-        ) {
-            BasicTextField(
-                state = state,
-                modifier = Modifier.fillMaxWidth(),
-                lineLimits = if (multiline) TextFieldLineLimits.MultiLine(3, 8) else TextFieldLineLimits.SingleLine,
-                textStyle = style,
-                cursorBrush = SolidColor(farmColors.accent),
-                keyboardOptions = KeyboardOptions(keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text),
-                decorator = { inner ->
-                    if (state.text.isEmpty() && placeholder.isNotEmpty()) {
-                        Text(placeholder, style = style, color = farmColors.mutedForeground.copy(alpha = 0.65f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    inner()
-                },
-            )
-        }
+    LabeledField(label, modifier) {
+        FarmTextField(
+            state,
+            placeholder = placeholder,
+            code = code,
+            multiline = multiline,
+            keyboardOptions = KeyboardOptions(keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text),
+            fontSize = if (code) 12.5.sp else 14.sp,
+        )
     }
 }
 
+/** A switch row in the iOS manner: label at the start, a green track when on. */
 @Composable
 private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().heightIn(min = 40.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Text(label, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = farmColors.idle,
+                checkedBorderColor = Color.Transparent,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = farmColors.track,
+                uncheckedBorderColor = Color.Transparent,
+            ),
+            thumbContent = {},
+        )
     }
 }
 

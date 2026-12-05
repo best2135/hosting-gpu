@@ -1,11 +1,7 @@
 package dev.hostinggpu.app
 
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,9 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -29,14 +23,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -101,14 +93,7 @@ fun HostsContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Box(
-                        Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                            .border(1.dp, farmColors.border, RoundedCornerShape(9.dp)),
-                        contentAlignment = Alignment.Center,
-                    ) { Image(painterResource(R.drawable.ic_logo), "hosting-gpu", Modifier.size(21.dp)) }
+                    BrandMark()
                     TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
                 }
             }
@@ -141,13 +126,13 @@ private fun ActiveSessionRow(job: Job, baseUrl: String, onInspect: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onInspect)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        StatusDot(farmColors.accent, 7.dp)
+        StatusDot(farmColors.accent, 8.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(job.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(job.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val detail = listOfNotNull(
                 sessionRuntimeLabel(job.spec.runtime),
                 if (swarm != null) "${job.spec.replicas}× swarm" else null,
@@ -156,30 +141,9 @@ private fun ActiveSessionRow(job: Job, baseUrl: String, onInspect: () -> Unit) {
             Muted(detail)
         }
         if (swarm != null && baseUrl.isNotEmpty()) {
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(farmColors.accent.copy(alpha = 0.14f))
-                    .clickable(role = Role.Button) { openExternalUrl(context, "$baseUrl$swarm") }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text("Open", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
-                    Icon(painterResource(R.drawable.ic_external), null, Modifier.size(12.dp), tint = farmColors.accent)
-                }
-            }
+            SmallAction("Open", { openExternalUrl(context, "$baseUrl$swarm") }, icon = R.drawable.ic_external, tint = farmColors.busyFg)
         } else {
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(farmColors.selected)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Text("Open", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
+            SmallAction("Open", onInspect)
         }
     }
 }
@@ -197,16 +161,16 @@ private fun FleetSummary(stats: FleetStats) {
     val hosts = listOfNotNull("${stats.hostsBusy} busy", "${stats.hostsPaused} paused".takeIf { stats.hostsPaused > 0 })
         .joinToString(" · ")
     val (vram, vramUnit) = formatBytes(stats.vramTotal, 0).split(' ', limit = 2)
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             StatTile("Hosts online", "${stats.hostsOnline}", "/${stats.hostsTotal}", Modifier.weight(1f)) { Muted(hosts) }
             StatTile("GPUs in use", "${stats.gpusInUse}", "/${stats.gpusOnline}", Modifier.weight(1f)) {
-                Bar(gpuShare, farmColors.busy, Modifier.padding(top = 6.dp))
+                Bar(gpuShare, farmColors.busy, Modifier.padding(top = 8.dp), height = 5.dp)
             }
         }
-        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             StatTile("VRAM pool", vram, " $vramUnit", Modifier.weight(1f)) {
-                Bar(vramShare, farmColors.accent, Modifier.padding(top = 6.dp))
+                Bar(vramShare, farmColors.accent, Modifier.padding(top = 8.dp), height = 5.dp)
             }
             StatTile("Active work", "${stats.jobsRunning}", null, Modifier.weight(1f)) { Muted(work) }
         }
@@ -216,12 +180,20 @@ private fun FleetSummary(stats: FleetStats) {
 /** A small tile: label, a big number with an optional muted [suffix], then a meter or one line of detail. */
 @Composable
 private fun StatTile(label: String, value: String, suffix: String?, modifier: Modifier, footer: @Composable () -> Unit) {
-    FarmCard(modifier.fillMaxHeight(), padding = PaddingValues(12.dp), spacing = 2.dp) {
-        Muted(label)
+    FarmCard(modifier.fillMaxHeight(), padding = PaddingValues(horizontal = 16.dp, vertical = 14.dp), spacing = 2.dp) {
+        Text(label, color = farmColors.mutedForeground, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
         Row(Modifier.padding(top = 2.dp)) {
-            Num(value, Modifier.alignByBaseline(), fontSize = 22.sp, fontWeight = FontWeight.Medium)
+            Text(
+                value,
+                Modifier.alignByBaseline(),
+                fontSize = 28.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.03).em,
+                style = Tabular,
+                maxLines = 1,
+            )
             if (suffix != null) {
-                Num(suffix, Modifier.alignByBaseline(), fontSize = 14.sp, color = farmColors.mutedForeground)
+                Num(suffix, Modifier.alignByBaseline().padding(start = 1.dp), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = farmColors.mutedForeground)
             }
         }
         footer()
@@ -236,7 +208,7 @@ private fun HostCard(entry: HostWithRecent, now: Long, onClick: () -> Unit) {
     val vramTotal = totalVram(host.spec)
     val vramUsed = latest?.let(::usedVram) ?: 0
     val tone = hostTone(host.status)
-    FarmCard(onClick = onClick, padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp), spacing = 10.dp) {
+    FarmCard(onClick = onClick, padding = PaddingValues(horizontal = 16.dp, vertical = 14.dp), spacing = 12.dp) {
         Row(
             Modifier.alpha(if (offline) 0.6f else 1f),
             verticalAlignment = Alignment.CenterVertically,
@@ -261,7 +233,7 @@ private fun HostCard(entry: HostWithRecent, now: Long, onClick: () -> Unit) {
             )
             Text(tone.label, color = tone.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Meter("GPU", formatPct(latest?.let(::meanGpuUtil)), (latest?.let(::meanGpuUtil) ?: 0.0).toFloat() / 100f,
                 farmColors.busy, Modifier.weight(1f))
             Meter("VRAM", if (latest != null) formatUsage(vramUsed, vramTotal) else "—/${formatBytes(vramTotal, 0)}",
@@ -271,11 +243,10 @@ private fun HostCard(entry: HostWithRecent, now: Long, onClick: () -> Unit) {
             Muted("Last seen ${formatAgo(host.lastSeen, now)}")
         } else {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                val muted = farmColors.mutedForeground
-                Num(latest?.let { formatTemp(maxGpuTemp(it)) } ?: "—", color = muted)
-                Num(latest?.let { formatWatts(totalGpuPower(it)) } ?: "—", color = muted)
-                Num("CPU ${latest?.let { formatPct(it.cpuUtilPct) } ?: "—"}", color = muted)
-                Num("RAM ${latest?.let { formatBytes(it.ramUsedBytes, 0) } ?: "—"}", color = muted)
+                Readout(null, latest?.let { formatTemp(maxGpuTemp(it)) } ?: "—")
+                Readout(null, latest?.let { formatWatts(totalGpuPower(it)) } ?: "—")
+                Readout("CPU", latest?.let { formatPct(it.cpuUtilPct) } ?: "—")
+                Readout("RAM", latest?.let { formatBytes(it.ramUsedBytes, 0) } ?: "—")
             }
         }
     }
@@ -283,11 +254,20 @@ private fun HostCard(entry: HostWithRecent, now: Long, onClick: () -> Unit) {
 
 @Composable
 private fun Meter(label: String, value: String, fraction: Float, color: Color, modifier: Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Muted(label, Modifier.weight(1f))
-            Num(value)
+            Num(value, fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
-        Bar(fraction, color)
+        Bar(fraction, color, height = 5.dp)
+    }
+}
+
+/** A secondary reading: a muted [label] and its value in ink, so the number leads. */
+@Composable
+fun Readout(label: String?, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (label != null) Muted(label)
+        Num(value, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f))
     }
 }

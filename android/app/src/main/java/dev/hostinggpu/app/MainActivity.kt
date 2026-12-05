@@ -16,10 +16,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,7 +27,6 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,15 +34,12 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,18 +55,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -276,7 +264,7 @@ fun AppFrame(
                 Modifier
                     .fillMaxSize()
                     .background(background)
-                    .then(if (tab != null) Modifier.liquidBackdropSource(backdrop) else Modifier),
+                    .then(if (tab != null) Modifier.liquidBackdropSource(backdrop, background) else Modifier),
             ) {
                 content(PaddingValues(top = bars.calculateTopPadding(), bottom = bottom))
             }
@@ -320,7 +308,6 @@ private val SETUP_STEPS = listOf(
 fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: (() -> Unit)?, onSave: (String) -> Unit) {
     val input = rememberTextFieldState(current ?: "")
     var invalid by remember { mutableStateOf(false) }
-    var focused by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     LaunchedEffect(input.text) { invalid = false }
@@ -354,36 +341,12 @@ fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: ((
             ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             TitleRow(
                 "Coordinator",
-                leading = {
-                    val badgeShape = RoundedCornerShape(8.dp)
-                    if (onCancel != null) {
-                        Box(
-                            Modifier
-                                .size(32.dp)
-                                .clip(badgeShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .border(1.dp, farmColors.border, badgeShape)
-                                .clickable(role = Role.Button, onClick = onCancel),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(painterResource(R.drawable.ic_arrow_left), "Back", Modifier.size(18.dp))
-                        }
-                    } else {
-                        Box(
-                            Modifier
-                                .size(28.dp)
-                                .clip(badgeShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .border(1.dp, farmColors.border, badgeShape),
-                            contentAlignment = Alignment.Center,
-                        ) { Image(painterResource(R.drawable.ic_logo), null, Modifier.size(20.dp)) }
-                    }
-                },
+                leading = { if (onCancel != null) BackBadge(onCancel) else BrandMark() },
             )
-            Muted("Where the hosting-gpu coordinator listens on your tailnet.", maxLines = 2)
+            Muted("Where the hosting-gpu coordinator listens on your tailnet.", Modifier.padding(start = 2.dp), maxLines = 2)
         }
 
         SectionLabel("Server address")
@@ -399,66 +362,18 @@ fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: ((
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(farmColors.selected)
-                        .clickable(role = Role.Button, onClick = ::paste)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text("Paste", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                }
+                SmallAction("Paste", ::paste)
             }
 
-            val fieldShape = RoundedCornerShape(10.dp)
-            val borderColor = when {
-                invalid -> farmColors.failed
-                focused -> farmColors.accent
-                else -> MaterialTheme.colorScheme.outline
-            }
-            val textStyle = Mono.copy(
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-                color = MaterialTheme.colorScheme.onSurface,
+            FarmTextField(
+                input,
+                Modifier.semantics { contentDescription = "Coordinator URL" },
+                placeholder = "http://omarchy.tailb93eae.ts.net:7420",
+                code = true,
+                isError = invalid,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                onKeyboardAction = { save() },
             )
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 46.dp)
-                    .clip(fieldShape)
-                    .background(farmColors.muted)
-                    .border(1.dp, borderColor, fieldShape)
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                BasicTextField(
-                    state = input,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { focused = it.isFocused }
-                        .semantics { contentDescription = "Coordinator URL" },
-                    lineLimits = TextFieldLineLimits.SingleLine,
-                    textStyle = textStyle,
-                    cursorBrush = SolidColor(farmColors.accent),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Done,
-                    ),
-                    onKeyboardAction = { save() },
-                    decorator = { field ->
-                        if (input.text.isEmpty()) {
-                            Text(
-                                "http://omarchy.tailb93eae.ts.net:7420",
-                                style = textStyle,
-                                color = farmColors.mutedForeground.copy(alpha = 0.7f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        field()
-                    },
-                )
-            }
 
             if (invalid) {
                 ErrorNote("Enter an http:// or https:// coordinator address.")
@@ -474,9 +389,9 @@ fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: ((
 
             Button(
                 onClick = ::save,
-                modifier = Modifier.fillMaxWidth().height(44.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
                 enabled = input.text.isNotBlank(),
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -486,7 +401,7 @@ fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: ((
             ) {
                 Text(
                     if (current == null) "Connect" else "Save",
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
@@ -496,22 +411,21 @@ fun SettingsScreen(current: String?, contentPadding: PaddingValues, onCancel: ((
         GroupCard(SETUP_STEPS) { step ->
             val index = SETUP_STEPS.indexOf(step) + 1
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Box(
                     Modifier
-                        .padding(top = 1.dp)
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
-                        .background(farmColors.selected),
+                        .background(farmColors.busy.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Num("$index", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = farmColors.mutedForeground)
+                    Num("$index", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = farmColors.busyFg)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(step.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(step.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Muted(step.detail, maxLines = 3)
                 }
             }

@@ -5,7 +5,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,11 +20,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,7 +38,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -110,17 +117,24 @@ fun TeamContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
+                    val inviteInteraction = remember { MutableInteractionSource() }
+                    val invitePressed by inviteInteraction.collectIsPressedAsState()
                     LiquidGlassSurface(
-                        modifier = Modifier.clickable { showInvite = true },
+                        modifier = Modifier
+                            .height(40.dp)
+                            .springPress(invitePressed, pressedScale = 0.93f)
+                            .clickable(inviteInteraction, indication = null, role = Role.Button) { showInvite = true },
                         shape = CircleShape,
                         elevated = false,
                     ) {
-                        Text(
-                            "+ Invite",
-                            Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        Row(
+                            Modifier.fillMaxHeight().padding(start = 12.dp, end = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(painterResource(R.drawable.ic_plus), null, Modifier.size(16.dp))
+                            Text("Invite", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                     TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
                 }
@@ -159,32 +173,17 @@ fun TeamContent(
         } else {
             "curl -fsSL ${view.shareUrl}/install.sh | sh"
         }
-        AlertDialog(
-            onDismissRequest = { showInvite = false },
-            title = { Text("Invite & share a GPU") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    CopyRow("Dashboard URL", view.shareUrl)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("linux" to "Linux", "macos" to "macOS", "windows" to "Windows").forEach { (id, label) ->
-                            val on = osTab == id
-                            Box(
-                                Modifier
-                                    .clip(CircleShape)
-                                    .background(if (on) farmColors.selected else farmColors.muted)
-                                    .border(1.dp, if (on) farmColors.accent else farmColors.border, CircleShape)
-                                    .clickable { osTab = id }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                            ) {
-                                Text(label, fontSize = 11.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium)
-                            }
-                        }
-                    }
-                    CopyRow("Install agent", cmd)
-                }
-            },
-            confirmButton = { TextButton({ showInvite = false }) { Text("Done") } },
-        )
+        FarmDialog(
+            onDismiss = { showInvite = false },
+            title = "Invite and share a GPU",
+            confirm = { TextButton({ showInvite = false }) { Text("Done", fontWeight = FontWeight.SemiBold) } },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                CopyRow("Dashboard URL", view.shareUrl)
+                OsChips(osTab) { osTab = it }
+                CopyRow("Install agent", cmd)
+            }
+        }
     }
 }
 
@@ -207,28 +206,27 @@ private fun MemberCard(
     val onlineHosts = hosts.count { it.status != HostStatus.Offline }
     val gpuCount = hosts.sumOf { it.spec.gpus.size }
 
-    FarmCard(spacing = 10.dp) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    FarmCard(spacing = 14.dp) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
                 Modifier
-                    .size(36.dp)
+                    .size(42.dp)
                     .clip(CircleShape)
-                    .background(if (isMe) farmColors.accent.copy(alpha = 0.16f) else farmColors.selected)
-                    .border(1.dp, if (isMe) farmColors.accent.copy(alpha = 0.35f) else farmColors.border, CircleShape),
+                    .background(if (isMe) farmColors.busy.copy(alpha = 0.14f) else farmColors.selected),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     initials,
-                    fontSize = 12.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (isMe) farmColors.accent else MaterialTheme.colorScheme.onSurface,
+                    color = if (isMe) farmColors.busyFg else MaterialTheme.colorScheme.onSurface,
                 )
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         member.displayName.ifBlank { member.login },
-                        fontSize = 14.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -237,10 +235,10 @@ private fun MemberCard(
                         Box(
                             Modifier
                                 .clip(CircleShape)
-                                .background(farmColors.accent.copy(alpha = 0.14f))
-                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                .background(farmColors.busy.copy(alpha = 0.14f))
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
                         ) {
-                            Text("You", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = farmColors.accent)
+                            Text("You", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = farmColors.busyFg)
                         }
                     }
                 }
@@ -252,17 +250,15 @@ private fun MemberCard(
             }
         }
 
-        HorizontalDivider(color = farmColors.border)
-
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            StatColumn("Hosts", "${hosts.size}", if (hosts.isNotEmpty()) "$onlineHosts online" else null)
-            StatColumn("GPUs", "$gpuCount", null)
-            StatColumn("Jobs", "$totalJobs", if (activeJobs > 0) "$activeJobs active" else null)
+        // Three equal stat wells, so the numbers line up across members.
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatColumn("Hosts", "${hosts.size}", if (hosts.isNotEmpty()) "$onlineHosts online" else null, Modifier.weight(1f))
+            StatColumn("GPUs", "$gpuCount", null, Modifier.weight(1f))
+            StatColumn("Jobs", "$totalJobs", if (activeJobs > 0) "$activeJobs active" else null, Modifier.weight(1f))
         }
 
         if (hosts.isNotEmpty()) {
-            HorizontalDivider(color = farmColors.border)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 hosts.forEach { host ->
                     val tone = hostTone(host.status)
                     Row(
@@ -270,14 +266,15 @@ private fun MemberCard(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onOpenHost(host.id) }
-                            .padding(vertical = 5.dp, horizontal = 4.dp),
+                            .heightIn(min = 40.dp)
+                            .padding(vertical = 6.dp, horizontal = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        StatusDot(tone.dot, 6.dp)
-                        Text(host.spec.hostname, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        StatusDot(tone.dot, 7.dp)
+                        Text(host.spec.hostname, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         Muted(gpuSummary(host.spec), Modifier.weight(1f), maxLines = 1)
-                        Text(tone.label, color = tone.fg, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Text(tone.label, color = tone.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -286,31 +283,47 @@ private fun MemberCard(
 }
 
 @Composable
-private fun StatColumn(label: String, value: String, suffix: String?) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+private fun StatColumn(label: String, value: String, footnote: String?, modifier: Modifier) {
+    Column(
+        modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(12.dp))
+            .background(farmColors.muted)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
         Muted(label)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Num(value, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            if (suffix != null) Muted(suffix)
+        Num(value, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        if (footnote != null) Muted(footnote)
+    }
+}
+
+/** Linux, macOS and Windows, for picking which install command to show. */
+@Composable
+fun OsChips(selected: String, onSelect: (String) -> Unit) {
+    Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("linux" to "Linux", "macos" to "macOS", "windows" to "Windows").forEach { (id, label) ->
+            ChoiceChip(label, selected == id, { onSelect(id) })
         }
     }
 }
 
 @Composable
 fun CopyRow(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Muted(label)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, color = farmColors.mutedForeground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(12.dp))
                 .background(farmColors.muted)
-                .border(1.dp, farmColors.border, RoundedCornerShape(10.dp))
-                .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                .border(1.dp, farmColors.border, RoundedCornerShape(12.dp))
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Num(value, Modifier.weight(1f), fontSize = 11.sp)
+            Code(value, Modifier.weight(1f), fontSize = 11.sp)
             CopyPill(value)
         }
     }
