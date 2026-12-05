@@ -16,14 +16,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -93,6 +96,7 @@ fun TeamContent(
     onSettings: () -> Unit = {},
 ) {
     var osTab by rememberSaveable { mutableStateOf("linux") }
+    var showInvite by remember { mutableStateOf(false) }
 
     PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         LazyColumn(
@@ -101,14 +105,25 @@ fun TeamContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                TitleRow(
-                    "Team",
-                    actions = { TopGlassActions(onConnectors = onConnectors, onSettings = onSettings) },
-                )
-                val sub = view?.let {
-                    "${it.members.size} ${if (it.members.size == 1) "person" else "people"} on the tailnet, signed in with Tailscale."
-                } ?: "Everyone on the tailnet, signed in with Tailscale."
-                Muted(sub, maxLines = 2)
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    LiquidGlassSurface(
+                        modifier = Modifier.clickable { showInvite = true },
+                        shape = CircleShape,
+                        elevated = false,
+                    ) {
+                        Text(
+                            "+ Invite",
+                            Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
+                }
             }
 
             if (error != null) item { ErrorNote("Couldn't load team. $error") }
@@ -117,46 +132,7 @@ fun TeamContent(
                 return@LazyColumn
             }
 
-            // Invite a friend card
-            item { SectionLabel("Invite a friend") }
-            item {
-                FarmCard(spacing = 10.dp) {
-                    Muted(
-                        "Share the coordinator machine in Tailscale (to use GPUs) or invite them to your tailnet (to host GPUs too), then send them this link.",
-                        maxLines = 4,
-                    )
-                    CopyRow("Dashboard URL", view.shareUrl)
-                }
-            }
-
-            // Share a GPU one-liner installer
-            item { SectionLabel("Share a GPU") }
-            item {
-                val cmd = when (osTab) {
-                    "windows" -> "irm ${view.shareUrl}/install.ps1 | iex"
-                    else -> "curl -fsSL ${view.shareUrl}/install.sh | sh"
-                }
-                FarmCard(spacing = 10.dp) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("linux" to "Linux", "macos" to "macOS", "windows" to "Windows").forEach { (id, label) ->
-                            val on = osTab == id
-                            Box(
-                                Modifier
-                                    .clip(CircleShape)
-                                    .background(if (on) farmColors.selected else farmColors.muted)
-                                    .border(1.dp, if (on) farmColors.accent else farmColors.border, CircleShape)
-                                    .clickable { osTab = id }
-                                    .padding(horizontal = 11.dp, vertical = 5.dp),
-                            ) {
-                                Text(label, fontSize = 11.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium)
-                            }
-                        }
-                    }
-                    CopyRow("Install agent", cmd)
-                }
-            }
-
-            // Members
+            // Members right at the top
             item { SectionLabel("Members", "${view.members.size}") }
             val sorted = view.members.sortedWith(
                 compareByDescending<Member> { it.login == view.me }.thenByDescending { it.lastSeenMs },
@@ -175,6 +151,40 @@ fun TeamContent(
                 )
             }
         }
+    }
+
+    if (showInvite && view != null) {
+        val cmd = if (osTab == "windows") {
+            "irm ${view.shareUrl}/install.ps1 | iex"
+        } else {
+            "curl -fsSL ${view.shareUrl}/install.sh | sh"
+        }
+        AlertDialog(
+            onDismissRequest = { showInvite = false },
+            title = { Text("Invite & share a GPU") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CopyRow("Dashboard URL", view.shareUrl)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("linux" to "Linux", "macos" to "macOS", "windows" to "Windows").forEach { (id, label) ->
+                            val on = osTab == id
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(if (on) farmColors.selected else farmColors.muted)
+                                    .border(1.dp, if (on) farmColors.accent else farmColors.border, CircleShape)
+                                    .clickable { osTab = id }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text(label, fontSize = 11.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium)
+                            }
+                        }
+                    }
+                    CopyRow("Install agent", cmd)
+                }
+            },
+            confirmButton = { TextButton({ showInvite = false }) { Text("Done") } },
+        )
     }
 }
 

@@ -112,7 +112,12 @@ private fun scrolledOut(old: List<ImproveMessage>, new: List<ImproveMessage>): I
 }
 
 @Composable
-fun ImproveScreen(api: Api, contentPadding: PaddingValues) {
+fun ImproveScreen(
+    api: Api,
+    contentPadding: PaddingValues,
+    onConnectors: () -> Unit = {},
+    onSettings: () -> Unit = {},
+) {
     // T3 may still report idle right after a send, so poll fast for a while, as the web does.
     var fastUntil by remember { mutableLongStateOf(0L) }
     var login by remember(api) { mutableStateOf<String?>(null) }
@@ -130,14 +135,16 @@ fun ImproveScreen(api: Api, contentPadding: PaddingValues) {
     val scope = rememberCoroutineScope()
 
     ImproveContent(
-        state.data,
-        state.error,
-        login,
-        outbox.pending,
-        draft,
-        sending,
-        sendError,
-        contentPadding,
+        state = state.data,
+        error = state.error,
+        me = login,
+        pending = outbox.pending,
+        draft = draft,
+        sending = sending,
+        sendError = sendError,
+        contentPadding = contentPadding,
+        onConnectors = onConnectors,
+        onSettings = onSettings,
         onSend = send@{
             val text = draft.text.trim().toString()
             val me = login
@@ -179,6 +186,8 @@ fun ImproveContent(
     sending: Boolean,
     sendError: String?,
     contentPadding: PaddingValues,
+    onConnectors: () -> Unit = {},
+    onSettings: () -> Unit = {},
     onSend: () -> Unit,
 ) {
     val thread = state?.thread
@@ -199,15 +208,24 @@ fun ImproveContent(
 
     Box(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
         Column(Modifier.fillMaxSize()) {
-            Column(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp)) {
-                TitleRow("Improve", actions = {
-                    if (state?.available == true) {
-                        val busy = status == "Working"
-                        Pill(Tone(status, if (busy) farmColors.busy else farmColors.mutedForeground,
-                            if (busy) farmColors.busyFg else farmColors.mutedForeground))
-                    }
-                })
-                Muted("Ask for a fix or feature. T3 Code opens a pull request for the owner to merge.", maxLines = 2)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (state?.available == true) {
+                    val busy = status == "Working"
+                    Pill(
+                        Tone(
+                            status,
+                            if (busy) farmColors.busy else farmColors.mutedForeground,
+                            if (busy) farmColors.busyFg else farmColors.mutedForeground,
+                        ),
+                    )
+                } else {
+                    Box(Modifier.size(1.dp))
+                }
+                TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
             }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),

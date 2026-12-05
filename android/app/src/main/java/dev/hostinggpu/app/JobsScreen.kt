@@ -67,9 +67,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun JobsScreen(api: Api, contentPadding: PaddingValues, onOpen: (String) -> Unit) {
+fun JobsScreen(
+    api: Api,
+    contentPadding: PaddingValues,
+    onOpen: (String) -> Unit,
+    onConnectors: () -> Unit = {},
+    onSettings: () -> Unit = {},
+) {
     val jobs = rememberPolled(api) { api.jobs() }
-    JobsContent(jobs.data, jobs.error, jobs.refreshing, jobs::refresh, contentPadding, System.currentTimeMillis(), onOpen)
+    JobsContent(
+        jobs = jobs.data,
+        error = jobs.error,
+        refreshing = jobs.refreshing,
+        onRefresh = jobs::refresh,
+        contentPadding = contentPadding,
+        now = System.currentTimeMillis(),
+        onOpen = onOpen,
+        onConnectors = onConnectors,
+        onSettings = onSettings,
+    )
 }
 
 enum class JobFilter(val label: String, val matches: (Job) -> Boolean) {
@@ -88,6 +104,8 @@ fun JobsContent(
     contentPadding: PaddingValues,
     now: Long,
     onOpen: (String) -> Unit,
+    onConnectors: () -> Unit = {},
+    onSettings: () -> Unit = {},
 ) {
     var filter by rememberSaveable { mutableStateOf(JobFilter.All) }
     PullToRefreshBox(refreshing, onRefresh, Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
@@ -96,13 +114,25 @@ fun JobsContent(
             contentPadding = listPadding(contentPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item { TitleRow("Jobs") }
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    if (jobs != null && jobs.isNotEmpty()) {
+                        FilterChips(jobs, filter) { filter = it }
+                    } else {
+                        Box(Modifier.size(1.dp))
+                    }
+                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
+                }
+            }
             if (error != null) item { ErrorNote("Couldn't load jobs. $error") }
             when {
                 jobs == null -> if (error == null) item { Muted("Loading jobs…") }
                 jobs.isEmpty() -> item { Muted("No jobs yet.") }
                 else -> {
-                    item { FilterChips(jobs, filter) { filter = it } }
                     val (active, finished) = jobs.filter(filter.matches).sortedByDescending { it.createdAt }
                         .partition { it.status.active }
                     if (active.isEmpty() && finished.isEmpty()) item { Muted("No ${filter.label.lowercase()} jobs.") }

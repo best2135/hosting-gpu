@@ -223,7 +223,13 @@ fun App(url: String?, onSaveUrl: (String) -> Unit) {
                             onConnectors = { viewingConnectors = true },
                             onSettings = { editingSettings = true },
                         )
-                        Tab.Jobs -> JobsScreen(api, padding) { openJob = it }
+                        Tab.Jobs -> JobsScreen(
+                            api = api,
+                            contentPadding = padding,
+                            onOpen = { openJob = it },
+                            onConnectors = { viewingConnectors = true },
+                            onSettings = { editingSettings = true },
+                        )
                         Tab.Team -> TeamScreen(
                             api = api,
                             contentPadding = padding,
@@ -231,7 +237,12 @@ fun App(url: String?, onSaveUrl: (String) -> Unit) {
                             onConnectors = { viewingConnectors = true },
                             onSettings = { editingSettings = true },
                         )
-                        Tab.Improve -> ImproveScreen(api, padding)
+                        Tab.Improve -> ImproveScreen(
+                            api = api,
+                            contentPadding = padding,
+                            onConnectors = { viewingConnectors = true },
+                            onSettings = { editingSettings = true },
+                        )
                     }
                 }
             }

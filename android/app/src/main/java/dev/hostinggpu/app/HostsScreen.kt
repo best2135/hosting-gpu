@@ -96,22 +96,21 @@ fun HostsContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                TitleRow(
-                    "Hosts",
-                    leading = {
-                        Box(
-                            Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .border(1.dp, farmColors.border, RoundedCornerShape(8.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) { Image(painterResource(R.drawable.ic_logo), null, Modifier.size(20.dp)) }
-                    },
-                    actions = {
-                        TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
-                    },
-                )
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .border(1.dp, farmColors.border, RoundedCornerShape(9.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) { Image(painterResource(R.drawable.ic_logo), "hosting-gpu", Modifier.size(21.dp)) }
+                    TopGlassActions(onConnectors = onConnectors, onSettings = onSettings)
+                }
             }
             if (error != null) item { ErrorNote("Couldn't reach the coordinator. $error") }
             if (fleet != null) {

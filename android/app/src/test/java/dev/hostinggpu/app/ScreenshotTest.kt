@@ -55,7 +55,7 @@ class ScreenshotTest(private val dark: Boolean) {
 
     @Test
     fun jobs() = capture("jobs", Tab.Jobs) {
-        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now) {}
+        JobsContent(Fixtures.jobs, null, false, {}, it, Fixtures.now, onOpen = {})
     }
 
     @Test
