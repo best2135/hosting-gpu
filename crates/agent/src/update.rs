@@ -81,6 +81,15 @@ impl Updater {
     ) -> anyhow::Result<Self> {
         let install = Install::current().context("locating the agent binary")?;
         let running = selfupdate::sha256_file(install.exe()).context("hashing the agent binary")?;
+        let enabled = if !enabled {
+            info!("self-update is off");
+            false
+        } else if install.is_cargo_build() {
+            info!("self-update is off for a binary in a cargo target directory");
+            false
+        } else {
+            true
+        };
         let trial = match boot(state, &install, &running) {
             Boot::Normal => None,
             Boot::Trial(trial) => Some((trial, Instant::now())),
@@ -454,6 +463,7 @@ mod tests {
     }
 
     /// Serves `body` as every build, on a port the agent treats as its coordinator.
+    #[cfg(unix)]
     async fn coordinator(body: &'static [u8]) -> String {
         let app = axum::Router::new().route(
             "/download/agent/{target}",
@@ -465,6 +475,7 @@ mod tests {
         format!("ws://{addr}/api/agent")
     }
 
+    #[cfg(unix)]
     fn sha(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
     }

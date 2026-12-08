@@ -93,21 +93,36 @@ impl Install {
         self.sibling(".bad")
     }
 
+    /// A binary in a cargo target directory, which a developer rebuilds
+    /// rather than updates; cargo would not relink a binary replaced there.
+    pub fn is_cargo_build(&self) -> bool {
+        self.exe
+            .ancestors()
+            .any(|dir| dir.join("CACHEDIR.TAG").is_file())
+    }
+
     pub fn has_previous(&self) -> bool {
         self.previous().is_file()
     }
 
-    /// Downloads `url` to `staged()`, and keeps it only if its SHA-256 is `sha256`.
+    /// Downloads `url` and puts it at `staged()` only if its SHA-256 is
+    /// `sha256`. Each process downloads to a file of its own, so `staged()`
+    /// always holds a whole, verified binary even when several update at once.
     pub async fn download(
         &self,
         client: &reqwest::Client,
         url: &str,
         sha256: &str,
     ) -> anyhow::Result<()> {
-        let staged = self.staged();
-        let result = download_to(client, url, &staged, sha256).await;
+        let part = self.sibling(&format!(".{}.part", std::process::id()));
+        let mut result = download_to(client, url, &part, sha256).await;
+        if result.is_ok() {
+            result = tokio::fs::rename(&part, self.staged())
+                .await
+                .context("moving the download into place");
+        }
         if result.is_err() {
-            let _ = tokio::fs::remove_file(&staged).await;
+            let _ = tokio::fs::remove_file(&part).await;
         }
         result
     }
@@ -155,11 +170,23 @@ impl Install {
         }
     }
 
-    /// Removes what earlier updates left beside the binary. A file Windows
-    /// still holds open stays until the next call.
+    /// Removes what earlier updates left beside the binary, including
+    /// downloads a process stopped in the middle of. A file Windows still
+    /// holds open stays until the next call.
     pub fn clean(&self) {
         for path in [self.staged(), self.previous(), self.discarded()] {
             let _ = std::fs::remove_file(path);
+        }
+        let (Some(dir), Some(name)) = (self.exe.parent(), self.exe.file_name()) else {
+            return;
+        };
+        let prefix = format!("{}.", name.to_string_lossy());
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            if file.starts_with(&prefix) && file.ends_with(".part") {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
@@ -278,7 +305,10 @@ mod tests {
             assert_eq!(read(install.exe()), b"v1", "{platform:?}");
             assert!(!install.has_previous(), "{platform:?}");
 
+            std::fs::write(dir.path().join("hosting-gpu-agent.4242.part"), b"half").unwrap();
+            std::fs::write(dir.path().join("other.part"), b"not ours").unwrap();
             install.clean();
+            std::fs::remove_file(dir.path().join("other.part")).unwrap();
             let left: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
                 .map(|e| e.unwrap().file_name())

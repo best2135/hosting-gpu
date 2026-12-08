@@ -842,6 +842,7 @@ dependencies = [
  "hex",
  "protocol",
  "reqwest",
+ "selfupdate",
  "serde",
  "serde_json",
  "sha2",
