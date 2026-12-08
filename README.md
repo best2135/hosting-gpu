@@ -323,3 +323,69 @@ This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_sess
 - [docs/phase-3-api.md](docs/phase-3-api.md): multi-workload compute & engine connectors API
 - [docs/phase-4-api.md](docs/phase-4-api.md): interactive GPU sessions, soft reclaim & distributed gang compute
 - [crates/protocol/src/lib.rs](crates/protocol/src/lib.rs): every message between agent, coordinator and dashboard
+
+### Automatic agent and CLI updates
+
+After one last manual install with `install.sh` / `install.ps1` and
+`install-mcp.sh` / `install-mcp.ps1`, machines pick up builds served by their
+coordinator automatically. Older binaries cannot update themselves. Merge this
+change, redeploy the coordinator, publish the first main builds, then ask each
+friend to run those installers once. No timer is installed by this repository.
+
+Agents check on connect, on coordinator build announcements, and periodically.
+They download beside the executable, verify SHA-256, and run a startup/connect
+self-test before waiting for all tasks and sessions to finish. They never force
+an update through active work. Always-on service containers keep running. Unix
+replaces the executable and re-execs with the same arguments. Windows renames
+the running executable to `.old`, moves the replacement into place, and uses the
+installer's Run-key launcher to restart. The previous binary is kept until the
+new agent connects. An unconfirmed trial rolls back after five minutes or three
+unsuccessful starts; rejected hashes are remembered. The preflight also rejects
+binaries that cannot start or reach the coordinator. Set
+`HOSTING_GPU_NO_AUTO_UPDATE=1` or pass agent `--no-auto-update` to opt out.
+Binaries under Cargo target directories do not update themselves.
+
+The CLI checks on startup, verifies the download and runs `--version` before
+replacing itself. The current invocation continues using its loaded binary;
+the next invocation uses the replacement. This preserves an active MCP stdio
+session. The CLI honors `HOSTING_GPU_NO_AUTO_UPDATE=1` too.
+
+The `agent builds` workflow produces agent and CLI binaries on main.
+`scripts/fetch-agent-builds.sh --main` copies the newest successful main build
+and the newest successful Android build into `agent-dist`, skipping runs already
+installed. The coordinator discovers these files without a restart. This does
+not change Android's update behavior.
+
+The owner can install a systemd user timer using these units (replace
+`/path/to/hosting-gpu` with the deployment checkout; `gh` must already be signed
+in for that user).
+
+```ini
+# ~/.config/systemd/user/hosting-gpu-builds.service
+[Unit]
+Description=Fetch hosting-gpu main builds
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/hosting-gpu
+ExecStart=/path/to/hosting-gpu/scripts/fetch-agent-builds.sh --main
+```
+
+```ini
+# ~/.config/systemd/user/hosting-gpu-builds.timer
+[Unit]
+Description=Refresh hosting-gpu builds
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Enable with `systemctl --user daemon-reload` and
+`systemctl --user enable --now hosting-gpu-builds.timer`.
+
+Rollback limitation: recovery currently requires the replacement to enter its
+startup logic. A binary that passes preflight but crashes before that logic runs
+needs external recovery. Do not roll this out until an independent launcher
+can restore the backup in that case.

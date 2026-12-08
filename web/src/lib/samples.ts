@@ -21,11 +21,13 @@ export const sampleHost: Host = {
   owner: "friend@github",
   status: "idle",
   last_seen: 0,
+    update: "unknown",
   spec: {
     hostname: "render-box-01",
     os: "Ubuntu 24.04 LTS",
     kernel: "6.8.0-45-generic",
     agent_version: "0.1.0",
+      build: null,
     cpu: { model: "AMD Ryzen 9 7950X 16-Core Processor", physical_cores: 16, threads: 32, max_mhz: 5700 },
     ram_bytes: 64 * GiB,
     disks: [{ mount: "/", total_bytes: 2000 * GiB }],

@@ -1,3 +1,4 @@
+import { AgentBuild } from "@/components/agent-build"
 import { ArrowLeft, Cpu, HardDrive, LoaderCircle, MemoryStick, Pause, Play, SearchX, TriangleAlert } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, useParams } from "react-router"
@@ -391,6 +392,7 @@ function HostDetail({ entry, isOwner, silent }: { entry: HostEntry; isOwner: boo
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="truncate text-2xl font-semibold tracking-tight">{host.spec.hostname}</h1>
+            <AgentBuild host={host} />
             <StatusBadge status={host.status} />
           </div>
           <p className="mt-1 text-sm text-muted-foreground">

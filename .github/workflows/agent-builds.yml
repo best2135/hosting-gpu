@@ -1,16 +1,28 @@
-# Builds the agent for each platform the coordinator's install scripts serve.
-# Artifacts are named by target triple; a tag like agent-v0.1.0 also publishes
-# them to a release. scripts/fetch-agent-builds.sh copies either into agent-dist/.
+# Builds the agent and the CLI for each platform the coordinator's install
+# scripts serve. Each artifact is named by target triple and holds both binaries;
+# a tag like agent-v0.1.0 also publishes them to a release. On main, every push
+# that changes them builds them, and scripts/fetch-agent-builds.sh --main copies
+# the newest green run into agent-dist/, from where agents and CLIs update themselves.
 name: agent builds
 
 on:
   pull_request:
     paths:
       - crates/agent/**
+      - crates/cli/**
       - crates/protocol/**
+      - crates/selfupdate/**
       - Cargo.lock
       - .github/workflows/agent-builds.yml
   push:
+    branches: [main]
+    paths:
+      - crates/agent/**
+      - crates/cli/**
+      - crates/protocol/**
+      - crates/selfupdate/**
+      - Cargo.lock
+      - .github/workflows/agent-builds.yml
     tags: ["agent-v*"]
   workflow_dispatch:
 
@@ -24,10 +36,10 @@ jobs:
       matrix:
         include:
           # 22.04's glibc 2.35 keeps the Linux build working on older distros.
-          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: hosting-gpu-agent }
-          - { runner: windows-latest, target: x86_64-pc-windows-msvc, exe: hosting-gpu-agent.exe }
-          - { runner: macos-latest, target: aarch64-apple-darwin, exe: hosting-gpu-agent }
-          - { runner: macos-latest, target: x86_64-apple-darwin, exe: hosting-gpu-agent }
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: "" }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
+          - { runner: macos-latest, target: aarch64-apple-darwin, exe: "" }
+          - { runner: macos-latest, target: x86_64-apple-darwin, exe: "" }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +49,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked -p hosting-gpu-agent --target ${{ matrix.target }}
+      - run: cargo build --release --locked -p hosting-gpu-agent -p hosting-gpu-cli --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          path: |
+            target/${{ matrix.target }}/release/hosting-gpu-agent${{ matrix.exe }}
+            target/${{ matrix.target }}/release/hosting-gpu${{ matrix.exe }}
           if-no-files-found: error
 
   release:
@@ -62,7 +76,8 @@ jobs:
             target=$(basename "$dir")
             for file in "$dir"*; do
               name=$(basename "$file")
-              cp "$file" "release/${name%.exe}-$target${name#hosting-gpu-agent}"
+              base=${name%.exe}
+              cp "$file" "release/$base-$target${name#"$base"}"
             done
           done
           ls -l release

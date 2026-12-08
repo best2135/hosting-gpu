@@ -168,7 +168,7 @@ function disk(mount: string, sizeGiB: number): HostSpec["disks"][number] {
 type FleetEntry = {
   id: Host["id"]
   owner: Host["owner"]
-  spec: Omit<HostSpec, "agent_version" | "ram_bytes" | "gpus">
+  spec: Omit<HostSpec, "agent_version" | "ram_bytes" | "gpus" | "build">
   ramGiB: number
   gpus: GpuModel[]
   status?: Host["status"]
@@ -327,10 +327,10 @@ const boot = Date.now()
 const states = new Map(fleet.slice(0, hostCount).map((entry, index) => {
   const status = entry.status ?? "idle"
   const host: Host = {
-    id: entry.id, owner: entry.owner, status,
+    id: entry.id, owner: entry.owner, status, update: "unknown",
     last_seen: status === "offline" ? boot - 180 * minute : boot,
     spec: {
-      ...entry.spec, agent_version: "0.1.0", ram_bytes: entry.ramGiB * GiB,
+      ...entry.spec, build: null, agent_version: "0.1.0", ram_bytes: entry.ramGiB * GiB,
       gpus: entry.gpus.map((gpu, index) => ({
         ...gpu, index, uuid: `9${entry.id.slice(1, -1)}${index}`,
       })),

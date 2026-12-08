@@ -1,3 +1,4 @@
+import { AgentBuild } from "@/components/agent-build"
 import { memo, useMemo } from "react"
 import { Link } from "react-router"
 import { GpuSparkline } from "@/components/charts/gpu-sparkline"
@@ -81,6 +82,8 @@ export const HostCard = memo(function HostCard({
         </div>
         <StatusBadge status={host.status} />
       </div>
+
+      <AgentBuild host={host} />
 
       {primaryJob && (
         <Link
