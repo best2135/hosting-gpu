@@ -56,6 +56,44 @@ pub struct HostSpec {
     pub engines: Vec<EngineInstall>,
     #[serde(default)]
     pub capabilities: HostCapabilities,
+    /// The binary the agent runs. Agents from before self-update send none.
+    #[serde(default)]
+    pub build: Option<RunningBuild>,
+}
+
+/// Which agent binary a host runs, so the coordinator can offer it a newer one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunningBuild {
+    /// Rust target triple the binary was built for.
+    pub target: String,
+    /// Lowercase hex SHA-256 of the running binary.
+    pub sha256: String,
+    /// False when the host's owner turned self-update off.
+    pub auto_update: bool,
+    /// Builds this agent tried and rolled back from, newest last.
+    #[serde(default)]
+    pub rejected: Vec<String>,
+}
+
+/// How a host's agent compares with the build the coordinator serves for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AgentUpdate {
+    /// The agent is too old to report its build, or no build is served for its target.
+    #[default]
+    Unknown,
+    /// It runs the served build.
+    Current,
+    /// A different build is served; the agent switches once no task runs.
+    Pending,
+    /// The agent is switching to the served build now.
+    Updating,
+    /// The agent tried the served build and went back to its old one.
+    Failed,
+    /// A different build is served, but the owner turned self-update off.
+    Manual,
 }
 
 /// Optional runtime capabilities detected on a host at startup.
@@ -217,6 +255,8 @@ pub struct Host {
     pub status: HostStatus,
     #[ts(type = "number")]
     pub last_seen: UnixMs,
+    #[serde(default)]
+    pub update: AgentUpdate,
 }
 
 /// Agent to coordinator, one JSON message per WebSocket text frame.
@@ -302,6 +342,10 @@ pub enum AgentMessage {
         request_id: Uuid,
         result: Result<Vec<String>, String>,
     },
+    /// The agent is about to restart into the build with this SHA-256.
+    Updating {
+        sha256: String,
+    },
 }
 
 /// Coordinator to agent.
@@ -351,6 +395,12 @@ pub enum CoordinatorMessage {
         request_id: Uuid,
         service_id: ServiceId,
         tail: u32,
+    },
+    /// The coordinator serves a different agent build for this host's target,
+    /// at `/download/agent/{target}`. Sent after `Welcome` and whenever the
+    /// served build changes. Agents from before self-update ignore it.
+    UpdateAvailable {
+        build: AgentBuild,
     },
 }
 
@@ -546,6 +596,27 @@ pub struct AgentBuild {
     pub sha256: String,
 }
 
+/// Windows x64 targets, most preferred first. Either build runs on any
+/// Windows x64 machine, and install.ps1 and install-mcp.ps1 prefer MSVC.
+const WINDOWS_X64: [&str; 2] = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"];
+
+/// Whether a build for `build_target` may replace a binary built for `target`.
+pub fn can_replace(build_target: &str, target: &str) -> bool {
+    build_target == target || (WINDOWS_X64.contains(&build_target) && WINDOWS_X64.contains(&target))
+}
+
+/// The build in `builds` that should replace a binary built for `target`. A
+/// Windows binary takes the MSVC build when there is one, so a GNU build made
+/// locally moves to CI's MSVC build.
+pub fn replacement_for<'a>(builds: &'a [AgentBuild], target: &str) -> Option<&'a AgentBuild> {
+    let find = |t: &str| builds.iter().find(|b| b.target == t);
+    if WINDOWS_X64.contains(&target) {
+        WINDOWS_X64.into_iter().find_map(find)
+    } else {
+        find(target)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -565,6 +636,48 @@ pub enum AgentArch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_binaries_prefer_the_msvc_build_and_others_take_their_own() {
+        let build = |target: &str| super::AgentBuild {
+            target: target.into(),
+            os: super::AgentOs::Windows,
+            arch: super::AgentArch::X86_64,
+            size_bytes: 1,
+            sha256: target.into(),
+        };
+        let gnu_only = [
+            build("x86_64-pc-windows-gnu"),
+            build("x86_64-unknown-linux-gnu"),
+        ];
+        let both = [
+            build("x86_64-pc-windows-gnu"),
+            build("x86_64-pc-windows-msvc"),
+        ];
+        let target = |builds, t| super::replacement_for(builds, t).map(|b| b.target.as_str());
+
+        assert_eq!(
+            target(&both, "x86_64-pc-windows-gnu"),
+            Some("x86_64-pc-windows-msvc")
+        );
+        assert_eq!(
+            target(&gnu_only, "x86_64-pc-windows-msvc"),
+            Some("x86_64-pc-windows-gnu")
+        );
+        assert_eq!(
+            target(&gnu_only, "x86_64-unknown-linux-gnu"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(target(&both, "aarch64-apple-darwin"), None);
+        assert!(super::can_replace(
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu"
+        ));
+        assert!(!super::can_replace(
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-linux-gnu"
+        ));
+    }
+
     #[test]
     fn engine_version_prefixes_end_at_component_boundaries() {
         for (installed, requested, matches) in [

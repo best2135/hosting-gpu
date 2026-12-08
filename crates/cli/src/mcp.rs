@@ -1210,9 +1210,11 @@ mod tests {
                                         tailscale_ip: Some("100.65.213.80".into()),
                                         shell: true,
                                     },
+                                    build: None,
                                 },
                                 status: HostStatus::Idle,
                                 last_seen: 100,
+                                update: Default::default(),
                             },
                             recent: vec![],
                         }])

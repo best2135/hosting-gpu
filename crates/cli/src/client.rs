@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use protocol::{
-    BlobHash, BlobList, CreateJob, CreateService, EnvVar, HostId, HostWithRecent, InputFile, Job,
+    AgentBuild, BlobHash, BlobList, CreateJob, CreateService, EnvVar, HostId, HostWithRecent, InputFile, Job,
     JobDetail, JobId, JobSpec, JobStatus, Me, Service, ServiceId, SessionRuntime, TaskId,
 };
 use serde::Serialize;
@@ -223,6 +223,25 @@ impl CoordinatorClient {
             .json()
             .await
             .context("decoding /api/me response")
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The CLI builds the coordinator serves, from `GET /api/cli/builds`.
+    pub async fn cli_builds(&self) -> anyhow::Result<Vec<AgentBuild>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/cli/builds", self.base_url))
+            .send()
+            .await
+            .context("requesting /api/cli/builds")?;
+        self.ensure_ok(resp, "GET /api/cli/builds")
+            .await?
+            .json()
+            .await
+            .context("decoding /api/cli/builds response")
     }
 
     pub async fn hosts(&self) -> anyhow::Result<Vec<HostWithRecent>> {

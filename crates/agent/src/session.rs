@@ -1,12 +1,7 @@
 //! The connection to the coordinator: hello, telemetry every second, and task
 //! dispatch with same-job GPU sharing.
 
-use std::{
-    collections::HashMap,
-    convert::Infallible,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use futures_util::stream::FuturesUnordered;
@@ -33,6 +28,7 @@ use crate::{
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
     services::Services,
     state::StateDir,
+    update::Updater,
 };
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -121,6 +117,7 @@ pub async fn run(
     state: StateDir,
     cache_dir: PathBuf,
     engines: Vec<EngineInstall>,
+    mut updater: Updater,
 ) -> anyhow::Result<()> {
     let host_id = state.host_id()?;
     let blobs = BlobStore::new(&url, cache_dir)?;
@@ -167,7 +164,7 @@ pub async fn run(
                 }
             }
         }
-        let Err(e) = connect(
+        let result = connect(
             &url,
             host_id,
             &state,
@@ -175,6 +172,7 @@ pub async fn run(
             &services,
             probes.as_mut().expect("host probes initialized"),
             &mut hardware,
+            &mut updater,
             &mut backoff,
             &mut shutdown_rx,
         )
@@ -183,7 +181,21 @@ pub async fn run(
             info!("agent stopped");
             return Ok(());
         }
-        warn!("connection to {url}: {e:#}");
+        match result {
+            Ok(SwitchBuild) => match updater.apply(&state) {
+                // A failed restart exits, and the supervisor starts the new build.
+                Ok(()) => return Err(updater.restart()),
+                Err(e) => {
+                    warn!("not updating the agent: {e:#}");
+                    continue;
+                }
+            },
+            Err(e) => warn!("connection to {url}: {e:#}"),
+        }
+        if updater.trial_expired() {
+            let e = updater.roll_back(&state);
+            warn!("rolling back the agent update failed: {e:#}");
+        }
         info!("reconnecting in {backoff:?}");
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -233,8 +245,26 @@ async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await
 }
 
-/// One session, until it fails. Any running tasks are always terminated and
-/// awaited before returning.
+/// What `self-test` checks before a running agent switches to this build:
+/// the host's hardware can be read and the coordinator's agent socket answers.
+/// It sends no hello, so the running agent's session is left alone.
+pub async fn self_test(url: &str) -> anyhow::Result<()> {
+    let mut hardware = Hardware::new()?;
+    hardware.sample();
+    let (mut socket, _) = timeout(CONNECT_TIMEOUT, connect_async_with_config(url, None, false))
+        .await
+        .context("timed out connecting")?
+        .with_context(|| format!("connecting to {url}"))?;
+    let _ = socket.close(None).await;
+    info!("self-test passed");
+    Ok(())
+}
+
+/// A session ended so the agent can switch to a verified new build.
+struct SwitchBuild;
+
+/// One session, until it fails or the host is idle with a new build ready.
+/// Any running tasks are always terminated and awaited before returning.
 #[allow(clippy::too_many_arguments)]
 async fn connect(
     url: &str,
@@ -244,9 +274,10 @@ async fn connect(
     services: &Services,
     probes: &mut HostProbes,
     hardware: &mut Hardware,
+    updater: &mut Updater,
     backoff: &mut Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> anyhow::Result<Infallible> {
+) -> anyhow::Result<SwitchBuild> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -256,7 +287,8 @@ async fn connect(
     )
     .await
     .context("timed out connecting")??;
-    let spec = hardware.spec(probes.engines.list(), probes.capabilities.clone());
+    let mut spec = hardware.spec(probes.engines.list(), probes.capabilities.clone());
+    spec.build = Some(updater.running_build());
     let runner_env = RunnerEnv {
         engines: spec.engines.clone(),
         gpu_count: spec.gpus.len(),
@@ -278,6 +310,7 @@ async fn connect(
         .context("timed out waiting for welcome")??;
     info!(owner = owner.0, "registered with coordinator");
     *backoff = MIN_BACKOFF;
+    updater.welcomed(state);
 
     let mut active = ActiveTasks::default();
     let result = session_loop(
@@ -290,6 +323,7 @@ async fn connect(
         hardware,
         &mut reported_paused,
         &mut active,
+        updater,
         shutdown_rx,
     )
     .await;
@@ -308,8 +342,9 @@ async fn session_loop(
     hardware: &mut Hardware,
     reported_paused: &mut bool,
     active: &mut ActiveTasks,
+    updater: &mut Updater,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> anyhow::Result<Infallible> {
+) -> anyhow::Result<SwitchBuild> {
     let (task_events_tx, mut task_events_rx) = mpsc::unbounded_channel::<TaskEvent>();
     // Checking an added engine can take seconds, so it runs off this loop.
     let mut engine_checks = FuturesUnordered::new();
@@ -353,7 +388,15 @@ async fn session_loop(
                 if *reported_paused != was_paused {
                     services.nudge();
                 }
+                // Sessions are tasks too, so this waits for them to end.
+                if let Some(sha256) = updater.ready(active.by_id.is_empty()) {
+                    let sha256 = sha256.to_owned();
+                    send_with_timeout(socket, &AgentMessage::Updating { sha256 }).await?;
+                    let _ = socket.close(None).await;
+                    return Ok(SwitchBuild);
+                }
             }
+            () = updater.settle() => {}
             frame = socket.next() => {
                 last_heard = Instant::now();
                 match parse(frame)? {
@@ -406,6 +449,7 @@ async fn session_loop(
                             (request_id, services.logs(service_id, tail).await)
                         });
                     }
+                    Some(CoordinatorMessage::UpdateAvailable { build }) => updater.offer(&build),
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
                     None => {}
                 }
@@ -732,6 +776,8 @@ mod tests {
             checked_at: Instant::now(),
         };
         let services = Services::start(HostId(Default::default()), state.clone(), blobs.clone());
+        let install = selfupdate::Install::new(base.join("agent"), selfupdate::Platform::CURRENT);
+        let mut updater = Updater::new(install, "test".into(), false, vec![], &url).unwrap();
         let session = connect(
             &url,
             HostId(Default::default()),
@@ -740,10 +786,14 @@ mod tests {
             &services,
             &mut probes,
             &mut hardware,
+            &mut updater,
             &mut backoff,
             &mut shutdown_rx,
         );
-        let res = timeout(limit, session).await.ok().map(|Err(e)| e);
+        let res = timeout(limit, session).await.ok().map(|ended| match ended {
+            Ok(SwitchBuild) => panic!("no update was offered"),
+            Err(e) => e,
+        });
         let _ = std::fs::remove_dir_all(&base);
         res
     }

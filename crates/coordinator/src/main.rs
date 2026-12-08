@@ -129,6 +129,7 @@ async fn run() -> anyhow::Result<()> {
     let origins = api::AllowedOrigins(args.allow_origins.into());
     let web_api = api::routes(hub.clone(), origins, files, tailnet.clone()).merge(chat);
     let dist = agent_dist::AgentDist::new(args.agent_dir);
+    tokio::spawn(offer_agent_builds(dist.clone(), hub.clone()));
     let mut app =
         authenticated_routes(hub.clone(), web_api, tailnet, identity, dist, listen.port())?;
     if args.web_dir.is_dir() {
@@ -159,6 +160,19 @@ async fn run() -> anyhow::Result<()> {
     );
     info!("coordinator state written");
     Ok(())
+}
+
+/// Tells the hub which agent builds are served, so agents hear about a new
+/// one within seconds of it being copied into `--agent-dir`.
+async fn offer_agent_builds(dist: agent_dist::AgentDist, hub: Hub) {
+    let mut scan = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        scan.tick().await;
+        match dist.builds(agent_dist::Tool::Agent).await {
+            Ok(builds) => hub.agent_builds(builds).await,
+            Err(e) => warn!("scanning agent builds: {e}"),
+        }
+    }
 }
 
 fn authenticated_routes(

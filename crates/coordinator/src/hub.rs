@@ -9,8 +9,9 @@ use std::{
 };
 
 use protocol::{
-    BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec, JobStatus, Service,
-    ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs, UserLogin,
+    AgentBuild, BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec,
+    JobStatus, Service, ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs,
+    UserLogin,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -85,6 +86,13 @@ enum Command {
     },
     Disconnected {
         conn: ConnId,
+    },
+    AgentBuilds {
+        builds: Vec<AgentBuild>,
+    },
+    AgentUpdating {
+        conn: ConnId,
+        sha256: String,
     },
     Hosts {
         reply: oneshot::Sender<Vec<HostWithRecent>>,
@@ -276,6 +284,15 @@ impl Hub {
 
     pub async fn disconnected(&self, conn: ConnId) {
         self.send(Command::Disconnected { conn }).await
+    }
+
+    /// The agent builds `--agent-dir` serves now.
+    pub async fn agent_builds(&self, builds: Vec<AgentBuild>) {
+        self.send(Command::AgentBuilds { builds }).await
+    }
+
+    pub async fn agent_updating(&self, conn: ConnId, sha256: String) {
+        self.send(Command::AgentUpdating { conn, sha256 }).await
     }
 
     pub async fn hosts(&self) -> Vec<HostWithRecent> {
@@ -652,6 +669,8 @@ async fn handle(
             Effects::default()
         }
         Command::Disconnected { conn } => registry.disconnected(conn),
+        Command::AgentBuilds { builds } => registry.set_agent_builds(builds),
+        Command::AgentUpdating { conn, sha256 } => registry.agent_updating(conn, sha256),
         Command::Hosts { reply } => {
             let _ = reply.send(registry.hosts());
             Effects::default()
@@ -1320,6 +1339,7 @@ mod tests {
             spec: spec("bobs-box"),
             status: HostStatus::Idle,
             last_seen: 1,
+            update: Default::default(),
         };
         hub.store.apply(&Write::Host(bobs)).await.unwrap();
 

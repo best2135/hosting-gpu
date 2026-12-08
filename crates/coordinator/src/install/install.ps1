@@ -63,15 +63,19 @@ __BUILDS__    }
     $quote = { param($s) "'" + ($s -replace "'", "''") + "'" }
     $runCommand = "& $(& $quote $exe) run --coordinator $AgentSocket"
     # A per-user Run entry needs no elevation, unlike a Task Scheduler logon trigger.
-    $command = "$runCommand *>> $(& $quote $log); exit `$LASTEXITCODE"
+    # The agent exits with 75 once it has swapped in a new build (or rolled one
+    # back), and this loop starts it again. Any other exit, such as Stop-Process,
+    # ends the loop.
+    $command = "`$env:HOSTING_GPU_AGENT_SUPERVISED = '1'; do { $runCommand *>> $(& $quote $log) } while (`$LASTEXITCODE -eq 75); exit `$LASTEXITCODE"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $launch = "-NoProfile -WindowStyle Hidden -EncodedCommand $encoded"
     try {
         New-ItemProperty -Path $runKey -Name 'hosting-gpu-agent' -Value "powershell.exe $launch" -PropertyType String -Force | Out-Null
         Start-Process -FilePath 'powershell.exe' -ArgumentList $launch -WindowStyle Hidden
-        Write-Host 'The agent is running and starts at every sign-in.'
+        Write-Host 'The agent is running, starts at every sign-in, and updates itself from the coordinator.'
         Write-Host "  Log:   Get-Content -Wait '$log'"
         Write-Host "  Stop:  Remove-ItemProperty -Path '$runKey' -Name hosting-gpu-agent; Stop-Process -Name hosting-gpu-agent"
+        Write-Host "  Keep this build: [Environment]::SetEnvironmentVariable('HOSTING_GPU_NO_AUTO_UPDATE', '1', 'User'), then sign out and in"
     } catch {
         Write-Warning "Couldn't set the agent to start at sign-in: $_"
         Write-Host 'Start the agent yourself with:'

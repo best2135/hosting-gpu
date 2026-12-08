@@ -156,7 +156,7 @@ impl AgentDist {
         }
     }
 
-    async fn builds(&self, tool: Tool) -> io::Result<Vec<AgentBuild>> {
+    pub async fn builds(&self, tool: Tool) -> io::Result<Vec<AgentBuild>> {
         let mut builds = Vec::new();
         for &(target, os, arch) in TARGETS {
             let Some((file, meta)) = self.open_build(tool, target, os).await? else {

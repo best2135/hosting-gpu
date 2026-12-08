@@ -548,6 +548,10 @@ async fn agent_session(hub: Hub, me: Me, peer_ip: IpAddr, mut socket: WebSocket)
                     hub.task(conn, task_id, attempt, TaskUpdate::Reclaiming(deadline_at)).await,
                 Some(AgentMessage::TaskFinished { task_id, attempt, outcome }) =>
                     hub.task(conn, task_id, attempt, TaskUpdate::Finished(outcome)).await,
+                Some(AgentMessage::Updating { sha256 }) => {
+                    info!(%hostname, sha256, "agent restarting into a new build");
+                    hub.agent_updating(conn, sha256).await
+                }
                 Some(AgentMessage::ServiceReports { reports }) => hub.service_reports(conn, reports).await,
                 Some(AgentMessage::ServiceLogs { request_id, result }) =>
                     hub.service_logs_result(conn, request_id, result).await,

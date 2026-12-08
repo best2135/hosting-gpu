@@ -2,6 +2,7 @@
 
 mod client;
 mod mcp;
+mod update;
 
 use std::{path::PathBuf, str::FromStr, time::Duration};
 
@@ -20,6 +21,7 @@ use crate::client::{
 #[derive(Parser)]
 #[command(
     name = "hosting-gpu",
+    version,
     about = "CLI & stdio MCP server for the hosting-gpu distributed GPU cluster"
 )]
 struct Args {
@@ -376,7 +378,22 @@ async fn main() -> anyhow::Result<()> {
     let client = CoordinatorClient::new(url)?;
     let as_json = args.json;
 
-    match args.command {
+    // The update runs beside the command and only replaces the file on disk.
+    if let Cmd::Mcp = args.command {
+        let updating = client.clone();
+        tokio::spawn(async move { update::report(update::run(&updating).await) });
+        return mcp::run_mcp_server(client).await;
+    }
+    let (result, updated) = tokio::join!(
+        run(args.command, client.clone(), as_json),
+        update::run(&client)
+    );
+    update::report(updated);
+    result
+}
+
+async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::Result<()> {
+    match command {
         Cmd::Mcp => mcp::run_mcp_server(client).await,
         Cmd::Whoami => {
             let me = client.me().await?;
