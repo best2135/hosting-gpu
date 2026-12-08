@@ -59,7 +59,7 @@ pub struct HostSpec {
 }
 
 /// Optional runtime capabilities detected on a host at startup.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct HostCapabilities {
     /// Docker daemon is reachable on this host.
@@ -77,6 +77,23 @@ pub struct HostCapabilities {
     /// Host's Tailscale IPv4 address if detected.
     #[serde(default)]
     pub tailscale_ip: Option<String>,
+    /// A POSIX `sh` can run scripts. Only a Windows host without Git for
+    /// Windows lacks one; agents too old to report it are assumed to have it.
+    #[serde(default = "default_true")]
+    pub shell: bool,
+}
+
+impl Default for HostCapabilities {
+    fn default() -> Self {
+        HostCapabilities {
+            docker: false,
+            docker_gpu: false,
+            ffmpeg: false,
+            python: None,
+            tailscale_ip: None,
+            shell: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

@@ -822,7 +822,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_hosts",
-            "description": "List all hosts in the hosting-gpu cluster with status (idle/busy/paused/offline), GPUs (VRAM, CUDA, util/temp), Docker/Docker-GPU/FFmpeg/Python capabilities, and installed 3D engines.",
+            "description": "List all hosts in the hosting-gpu cluster with status (idle/busy/paused/offline), GPUs (VRAM, CUDA, util/temp), Docker/Docker-GPU/FFmpeg/Python capabilities, whether `sh` can run scripts (`capabilities.shell`), and installed 3D engines.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -859,7 +859,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_script",
-            "description": "Submit a shell or Python script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Set `tasks_per_gpu` to share a GPU among this job’s tasks. Files under `$OUT_DIR` become artifacts.",
+            "description": "Submit a `sh` script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Set `tasks_per_gpu` to share a GPU among this job’s tasks. Files under `$OUT_DIR` become artifacts.",
             "inputSchema": {
                 "type": "object",
                 "required": ["script"],
@@ -1010,7 +1010,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_unity",
-            "description": "Run Unity in batch mode. Set `task_count` for sharding via `TASK_INDEX` / `TASK_COUNT` and `tasks_per_gpu` for same-job GPU sharing. Graphics are enabled by default.",
+            "description": "Run Unity in batch mode. Set `task_count` for sharding via `TASK_INDEX` / `TASK_COUNT` and `tasks_per_gpu` for same-job GPU sharing. Graphics are enabled by default and need a GPU host; `no_graphics: true` passes `-nographics` (e.g. player builds), which also runs on hosts without a GPU.",
             "inputSchema": {
                 "type": "object",
                 "required": ["execute_method"],
@@ -1023,7 +1023,7 @@ fn tool_definitions() -> Value {
                     "build_target": { "type": "string" },
                     "engine_version": { "type": "string" },
                     "extra_args": { "type": "array", "items": { "type": "string" } },
-                    "no_graphics": { "type": "boolean" },
+                    "no_graphics": { "type": "boolean", "description": "Pass `-nographics`. Such a job also runs on hosts without a GPU." },
                     "inputs": { "type": "array", "items": { "type": "string" } },
                     "target_hosts": { "type": "array", "items": { "type": "string" } }
                 }
@@ -1208,6 +1208,7 @@ mod tests {
                                         ffmpeg: true,
                                         python: Some("3.14".into()),
                                         tailscale_ip: Some("100.65.213.80".into()),
+                                        shell: true,
                                     },
                                 },
                                 status: HostStatus::Idle,

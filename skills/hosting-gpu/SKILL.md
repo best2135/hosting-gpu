@@ -18,11 +18,11 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
 1. **Inspect cluster hardware first:**
    - MCP: `list_hosts`
    - CLI: `hosting-gpu hosts`
-   - Check `status` (`idle`, `busy`, `paused`, `offline`), each GPU's `vram_gb`, `cuda` version, live `util_pct` / `temp_c`, `capabilities.docker`, `capabilities.docker_gpu`, `capabilities.ffmpeg`, `capabilities.tailscale_ip`, and installed 3D `engines`.
+   - Check `status` (`idle`, `busy`, `paused`, `offline`), each GPU's `vram_gb`, `cuda` version, live `util_pct` / `temp_c`, `capabilities.docker`, `capabilities.docker_gpu`, `capabilities.ffmpeg`, `capabilities.shell` (false on a Windows host without Git for Windows, which cannot run `run_script`), `capabilities.tailscale_ip`, and installed 3D `engines`.
 
 2. **Choose the right workload:**
    - **Quick host GPU/CPU script (`run_script` / `hosting-gpu run-script`):**
-     Best for running local Python/PyTorch/CUDA scripts or multi-shard parameter sweeps directly on a host without building a Docker image.
+     Best for running local Python/PyTorch/CUDA scripts or multi-shard parameter sweeps directly on a host without building a Docker image. The script runs under `sh -c`; Windows hosts use the `sh.exe` from Git for Windows.
      - Files/dirs passed in `inputs` are uploaded into the task work directory (`$WORK_DIR`).
      - Write all generated models, plots, metrics, JSON, or archives to **`$OUT_DIR`** so they are automatically collected as downloadable artifacts.
      - Emit `PROGRESS: 0..100` lines on stdout for live dashboard progress.
@@ -41,7 +41,7 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
    - **Always-on service (`run_service`):**
      A container pinned to one host (`host` is an id or hostname) that keeps running until stopped, such as a Discord bot or a small API. Needs `capabilities.docker`. A GPU is optional (`use_gpu`, which needs `docker_gpu`). Pass `inputs` (mounted at `/work`, the working directory), plain `env`, and `persist_data: true` for a `/data` volume that survives redeploys. Pass `service_id` to redeploy an existing service with new settings. Manage it with `list_services`, `get_service_logs`, `stop_service`, `start_service`, `restart_service` and `delete_service`. Pausing the host stops its services until it resumes.
    - **3D Engine renders (`render_blender`, `render_unreal`, `run_unity`):**
-     Upload `.blend` (+ external textures/`python_script`), Unreal MRQ specs, or Unity GPU builds (`no_graphics: false` by default so GPU lightmaps & Unity Recorder use the GPU). Blender and UE5 support `encode_video: true` with `video_fps` (`1..240`, default `24`) and `video_crf` (`0` lossless – `51`, default `18`).
+     Upload `.blend` (+ external textures/`python_script`), Unreal MRQ specs, or Unity GPU builds (`no_graphics: false` by default so GPU lightmaps & Unity Recorder use the GPU; set `no_graphics: true` for player builds, which then also run on hosts without a GPU). Blender and UE5 support `encode_video: true` with `video_fps` (`1..240`, default `24`) and `video_crf` (`0` lossless – `51`, default `18`).
 
 3. **Monitor & collect results:**
    - Poll/wait: `get_job` (or pass `wait: true` / `--wait` when launching short jobs).

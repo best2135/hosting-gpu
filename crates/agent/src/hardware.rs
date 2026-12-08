@@ -273,6 +273,7 @@ pub(crate) fn detect_capabilities(probe: &Probe) -> HostCapabilities {
             ffmpeg,
             python,
             tailscale_ip,
+            shell: crate::shell::script_shell().is_some(),
         }
     })
 }

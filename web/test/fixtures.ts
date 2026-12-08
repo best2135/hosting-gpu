@@ -23,6 +23,7 @@ export function host(id: string, status: Host["status"] = "idle"): Host {
         ffmpeg: false,
         python: null,
         tailscale_ip: null,
+        shell: true,
       },
     },
   }

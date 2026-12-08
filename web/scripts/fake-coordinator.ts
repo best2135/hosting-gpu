@@ -185,6 +185,7 @@ function caps(overrides: Partial<HostCapabilities> = {}): HostCapabilities {
     ffmpeg: false,
     python: null,
     tailscale_ip: null,
+    shell: true,
     ...overrides,
   }
 }
@@ -651,7 +652,7 @@ function specToMatchQuery(spec: JobSpec): HostMatchQuery {
     case "unreal":
       return { engine: "unreal", engineVersion: spec.engine_version }
     case "unity":
-      return { engine: "unity", engineVersion: spec.engine_version }
+      return { engine: "unity", engineVersion: spec.engine_version, noGraphics: spec.no_graphics }
     case "session":
       return {
         engine: "session",

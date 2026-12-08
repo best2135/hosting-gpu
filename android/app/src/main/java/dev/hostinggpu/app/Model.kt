@@ -106,6 +106,8 @@ data class HostCapabilities(
     val ffmpeg: Boolean = false,
     val python: String? = null,
     val tailscaleIp: String? = null,
+    /** False on a Windows host without Git for Windows, which has no `sh` for scripts. */
+    val shell: Boolean = true,
 )
 
 @Serializable

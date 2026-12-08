@@ -719,6 +719,42 @@ fn unity_shards_fill_same_job_capacity_across_hosts() {
 }
 
 #[test]
+fn only_no_graphics_unity_runs_on_a_host_with_no_gpus() {
+    use serde_json::json;
+
+    let unity = EngineInstall {
+        engine: Engine::Unity,
+        version: "6000.3.1f1".into(),
+        path: "Unity".into(),
+        source: Default::default(),
+    };
+    let mut registry = Registry::default();
+    let mut spec = task_host(&[]);
+    spec.engines.push(unity.clone());
+    let mut cpu_host = connect_spec(&mut registry, ConnId(1), host_id(1), spec, false);
+    let unity_job = |no_graphics| {
+        json!({
+            "engine": "unity", "project_dir": ".", "execute_method": "Build.Player",
+            "no_graphics": no_graphics,
+        })
+    };
+
+    let graphics = workload(&mut registry, unity_job(false), NOW.wall - 1);
+    let headless = workload(&mut registry, unity_job(true), NOW.wall);
+    schedule(&mut registry);
+    let task = assignment(&mut cpu_host);
+    assert_eq!((task.job_id, task.gpu_index), (headless.id, 0));
+    assert!(cpu_host.try_recv().is_err());
+
+    let mut spec = task_host(&[(16, None)]);
+    spec.engines.push(unity);
+    let mut gpu_host = connect_spec(&mut registry, ConnId(2), host_id(2), spec, false);
+    schedule(&mut registry);
+    assert_eq!(assignment(&mut gpu_host).job_id, graphics.id);
+    assert!(cpu_host.try_recv().is_err());
+}
+
+#[test]
 fn gpu_workloads_match_docker_vram_and_semantic_cuda_version() {
     use serde_json::json;
 

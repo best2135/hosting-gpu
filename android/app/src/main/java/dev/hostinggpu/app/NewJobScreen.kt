@@ -435,7 +435,7 @@ fun NewJobContent(
     }
 
     val minVramBytes = ((minVramState.text.toString().trim().toDoubleOrNull() ?: 0.0) * 1024 * 1024 * 1024).toLong()
-    val eligibleHosts = hosts.filter { hostMatchesEngine(it, engine.wire, useGpu, minVramBytes) }
+    val eligibleHosts = hosts.filter { hostMatchesEngine(it, engine.wire, useGpu, minVramBytes, unityNoGraphics) }
 
     Column(
         Modifier

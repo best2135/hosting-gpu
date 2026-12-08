@@ -1328,19 +1328,24 @@ impl Registry {
 
 fn eligible_slot(spec: &JobSpec, host: &HostSpec, gpu: Option<&GpuSpec>) -> bool {
     let installed = |engine, version: Option<&str>| {
-        gpu.is_some()
-            && host.engines.iter().any(|install| {
-                install.engine == engine
-                    && version.is_none_or(|v| protocol::engine_version_matches(&install.version, v))
-            })
+        host.engines.iter().any(|install| {
+            install.engine == engine
+                && version.is_none_or(|v| protocol::engine_version_matches(&install.version, v))
+        })
     };
     let (min_vram_bytes, min_cuda, gpu_required) = match spec {
-        JobSpec::Blender { .. } => return installed(Engine::Blender, None),
+        JobSpec::Blender { .. } => return gpu.is_some() && installed(Engine::Blender, None),
         JobSpec::Unreal { engine_version, .. } => {
-            return installed(Engine::Unreal, engine_version.as_deref());
+            return gpu.is_some() && installed(Engine::Unreal, engine_version.as_deref());
         }
-        JobSpec::Unity { engine_version, .. } => {
-            return installed(Engine::Unity, engine_version.as_deref());
+        // `-nographics` needs no GPU, so it may take a host's CPU slot.
+        JobSpec::Unity {
+            engine_version,
+            no_graphics,
+            ..
+        } => {
+            return (gpu.is_some() || *no_graphics)
+                && installed(Engine::Unity, engine_version.as_deref());
         }
         JobSpec::Command {
             min_vram_bytes,

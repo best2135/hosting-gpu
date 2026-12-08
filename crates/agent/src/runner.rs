@@ -375,9 +375,10 @@ fn prepare_run(
                 *whole_host,
             );
 
+            let shell = crate::shell::script_shell().ok_or(crate::shell::MISSING_SHELL)?;
             Ok(PreparedRun {
                 label: "command",
-                program: PathBuf::from("sh"),
+                program: shell,
                 args: vec![OsString::from("-c"), OsString::from(script)],
                 envs,
                 current_dir: Some(work_dir.to_path_buf()),

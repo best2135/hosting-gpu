@@ -24,7 +24,7 @@ import { historyRows, liveRows, METRICS, seriesColor, seriesFor, type Metric } f
 import { gpuSummary } from "@/lib/telemetry"
 import { useNow } from "@/lib/use-now"
 import { cn } from "@/lib/utils"
-import { hostCapabilityPills, jobProgress, WORKLOAD_META } from "@/lib/workloads"
+import { hostCapabilityPills, jobProgress, NO_SHELL_LABEL, WORKLOAD_META } from "@/lib/workloads"
 
 const RANGES = [
   { id: "1h", label: "1h", minutes: 60 },
@@ -349,6 +349,9 @@ function SpecPanel({ host, latest, isOwner }: { host: Host; latest: Telemetry | 
                 </span>
               ))}
             </div>
+          )}
+          {spec.capabilities?.shell === false && (
+            <p className="text-sm text-muted-foreground">{NO_SHELL_LABEL}</p>
           )}
           {spec.capabilities?.tailscale_ip && (
             <dl className="border-t border-border pt-1.5">

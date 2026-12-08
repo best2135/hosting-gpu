@@ -117,7 +117,9 @@ each OS it has a build for. The installer checks the download's SHA-256, then:
   `loginctl enable-linger $USER` to keep sharing while logged out.
 - **macOS:** installs `~/.local/bin/hosting-gpu-agent` and runs it as a launchd agent.
 - **Windows:** installs `%LOCALAPPDATA%\hosting-gpu\hosting-gpu-agent.exe`, adds that folder to the user PATH, and
-  adds a per-user startup entry (no admin rights needed) that starts the agent at every sign-in.
+  adds a per-user startup entry (no admin rights needed) that starts the agent at every sign-in. Script jobs run under
+  `sh`, so install [Git for Windows](https://git-scm.com/download/win) too; the agent finds its `sh.exe`. Without it,
+  the host page says so and script jobs on that host fail.
 
 Run the same line again to update. The agent detects Blender, Unreal Engine, and Unity in their standard install
 locations when it connects. For an install it misses, open the host's page in the dashboard, choose **Add engine**,
