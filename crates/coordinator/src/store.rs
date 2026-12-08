@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use anyhow::Context;
 use protocol::{
-    Artifact, BlobHash, ChatMessage, Host, HostId, HostSpec, HostStatus, Job, JobDetail, JobId, Me,
-    Member, ServiceId, Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
+    Artifact, BlobHash, ChatMessage, ChatReaction, Host, HostId, HostSpec, HostStatus, Job,
+    JobDetail, JobId, Me, Member, ServiceId, Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
 };
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
@@ -156,6 +156,83 @@ impl Store {
             }
         };
         Ok(rows.iter().map(chat_message).collect())
+    }
+
+    /// Adds `login`'s `emoji` to message `id`, or removes it if it is already
+    /// there. Returns false if there is no such message.
+    pub async fn toggle_chat_reaction(
+        &self,
+        id: i64,
+        login: &UserLogin,
+        emoji: &str,
+        at: UnixMs,
+    ) -> sqlx::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let exists = sqlx::query("SELECT 1 FROM chat_messages WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if !exists {
+            return Ok(false);
+        }
+        let removed = sqlx::query(
+            "DELETE FROM chat_reactions WHERE message_id = ? AND emoji = ? AND login = ?",
+        )
+        .bind(id)
+        .bind(emoji)
+        .bind(&login.0)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            sqlx::query(
+                "INSERT INTO chat_reactions (message_id, login, emoji, created_at_ms)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(&login.0)
+            .bind(emoji)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The reactions on the latest [`CHAT_PAGE`] messages, by message, then by
+    /// each emoji's first use.
+    pub async fn chat_reactions(&self) -> sqlx::Result<Vec<ChatReaction>> {
+        let rows = sqlx::query(
+            "SELECT message_id, emoji, login FROM chat_reactions
+             WHERE message_id >= COALESCE(
+                 (SELECT id FROM chat_messages ORDER BY id DESC LIMIT 1 OFFSET ?1 - 1), 0)
+             ORDER BY message_id, created_at_ms, rowid",
+        )
+        .bind(CHAT_PAGE)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut reactions: Vec<ChatReaction> = Vec::new();
+        for row in &rows {
+            let message_id: i64 = row.get("message_id");
+            let emoji: String = row.get("emoji");
+            let login = UserLogin(row.get("login"));
+            let found = reactions
+                .iter_mut()
+                .rev()
+                .take_while(|reaction| reaction.message_id == message_id)
+                .find(|reaction| reaction.emoji == emoji);
+            match found {
+                Some(reaction) => reaction.logins.push(login),
+                None => reactions.push(ChatReaction {
+                    message_id,
+                    emoji,
+                    logins: vec![login],
+                }),
+            }
+        }
+        Ok(reactions)
     }
 
     /// The people's messages since the last one before `id` that tagged the bot,
@@ -842,7 +919,10 @@ mod tests {
             .await
             .unwrap();
         store
-            .record_member(&person("alice@github", "Alice L", Some("https://a/p.png")), 3_000)
+            .record_member(
+                &person("alice@github", "Alice L", Some("https://a/p.png")),
+                3_000,
+            )
             .await
             .unwrap();
         // A late write from a stale cache entry never moves last_seen back.

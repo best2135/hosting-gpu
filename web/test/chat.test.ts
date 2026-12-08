@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { ChatMessage } from "../src/gen/ChatMessage.ts"
-import { completeMention, mentionStart, mentionsBot, mergeMessages, segments, startsGroup } from "../src/lib/chat.ts"
+import { completeMention, mentionStart, mentionsBot, mergeMessages, reactionsByMessage, segments, startsGroup } from "../src/lib/chat.ts"
 
 function message(id: number, author: string | null, minutes = 0): ChatMessage {
   return { id, author, display_name: author ?? "T3 Code", text: `m${id}`, created_at_ms: minutes * 60_000, to_bot: false }
@@ -49,4 +49,15 @@ test("startsGroup breaks on a new sender or a five-minute gap", () => {
   assert.ok(!startsGroup(message(2, "a", 4), message(1, "a")))
   assert.ok(startsGroup(message(2, "a", 6), message(1, "a")))
   assert.ok(startsGroup(message(2, null), message(1, "a")))
+})
+
+test("reactionsByMessage groups by message and keeps the coordinator's order", () => {
+  const byMessage = reactionsByMessage([
+    { message_id: 1, emoji: "🎉", logins: ["a"] },
+    { message_id: 1, emoji: "👍", logins: ["b", "a"] },
+    { message_id: 3, emoji: "❤️", logins: ["c"] },
+  ])
+  assert.deepEqual([...byMessage.keys()], [1, 3])
+  assert.deepEqual(byMessage.get(1)?.map((r) => r.emoji), ["🎉", "👍"])
+  assert.equal(byMessage.get(2), undefined)
 })

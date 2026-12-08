@@ -289,7 +289,16 @@ data class InputFile(
 data class BlobList(val hashes: List<String>)
 
 @Serializable
-data class ChatState(val messages: List<ChatMessage> = emptyList(), val bot: ChatBot = ChatBot.Unavailable)
+data class ChatState(
+    val messages: List<ChatMessage> = emptyList(),
+    val bot: ChatBot = ChatBot.Unavailable,
+    /** Every reaction on the latest messages, whatever `after` asked for. */
+    val reactions: List<ChatReaction> = emptyList(),
+)
+
+/** One emoji on one chat message, and who reacted with it, oldest first. */
+@Serializable
+data class ChatReaction(val messageId: Long, val emoji: String, val logins: List<String> = emptyList())
 
 /** A null [author] is the bot. */
 @Serializable

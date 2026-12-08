@@ -148,6 +148,7 @@ class ScreenshotTest(private val dark: Boolean) {
         ChatContent(
             chat.messages, chat.bot, null, "dhruv@github", Fixtures.members.associateBy { m -> m.login }, emptyList(),
             TextFieldState("Could you sort jobs by GPU? @t"), null, it, topBar, now = chat.messages.maxOf { m -> m.createdAtMs },
+            reactions = chat.reactions.groupBy { r -> r.messageId },
         ) {}
     }
 

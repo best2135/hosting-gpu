@@ -1,4 +1,4 @@
-import { ArrowUp, Bot, LoaderCircle, MessagesSquare } from "lucide-react"
+import { ArrowUp, Bot, Copy, LoaderCircle, MessagesSquare, SmilePlus } from "lucide-react"
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { useDashboard } from "@/app/dashboard-context"
 import { MemberAvatar } from "@/components/team/member-avatar"
@@ -6,14 +6,17 @@ import { Button } from "@/components/ui/button"
 import { EmptyState, surface } from "@/components/ui/section-card"
 import type { ChatBot } from "@/gen/ChatBot"
 import type { ChatMessage } from "@/gen/ChatMessage"
+import type { ChatReaction } from "@/gen/ChatReaction"
 import type { Member } from "@/gen/Member"
-import { fetchChat, sendChatMessage, useJson } from "@/lib/api"
+import { fetchChat, sendChatMessage, toggleChatReaction, useJson } from "@/lib/api"
 import {
   BOT_HANDLE,
   completeMention,
   formatChatTime,
   mentionStart,
   mergeMessages,
+  QUICK_REACTIONS,
+  reactionsByMessage,
   segments,
   startsGroup,
 } from "@/lib/chat"
@@ -21,6 +24,17 @@ import { cn } from "@/lib/utils"
 
 const POLL_MS = 2_000
 const BOT_NAME = "T3 Code"
+const LONG_PRESS_MS = 450
+
+/** What a message needs to show and change its reactions. */
+type Reacting = {
+  reactions: ChatReaction[]
+  login: string | undefined
+  nameOf: (login: string) => string
+  picking: boolean
+  onPick: (open: boolean) => void
+  onReact: (emoji: string) => void
+}
 
 type Pending = { key: number; text: string }
 
@@ -64,21 +78,126 @@ function ChatAvatar({ message, member }: { message: ChatMessage; member: Member 
   )
 }
 
-function OwnBubble({ text, time, header, pending }: { text: string; time?: string; header: boolean; pending?: boolean }) {
+/** The bubble, opening the reaction picker on a long press, a right click or the hover button. */
+function Reactable({ text, own, reacting, children }: { text: string; own?: boolean; reacting: Reacting; children: ReactNode }) {
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const cancel = () => clearTimeout(timer.current)
+  const { picking, onPick, onReact } = reacting
+  useEffect(() => cancel, [])
+
+  return (
+    <div className={cn("group/bubble relative flex max-w-full items-center gap-1", own && "flex-row-reverse")}>
+      <div
+        className="max-w-full [-webkit-touch-callout:none]"
+        onPointerDown={(event) => {
+          if (event.pointerType === "mouse") return
+          cancel()
+          timer.current = setTimeout(() => onPick(true), LONG_PRESS_MS)
+        }}
+        onPointerUp={cancel}
+        onPointerMove={cancel}
+        onPointerCancel={cancel}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          cancel()
+          onPick(true)
+        }}
+      >{children}</div>
+      <button type="button" aria-label="Add reaction" onClick={() => onPick(!picking)}
+        className="shrink-0 rounded-full p-1 text-muted-foreground opacity-0 transition-opacity group-hover/bubble:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100 pointer-coarse:hidden">
+        <SmilePlus className="size-4" />
+      </button>
+      {picking && (
+        <>
+          <div aria-hidden className="fixed inset-0 z-20" onClick={() => onPick(false)} />
+          <div role="menu" aria-label="React"
+            className={cn("absolute bottom-full z-30 mb-1.5 flex items-center gap-0.5 rounded-full border bg-popover p-1 text-popover-foreground shadow-lg", own ? "right-0" : "left-0")}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") onPick(false)
+            }}>
+            {QUICK_REACTIONS.map((emoji, index) => (
+              <button key={emoji} type="button" role="menuitem" autoFocus={index === 0} aria-label={`React ${emoji}`}
+                onClick={() => {
+                  onReact(emoji)
+                  onPick(false)
+                }}
+                className="grid size-9 place-items-center rounded-full text-lg transition-transform hover:scale-115 hover:bg-muted focus-visible:bg-muted focus-visible:outline-none">
+                {emoji}
+              </button>
+            ))}
+            <span aria-hidden className="mx-0.5 h-6 w-px bg-border" />
+            <button type="button" role="menuitem" aria-label="Copy text"
+              onClick={() => {
+                void navigator.clipboard?.writeText(text)
+                onPick(false)
+              }}
+              className="grid size-9 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:bg-muted focus-visible:outline-none">
+              <Copy className="size-4" />
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+/** One chip per emoji, with its count, that adds or takes back the viewer's own. */
+function ReactionChips({ reacting, own }: { reacting: Reacting; own?: boolean }) {
+  const { reactions, login, nameOf, onReact } = reacting
+  if (reactions.length === 0) return null
+  return (
+    <div className={cn("flex flex-wrap gap-1 px-1", own && "justify-end")}>
+      {reactions.map((reaction) => {
+        const mine = login !== undefined && reaction.logins.includes(login)
+        const names = reaction.logins.map(nameOf).join(", ")
+        return (
+          <button key={reaction.emoji} type="button" aria-pressed={mine} title={`${names} reacted with ${reaction.emoji}`}
+            aria-label={`${reaction.emoji} ${reaction.logins.length}, from ${names}`}
+            onClick={() => onReact(reaction.emoji)}
+            className={cn(
+              "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs tabular-nums transition-colors",
+              mine ? "border-primary/50 bg-primary/10 font-medium text-foreground" : "bg-card text-muted-foreground hover:bg-muted",
+            )}>
+            <span className="text-sm/none">{reaction.emoji}</span>{reaction.logins.length}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function OwnBubble({ text, time, header, pending, reacting }: {
+  text: string
+  time?: string
+  header: boolean
+  pending?: boolean
+  reacting?: Reacting
+}) {
+  const bubble = (
+    <p className={cn(
+      "rounded-2xl rounded-br-md bg-primary px-3.5 py-2 text-sm/6 whitespace-pre-wrap text-primary-foreground wrap-anywhere",
+      pending && "opacity-60",
+    )}><RichText text={text} own /></p>
+  )
   return (
     <li className={cn("flex flex-col items-end gap-1", header && "pt-3")}>
       {header && (
         <span className="px-1 text-xs text-muted-foreground">{pending ? "Sending…" : time}</span>
       )}
-      <p className={cn(
-        "max-w-[85%] rounded-2xl rounded-br-md bg-primary px-3.5 py-2 text-sm/6 whitespace-pre-wrap text-primary-foreground wrap-anywhere sm:max-w-[75%]",
-        pending && "opacity-60",
-      )}><RichText text={text} own /></p>
+      <div className="flex max-w-[85%] flex-col items-end gap-1 sm:max-w-[75%]">
+        {reacting ? <Reactable text={text} own reacting={reacting}>{bubble}</Reactable> : bubble}
+        {reacting && <ReactionChips reacting={reacting} own />}
+      </div>
     </li>
   )
 }
 
-function OtherBubble({ message, member, header }: { message: ChatMessage; member: Member | undefined; header: boolean }) {
+function OtherBubble({ message, member, header, reacting }: {
+  message: ChatMessage
+  member: Member | undefined
+  header: boolean
+  reacting: Reacting
+}) {
   const bot = message.author === null
   return (
     <li className={cn("flex gap-2.5", header && "pt-3")}>
@@ -90,11 +209,14 @@ function OtherBubble({ message, member, header }: { message: ChatMessage; member
             <span className="text-muted-foreground">{formatChatTime(message.created_at_ms)}</span>
           </span>
         )}
-        <p className={cn(
-          "max-w-full rounded-2xl px-3.5 py-2 text-sm/6 whitespace-pre-wrap wrap-anywhere",
-          header && "rounded-tl-md",
-          bot ? "border bg-card" : "bg-muted",
-        )}><RichText text={message.text} /></p>
+        <Reactable text={message.text} reacting={reacting}>
+          <p className={cn(
+            "max-w-full rounded-2xl px-3.5 py-2 text-sm/6 whitespace-pre-wrap wrap-anywhere",
+            header && "rounded-tl-md",
+            bot ? "border bg-card" : "bg-muted",
+          )}><RichText text={message.text} /></p>
+        </Reactable>
+        <ReactionChips reacting={reacting} />
       </div>
     </li>
   )
@@ -252,6 +374,8 @@ export function ChatPage() {
   const { me } = useDashboard()
   const { remote: members, refresh: refreshMembers } = useJson<Member[]>("/api/members")
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [reactions, setReactions] = useState<Map<number, ChatReaction[]>>(new Map())
+  const [picking, setPicking] = useState<number | null>(null)
   const [bot, setBot] = useState<ChatBot>()
   const [loadError, setLoadError] = useState<string>()
   const [sendError, setSendError] = useState<string>()
@@ -274,6 +398,7 @@ export function ChatPage() {
         const last = state.messages.at(-1)
         if (last) cursor.current = Math.max(cursor.current ?? 0, last.id)
         setMessages((current) => mergeMessages(current, state.messages))
+        setReactions(reactionsByMessage(state.reactions))
         setBot(state.bot)
         setLoadError(undefined)
       } catch (error) {
@@ -313,6 +438,28 @@ export function ChatPage() {
     }
   }
 
+  async function react(id: number, emoji: string) {
+    setSendError(undefined)
+    try {
+      const updated = await toggleChatReaction(id, emoji)
+      setReactions((current) => new Map(current).set(id, updated))
+    } catch (error) {
+      setSendError(`Couldn’t react with ${emoji}. ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const nameOf = (author: string) => author === login
+    ? "You"
+    : roster.get(author)?.display_name ?? messages.find((message) => message.author === author)?.display_name ?? author
+  const reactingTo = (message: ChatMessage): Reacting => ({
+    reactions: reactions.get(message.id) ?? [],
+    login,
+    nameOf,
+    picking: picking === message.id,
+    onPick: (open) => setPicking(open ? message.id : null),
+    onReact: (emoji) => void react(message.id, emoji),
+  })
+
   const loaded = bot !== undefined
   const lastOwn = messages.at(-1)?.author === login && login !== undefined
 
@@ -339,9 +486,9 @@ export function ChatPage() {
                 const header = startsGroup(message, messages[index - 1])
                 return message.author !== null && message.author === login ? (
                   <OwnBubble key={message.id} text={message.text} header={header}
-                    time={formatChatTime(message.created_at_ms)} />
+                    time={formatChatTime(message.created_at_ms)} reacting={reactingTo(message)} />
                 ) : (
-                  <OtherBubble key={message.id} message={message} header={header}
+                  <OtherBubble key={message.id} message={message} header={header} reacting={reactingTo(message)}
                     member={message.author === null ? undefined : roster.get(message.author)} />
                 )
               })}

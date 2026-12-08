@@ -23,6 +23,7 @@ import type { HostSpec } from "../src/gen/HostSpec.ts"
 import type { HostWithRecent } from "../src/gen/HostWithRecent.ts"
 import type { ChatBot } from "../src/gen/ChatBot.ts"
 import type { ChatMessage } from "../src/gen/ChatMessage.ts"
+import type { ChatReaction } from "../src/gen/ChatReaction.ts"
 import type { ChatState } from "../src/gen/ChatState.ts"
 import { mentionsBot } from "../src/lib/chat.ts"
 import type { Job } from "../src/gen/Job.ts"
@@ -2108,6 +2109,21 @@ chat(login, me.display_name, "Nice, that's much easier to scan.", 40)
 chat("nina@github", "Nina Okafor", "Thanks! Could the job form also say how much VRAM each host has? @t3", 12)
 chat(null, "T3 Code", "Opened https://github.com/example/hosting-gpu/pull/43. The host picker now shows VRAM next to the GPU model.", 6)
 let botRuns = 0
+// Oldest first, like the coordinator orders them.
+const chatReactions: ChatReaction[] = [
+  { message_id: 4, emoji: "🎉", logins: ["maya@github", "alex@github"] },
+  { message_id: 7, emoji: "👍", logins: ["nina@github"] },
+]
+function toggleReaction(message_id: number, emoji: string, who: string): ChatReaction[] {
+  const at = chatReactions.findIndex((r) => r.message_id === message_id && r.emoji === emoji)
+  const found = chatReactions[at]
+  if (!found) chatReactions.push({ message_id, emoji, logins: [who] })
+  else if (!found.logins.includes(who)) found.logins.push(who)
+  else if (found.logins.length > 1) found.logins = found.logins.filter((l) => l !== who)
+  else chatReactions.splice(at, 1)
+  chatReactions.sort((a, b) => a.message_id - b.message_id)
+  return chatReactions.filter((r) => r.message_id === message_id)
+}
 
 // Always-on services. The fake host "runs" each one: the state follows the
 // host's status, and a crashing service counts restarts.
@@ -2257,7 +2273,18 @@ const server = createServer(async (request, response) => {
     const after = Number(searchParams.get("after") ?? Number.NaN)
     const messages = Number.isNaN(after) ? chatMessages.slice(-200) : chatMessages.filter((m) => m.id > after).slice(0, 200)
     const bot: ChatBot = botRuns > 0 ? "working" : "idle"
-    return json(response, 200, { messages, bot } satisfies ChatState)
+    const oldest = chatMessages.at(-200)?.id ?? 0
+    const reactions = chatReactions.filter((r) => r.message_id >= oldest)
+    return json(response, 200, { messages, bot, reactions } satisfies ChatState)
+  }
+  const reactRoute = /^\/api\/chat\/(\d+)\/reactions$/.exec(pathname)
+  if (request.method === "POST" && reactRoute) {
+    const id = Number(reactRoute[1])
+    const payload = await readJson<{ emoji?: unknown }>(request)
+    const emoji = typeof payload?.emoji === "string" ? payload.emoji.trim() : ""
+    if (!emoji || /\s/.test(emoji)) return text(response, 400, "Pick one emoji.")
+    if (!chatMessages.some((m) => m.id === id)) return text(response, 404, "No such message.")
+    return json(response, 200, toggleReaction(id, emoji, login))
   }
   if (request.method === "POST" && pathname === "/api/chat") {
     const payload = await readJson<unknown>(request)

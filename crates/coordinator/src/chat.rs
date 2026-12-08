@@ -15,11 +15,11 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::get,
 };
-use protocol::{ChatBot, ChatMessage, ChatState, Me};
+use protocol::{ChatBot, ChatMessage, ChatReaction, ChatState, Me};
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, task::JoinHandle, time::timeout};
 
@@ -36,6 +36,8 @@ const TITLE: &str = "hosting-gpu chat";
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 const CACHE_TTL: Duration = Duration::from_secs(2);
+/// Room for one emoji, even a family or flag sequence.
+const MAX_EMOJI_BYTES: usize = 64;
 const PREAMBLE: &str = "You are T3 Code, the bot in the hosting-gpu group chat for the friends who share this GPU tailnet. \
 You only see the chat messages that tag you. Each is prefixed [from <login>], sometimes after a \"Recent chat:\" block with the messages since the previous tag, for context. \
 Your replies are posted to the group chat, so keep them short and plain. \
@@ -116,6 +118,7 @@ impl Chat {
     ) -> Router {
         Router::new()
             .route("/chat", get(show).post(post))
+            .route("/chat/{id}/reactions", axum::routing::post(react))
             .with_state(Self {
                 store,
                 bin,
@@ -299,6 +302,24 @@ impl Chat {
         Ok((message, forward))
     }
 
+    /// Adds `caller`'s `emoji` to message `id`, or takes it back.
+    async fn react(&self, caller: &Me, id: i64, emoji: &str) -> Result<(), ApiError> {
+        let emoji = emoji.trim();
+        if emoji.is_empty() || emoji.len() > MAX_EMOJI_BYTES || emoji.contains(char::is_whitespace)
+        {
+            return Err((StatusCode::BAD_REQUEST, "Pick one emoji.".into()));
+        }
+        let found = self
+            .store
+            .toggle_chat_reaction(id, &caller.login, emoji, now_ms())
+            .await
+            .map_err(internal)?;
+        if !found {
+            return Err((StatusCode::NOT_FOUND, "No such message.".into()));
+        }
+        Ok(())
+    }
+
     /// A failure becomes the bot's reply, since the sender may have left by then.
     fn forward(&self, message: ChatMessage) -> JoinHandle<()> {
         self.forwarding.fetch_add(1, Ordering::SeqCst);
@@ -419,7 +440,12 @@ async fn show(
         .chat_messages(page.after)
         .await
         .map_err(internal)?;
-    Ok(Json(ChatState { messages, bot }))
+    let reactions = chat.store.chat_reactions().await.map_err(internal)?;
+    Ok(Json(ChatState {
+        messages,
+        bot,
+        reactions,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -439,6 +465,28 @@ async fn post(
 ) -> Result<(StatusCode, Json<ChatMessage>), ApiError> {
     let (message, _) = chat.post(&caller, &body.text).await?;
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+#[derive(Deserialize)]
+struct NewReaction {
+    emoji: String,
+}
+
+/// Toggles the caller's reaction, answering with the message's reactions after it.
+async fn react(
+    State(chat): State<Chat>,
+    Extension(caller): Extension<Me>,
+    Path(id): Path<i64>,
+    Json(body): Json<NewReaction>,
+) -> Result<Json<Vec<ChatReaction>>, ApiError> {
+    chat.react(&caller, id, &body.emoji).await?;
+    let reactions = chat.store.chat_reactions().await.map_err(internal)?;
+    Ok(Json(
+        reactions
+            .into_iter()
+            .filter(|reaction| reaction.message_id == id)
+            .collect(),
+    ))
 }
 
 /// Whether `text` tags the bot: [`HANDLE`] in any case, not inside a word or an email address.
@@ -698,6 +746,63 @@ mod tests {
             thread.unseen(&at("r0", 3)),
             (vec!["one", "two"], at("r1", 2))
         );
+    }
+
+    #[tokio::test]
+    async fn reactions_toggle_per_person_and_emoji() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = test_chat(fake_cli(dir.path(), "exit 1\n")).await;
+        let first = say(&chat, "alice@github", "render done").await;
+        let second = say(&chat, "bob@github", "nice").await;
+        let (alice, bob) = (person("alice@github"), person("bob@github"));
+        chat.react(&bob, first.id, "👍").await.unwrap();
+        chat.react(&alice, first.id, "🎉").await.unwrap();
+        chat.react(&alice, first.id, "👍").await.unwrap();
+        chat.react(&alice, second.id, "❤️").await.unwrap();
+        let summary = |reactions: Vec<ChatReaction>| -> Vec<(i64, String, Vec<String>)> {
+            reactions
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.message_id,
+                        r.emoji,
+                        r.logins.into_iter().map(|l| l.0).collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            summary(chat.store.chat_reactions().await.unwrap()),
+            [
+                (
+                    first.id,
+                    "👍".into(),
+                    vec!["bob@github".into(), "alice@github".into()]
+                ),
+                (first.id, "🎉".into(), vec!["alice@github".into()]),
+                (second.id, "❤️".into(), vec!["alice@github".into()]),
+            ],
+        );
+        // Reacting again takes it back, and the emoji's order follows its oldest remaining use.
+        chat.react(&bob, first.id, "👍").await.unwrap();
+        chat.react(&alice, second.id, "❤️").await.unwrap();
+        assert_eq!(
+            summary(chat.store.chat_reactions().await.unwrap()),
+            [
+                (first.id, "🎉".into(), vec!["alice@github".into()]),
+                (first.id, "👍".into(), vec!["alice@github".into()]),
+            ],
+        );
+        assert_eq!(
+            chat.react(&bob, 999, "👍").await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        for bad in ["", " ", "a b"] {
+            assert_eq!(
+                chat.react(&bob, first.id, bad).await.unwrap_err().0,
+                StatusCode::BAD_REQUEST
+            );
+        }
     }
 
     #[tokio::test]
