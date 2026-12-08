@@ -175,7 +175,7 @@ impl Updater {
     /// Starts preparing `build` unless it is this binary, was rolled back,
     /// recently failed, or is already being prepared.
     pub fn offer(&mut self, build: &AgentBuild) {
-        if !self.enabled || build.target != selfupdate::TARGET {
+        if !self.enabled || !protocol::can_replace(&build.target, selfupdate::TARGET) {
             return;
         }
         let sha = build.sha256.as_str();

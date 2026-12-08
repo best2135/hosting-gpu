@@ -28,7 +28,7 @@ enum Plan<'a> {
 }
 
 fn plan<'a>(builds: &'a [AgentBuild], target: &str, running_sha256: &str) -> Plan<'a> {
-    match builds.iter().find(|b| b.target == target) {
+    match protocol::replacement_for(builds, target) {
         None => Plan::NoBuild,
         Some(b) if b.sha256 == running_sha256 => Plan::UpToDate,
         Some(b) => Plan::Replace(b),
@@ -154,8 +154,9 @@ mod tests {
             Plan::UpToDate
         );
         assert_eq!(
-            plan(&builds, "x86_64-pc-windows-gnu", "aa"),
-            Plan::Replace(&builds[1])
+            plan(&builds, "x86_64-pc-windows-msvc", "aa"),
+            Plan::Replace(&builds[1]),
+            "an MSVC binary takes the GNU build when it is the only one"
         );
         assert_eq!(plan(&builds, "aarch64-apple-darwin", "aa"), Plan::NoBuild);
         assert_eq!(plan(&[], "x86_64-unknown-linux-gnu", "aa"), Plan::NoBuild);

@@ -250,14 +250,25 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("starting {}", program.display()))?;
+        .kill_on_drop(true);
+    let mut attempts = 0;
+    let child = loop {
+        match command.spawn() {
+            // A process forked elsewhere in this program while the download
+            // was open for writing holds it until that process execs.
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            spawned => break spawned.with_context(|| format!("starting {}", program.display()))?,
+        }
+    };
     let output = tokio::time::timeout(limit, child.wait_with_output())
         .await
         .with_context(|| format!("{} did not finish within {limit:?}", program.display()))??;

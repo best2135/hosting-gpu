@@ -596,6 +596,27 @@ pub struct AgentBuild {
     pub sha256: String,
 }
 
+/// Windows x64 targets, most preferred first. Either build runs on any
+/// Windows x64 machine, and install.ps1 and install-mcp.ps1 prefer MSVC.
+const WINDOWS_X64: [&str; 2] = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"];
+
+/// Whether a build for `build_target` may replace a binary built for `target`.
+pub fn can_replace(build_target: &str, target: &str) -> bool {
+    build_target == target || (WINDOWS_X64.contains(&build_target) && WINDOWS_X64.contains(&target))
+}
+
+/// The build in `builds` that should replace a binary built for `target`. A
+/// Windows binary takes the MSVC build when there is one, so a GNU build made
+/// locally moves to CI's MSVC build.
+pub fn replacement_for<'a>(builds: &'a [AgentBuild], target: &str) -> Option<&'a AgentBuild> {
+    let find = |t: &str| builds.iter().find(|b| b.target == t);
+    if WINDOWS_X64.contains(&target) {
+        WINDOWS_X64.into_iter().find_map(find)
+    } else {
+        find(target)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -615,6 +636,48 @@ pub enum AgentArch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_binaries_prefer_the_msvc_build_and_others_take_their_own() {
+        let build = |target: &str| super::AgentBuild {
+            target: target.into(),
+            os: super::AgentOs::Windows,
+            arch: super::AgentArch::X86_64,
+            size_bytes: 1,
+            sha256: target.into(),
+        };
+        let gnu_only = [
+            build("x86_64-pc-windows-gnu"),
+            build("x86_64-unknown-linux-gnu"),
+        ];
+        let both = [
+            build("x86_64-pc-windows-gnu"),
+            build("x86_64-pc-windows-msvc"),
+        ];
+        let target = |builds, t| super::replacement_for(builds, t).map(|b| b.target.as_str());
+
+        assert_eq!(
+            target(&both, "x86_64-pc-windows-gnu"),
+            Some("x86_64-pc-windows-msvc")
+        );
+        assert_eq!(
+            target(&gnu_only, "x86_64-pc-windows-msvc"),
+            Some("x86_64-pc-windows-gnu")
+        );
+        assert_eq!(
+            target(&gnu_only, "x86_64-unknown-linux-gnu"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(target(&both, "aarch64-apple-darwin"), None);
+        assert!(super::can_replace(
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu"
+        ));
+        assert!(!super::can_replace(
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-linux-gnu"
+        ));
+    }
+
     #[test]
     fn engine_version_prefixes_end_at_component_boundaries() {
         for (installed, requested, matches) in [

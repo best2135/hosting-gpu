@@ -5,18 +5,24 @@
 #
 #   curl -fsSL __COORDINATOR_HTTP__/install.sh | sh
 #   curl -fsSL __COORDINATOR_HTTP__/install.sh | sh -s -- --no-service
+#   curl -fsSL __COORDINATOR_HTTP__/install.sh | sh -s -- --no-auto-update
+#
+# The agent then updates itself whenever the coordinator serves a new build,
+# unless --no-auto-update was given.
 main() {
   set -eu
 
   coordinator='__COORDINATOR_HTTP__'
   agent_socket='__AGENT_SOCKET__'
   service=1
+  update_flag=
 
   for arg in "$@"; do
     case $arg in
       --no-service) service=0 ;;
+      --no-auto-update) update_flag=' --no-auto-update' ;;
       *)
-        echo "unknown option: $arg (the only option is --no-service)" >&2
+        echo "unknown option: $arg (options are --no-service and --no-auto-update)" >&2
         exit 2
         ;;
     esac
@@ -84,7 +90,7 @@ __BUILDS__    *) ;;
     *) say "Add $bin_dir to your PATH to run hosting-gpu-agent pause and resume by name." ;;
   esac
 
-  run_command="\"\$HOME/.local/bin/hosting-gpu-agent\" run --coordinator $agent_socket"
+  run_command="\"\$HOME/.local/bin/hosting-gpu-agent\" run --coordinator $agent_socket$update_flag"
 
   systemd_escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g'; }
   xml_escape() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
@@ -98,7 +104,7 @@ __BUILDS__    *) ;;
 Description=hosting-gpu agent, sharing this machine with $coordinator
 
 [Service]
-ExecStart=:"$(systemd_escape "$bin")" run --coordinator $agent_socket
+ExecStart=:"$(systemd_escape "$bin")" run --coordinator $agent_socket$update_flag
 Environment="PATH=$(systemd_escape "$PATH")"
 Restart=always
 RestartSec=5
@@ -133,7 +139,8 @@ EOF
     <string>$(xml_escape "$bin")</string>
     <string>run</string>
     <string>--coordinator</string>
-    <string>$agent_socket</string>
+    <string>$agent_socket</string>${update_flag:+
+    <string>--no-auto-update</string>}
   </array>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>$(xml_escape "$PATH")</string></dict>

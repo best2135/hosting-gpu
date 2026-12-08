@@ -112,12 +112,12 @@ impl Entry {
     /// Recomputes `update` against the served builds, and offers an online
     /// agent a build it should switch to and has not been offered yet.
     /// Returns whether `update` changed.
-    fn refresh_update(&mut self, builds: &HashMap<String, AgentBuild>) -> bool {
+    fn refresh_update(&mut self, builds: &[AgentBuild]) -> bool {
         let latest = self
             .spec
             .build
             .as_ref()
-            .and_then(|running| builds.get(&running.target));
+            .and_then(|running| protocol::replacement_for(builds, &running.target));
         let update = update_state(&self.spec, latest, self.updating_to.as_deref());
         if let (AgentUpdate::Pending, Some(build), Presence::Online(online)) =
             (update, latest, &mut self.presence)
@@ -313,8 +313,8 @@ pub struct Registry {
     services: BTreeMap<ServiceId, ServiceRecord>,
     /// The last report about each service from the agent of its host.
     service_reports: HashMap<ServiceId, ServiceReport>,
-    /// The agent build served for each target triple.
-    agent_builds: HashMap<String, AgentBuild>,
+    /// The agent builds served, one per target triple.
+    agent_builds: Vec<AgentBuild>,
 }
 
 impl Registry {
@@ -506,7 +506,6 @@ impl Registry {
     /// The agent builds now served. Online agents of a host with a different
     /// build hear about it, and browsers see each host whose state changed.
     pub fn set_agent_builds(&mut self, builds: Vec<AgentBuild>) -> Effects {
-        let builds: HashMap<_, _> = builds.into_iter().map(|b| (b.target.clone(), b)).collect();
         if builds == self.agent_builds {
             return Effects::default();
         }
