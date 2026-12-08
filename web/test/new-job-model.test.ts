@@ -258,7 +258,7 @@ test("unreal and unity specs and validation", () => {
     extra_args: ["-buildVersion", "1 2"],
     no_graphics: true,
   })
-  assert.deepEqual(matchQueryFor("unity", d), { engine: "unity", engineVersion: "6000" })
+  assert.deepEqual(matchQueryFor("unity", d), { engine: "unity", engineVersion: "6000", noGraphics: true })
   assert.equal(engineError("unreal", initialDrafts()), "Enter the .uproject path.")
   assert.equal(engineError("unity", drafts((d) => (d.unity.projectDir = "../x"))), "Project dir must be '.' or a safe relative path.")
   assert.equal(engineError("unity", drafts((d) => (d.unity.executeMethod = ""))), "Enter an -executeMethod (e.g. BuildScript.PerformBuild).")

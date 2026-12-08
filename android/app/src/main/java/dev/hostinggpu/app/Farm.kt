@@ -145,14 +145,23 @@ fun isImageArtifact(relPath: String): Boolean {
 }
 
 /** Matches `hostMatchesWorkload` on the web for live eligibility checks in the New Job form. */
-fun hostMatchesEngine(host: Host, engine: String, useGpu: Boolean = true, minVramBytes: Long = 0L): Boolean {
+fun hostMatchesEngine(
+    host: Host,
+    engine: String,
+    useGpu: Boolean = true,
+    minVramBytes: Long = 0L,
+    noGraphics: Boolean = false,
+): Boolean {
     if (host.status == HostStatus.Offline || host.status == HostStatus.Paused) return false
     val spec = host.spec
     val caps = spec.capabilities
     val maxGpuVram = spec.gpus.maxOfOrNull { it.vramBytes } ?: 0L
     return when (engine) {
-        "blender", "unreal", "unity" -> spec.engines.any { it.engine == engine }
-        "command" -> minVramBytes <= 0L || maxGpuVram >= minVramBytes
+        // Only Unity with -nographics runs without a GPU.
+        "blender", "unreal", "unity" ->
+            spec.engines.any { it.engine == engine } &&
+                (spec.gpus.isNotEmpty() || (engine == "unity" && noGraphics))
+        "command" -> caps.shell && (minVramBytes <= 0L || maxGpuVram >= minVramBytes)
         "container", "session", "distributed" -> {
             if (!caps.docker) return false
             if (useGpu && !caps.dockerGpu) return false

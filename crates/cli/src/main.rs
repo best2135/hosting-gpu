@@ -310,6 +310,7 @@ enum Cmd {
         target_hosts: Vec<String>,
     },
     /// Submit a Unity batchmode build or GPU render/lightmap job.
+    /// With `--no-graphics` it also runs on hosts without a GPU.
     RunUnity {
         /// Number of Unity tasks. Use TASK_INDEX and TASK_COUNT to split the work.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=256))]
@@ -442,12 +443,13 @@ async fn main() -> anyhow::Result<()> {
                         .join(",")
                 };
                 println!(
-                    "{} ({})  status={status}  docker={} docker_gpu={} ffmpeg={} tailnet={}  engines=[{engines}]  gpus=[{gpus}]",
+                    "{} ({})  status={status}  docker={} docker_gpu={} ffmpeg={} sh={} tailnet={}  engines=[{engines}]  gpus=[{gpus}]",
                     h.spec.hostname,
                     h.id.0,
                     caps.docker,
                     caps.docker_gpu,
                     caps.ffmpeg,
+                    caps.shell,
                     caps.tailscale_ip.as_deref().unwrap_or("-"),
                 );
             }

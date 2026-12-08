@@ -433,7 +433,7 @@ export type HostMatchQuery =
   | { engine: "session"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "distributed"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "unreal"; engineVersion: string | null }
-  | { engine: "unity"; engineVersion: string | null }
+  | { engine: "unity"; engineVersion: string | null; noGraphics: boolean }
 
 export type HostMismatchCode =
   | "engine_missing"
@@ -441,6 +441,7 @@ export type HostMismatchCode =
   | "no_docker"
   | "no_docker_gpu"
   | "no_gpu"
+  | "no_shell"
   | "insufficient_vram"
   | "cuda_too_old"
   | "no_single_gpu"
@@ -449,10 +450,14 @@ export type HostMismatch = { code: HostMismatchCode; label: string }
 
 const ENGINE_INSTALL_LABEL = { blender: "Blender", unreal: "Unreal Engine", unity: "Unity" } as const
 
+/** Scripts run under `sh`, which Windows lacks unless Git for Windows is installed. */
+export const NO_SHELL_LABEL = "No sh for scripts (install Git for Windows)"
+
 /**
  * Why `host` cannot run `query`, mirroring the Phase 3/4 coordinator scheduling rules:
- * engine installs + version prefix, Docker / Docker GPU capabilities, VRAM, semantic CUDA,
- * whole-host GPU checks, and CPU-only fallback. An empty list means the host is eligible.
+ * engine installs + version prefix, a GPU for engine jobs (except Unity with -nographics),
+ * Docker / Docker GPU capabilities, VRAM, semantic CUDA, whole-host GPU checks, and
+ * CPU-only fallback. An empty list means the host is eligible.
  */
 export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMismatch[] {
   const { engines, gpus, capabilities } = host.spec
@@ -468,6 +473,8 @@ export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMism
       if (prefix && !installs.some((install) => engineVersionMatches(install.version, prefix))) {
         return [{ code: "engine_version", label: `No ${name} ${prefix} install` }]
       }
+      const needsGpu = query.engine !== "unity" || !query.noGraphics
+      if (needsGpu && gpus.length === 0) return [{ code: "no_gpu", label: "No GPU" }]
       return []
     }
 
@@ -482,6 +489,10 @@ export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMism
         if (useGpu && !capabilities?.docker_gpu) {
           return [{ code: "no_docker_gpu", label: "No Docker GPU runtime (docker_gpu)" }]
         }
+      }
+
+      if (query.engine === "command" && capabilities?.shell === false) {
+        return [{ code: "no_shell", label: NO_SHELL_LABEL }]
       }
 
       const minCuda = query.minCuda?.trim() || null

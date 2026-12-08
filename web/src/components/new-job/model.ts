@@ -346,7 +346,11 @@ export function matchQueryFor(engine: WorkloadEngine, drafts: Drafts): HostMatch
     case "unreal":
       return { engine: "unreal", engineVersion: drafts.unreal.version.trim() || null }
     case "unity":
-      return { engine: "unity", engineVersion: drafts.unity.version.trim() || null }
+      return {
+        engine: "unity",
+        engineVersion: drafts.unity.version.trim() || null,
+        noGraphics: drafts.unity.noGraphics,
+      }
     case "command": {
       const gpu = parseGpuConstraints(drafts.command.gpu)
       return { engine, minVramBytes: gpu.minVramBytes, minCuda: gpu.minCuda, wholeHost: drafts.command.gpu.wholeHost }

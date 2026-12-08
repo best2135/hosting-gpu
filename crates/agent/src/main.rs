@@ -4,6 +4,7 @@ mod hardware;
 mod runner;
 mod services;
 mod session;
+mod shell;
 mod state;
 
 use std::path::PathBuf;

@@ -88,7 +88,7 @@ export function UnityForm({ draft, patch, disabled }: DraftFormProps<UnityDraft>
           disabled={disabled}
           onCheckedChange={(noGraphics) => patch({ noGraphics })}
           title="Disable GPU (-nographics)"
-          description="Skips GPU initialization. Leave off so Unity Recorder and GPU lightmap baking use the worker GPU."
+          description="Skips GPU initialization, so the job can also run on hosts without a GPU. Leave off so Unity Recorder and GPU lightmap baking use the worker GPU."
           className="py-0"
         />
       </Disclosure>

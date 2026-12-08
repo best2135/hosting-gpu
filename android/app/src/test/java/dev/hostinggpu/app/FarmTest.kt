@@ -6,6 +6,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -104,6 +105,29 @@ class FarmTest {
         )
         assertTrue(isImageArtifact("out/frame_00001.png"))
         assertTrue(!isImageArtifact("out/output.mp4"))
+    }
+
+    @Test
+    fun engineJobsNeedAGpuExceptUnityWithoutGraphics() {
+        val engines = listOf("blender", "unreal", "unity").map { EngineInstall(it, "1", "/$it") }
+        val cpuOnly = Host("drewy", "me", HostSpec("drewy", gpus = emptyList(), engines = engines), HostStatus.Idle, 0)
+        assertTrue(hostMatchesEngine(cpuOnly, "unity", noGraphics = true))
+        assertFalse(hostMatchesEngine(cpuOnly, "unity", noGraphics = false))
+        assertFalse(hostMatchesEngine(cpuOnly, "unreal", noGraphics = true))
+        assertFalse(hostMatchesEngine(cpuOnly, "blender"))
+        val withGpu = cpuOnly.copy(spec = cpuOnly.spec.copy(gpus = listOf(GpuSpec("GPU", 8L shl 30))))
+        assertTrue(hostMatchesEngine(withGpu, "unity"))
+    }
+
+    @Test
+    fun scriptsNeedAShell() {
+        val raw = """{"docker":false,"docker_gpu":false,"ffmpeg":false,"shell":false}"""
+        val noShell = CoordinatorJson.decodeFromString<HostCapabilities>(raw)
+        assertFalse(noShell.shell)
+        assertTrue(CoordinatorJson.decodeFromString<HostCapabilities>("{}").shell)
+        val host = Host("drewy", "me", HostSpec("drewy", gpus = emptyList(), capabilities = noShell), HostStatus.Idle, 0)
+        assertFalse(hostMatchesEngine(host, "command", useGpu = false))
+        assertTrue(hostMatchesEngine(host.copy(spec = host.spec.copy(capabilities = HostCapabilities())), "command", useGpu = false))
     }
 
     @Test

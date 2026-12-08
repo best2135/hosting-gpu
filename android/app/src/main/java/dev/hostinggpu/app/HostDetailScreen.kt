@@ -379,6 +379,7 @@ fun HostDetailContent(
                         CapabilityChip("Docker GPU", caps.dockerGpu)
                         CapabilityChip("FFmpeg", caps.ffmpeg)
                         if (caps.python != null) CapabilityChip("Py ${caps.python}", true)
+                        if (!caps.shell) CapabilityChip("No sh: install Git for Windows", false)
                     }
                     GroupCard(rows) { (label, value) ->
                         Row(

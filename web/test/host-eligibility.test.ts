@@ -27,7 +27,7 @@ function makeHost(id: string, spec: Partial<Host["spec"]>, status: Host["status"
   return { ...h, spec: { ...h.spec, ...spec } }
 }
 
-const docker = { docker: true, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null }
+const docker = { docker: true, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null, shell: true }
 const dockerGpu = { ...docker, docker_gpu: true }
 
 function codes(host: Host, query: HostMatchQuery): string[] {
@@ -35,7 +35,10 @@ function codes(host: Host, query: HostMatchQuery): string[] {
 }
 
 test("hostMismatchReasons explains engine and version misses", () => {
-  const ue = makeHost("ue", { engines: [{ engine: "unreal", version: "5.4.2", path: "/ue", source: "detected" }] })
+  const ue = makeHost("ue", {
+    engines: [{ engine: "unreal", version: "5.4.2", path: "/ue", source: "detected" }],
+    gpus: [gpu(0, 24, "12.6")],
+  })
   assert.deepEqual(codes(ue, { engine: "blender" }), ["engine_missing"])
   assert.deepEqual(codes(ue, { engine: "unreal", engineVersion: "5.5" }), ["engine_version"])
   assert.equal(hostMismatchReasons(ue, { engine: "unreal", engineVersion: "5.5" })[0].label, "No Unreal Engine 5.5 install")
@@ -66,12 +69,34 @@ test("hostMismatchReasons explains Docker, GPU, VRAM, and CUDA misses", () => {
   assert.deepEqual(codes(makeHost("e", {}), { engine: "command", minVramBytes: 0, minCuda: null, wholeHost: false }), [])
 })
 
+test("engine jobs need a GPU, except Unity with -nographics", () => {
+  const engines: Host["spec"]["engines"] = [
+    { engine: "blender", version: "4.2", path: "/b", source: "detected" },
+    { engine: "unreal", version: "5.4", path: "/ue", source: "detected" },
+    { engine: "unity", version: "6000.0.1f1", path: "/u", source: "detected" },
+  ]
+  const cpuOnly = makeHost("cpu", { engines })
+  assert.deepEqual(codes(cpuOnly, { engine: "unity", engineVersion: null, noGraphics: true }), [])
+  assert.deepEqual(codes(cpuOnly, { engine: "unity", engineVersion: null, noGraphics: false }), ["no_gpu"])
+  assert.deepEqual(codes(cpuOnly, { engine: "unreal", engineVersion: null }), ["no_gpu"])
+  assert.deepEqual(codes(cpuOnly, { engine: "blender" }), ["no_gpu"])
+  const withGpu = makeHost("gpu", { engines, gpus: [gpu(0, 8, null)] })
+  assert.deepEqual(codes(withGpu, { engine: "unity", engineVersion: null, noGraphics: false }), [])
+})
+
+test("scripts need a shell, which a Windows host without Git for Windows lacks", () => {
+  const command: HostMatchQuery = { engine: "command", minVramBytes: 0, minCuda: null, wholeHost: false }
+  const windows = makeHost("drewy", { capabilities: { ...docker, docker: false, shell: false } })
+  assert.deepEqual(codes(windows, command), ["no_shell"])
+  assert.match(hostMismatchReasons(windows, command)[0].label, /Git for Windows/)
+})
+
 test("hostMatchesWorkload agrees with an empty reason list", () => {
   const h = makeHost("f", { capabilities: dockerGpu, gpus: [gpu(0, 24, "12.6")] })
   const queries: HostMatchQuery[] = [
     { engine: "session", useGpu: true, minVramBytes: 16 * GiB, minCuda: "12.0", wholeHost: false },
     { engine: "distributed", useGpu: true, minVramBytes: 32 * GiB, minCuda: null, wholeHost: true },
-    { engine: "unity", engineVersion: null },
+    { engine: "unity", engineVersion: null, noGraphics: false },
   ]
   for (const query of queries) {
     assert.equal(hostMatchesWorkload(h, query), hostMismatchReasons(h, query).length === 0)
