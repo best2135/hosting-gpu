@@ -420,7 +420,6 @@ fn spawn_detached(install: &Install, args: &[OsString]) -> anyhow::Result<()> {
 mod tests {
     use protocol::{AgentArch, AgentOs};
     use selfupdate::Platform;
-    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -477,6 +476,7 @@ mod tests {
 
     #[cfg(unix)]
     fn sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(bytes))
     }
 
