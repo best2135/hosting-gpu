@@ -507,6 +507,11 @@ pub struct AndroidBuild {
     /// When the APK was copied onto the coordinator.
     #[ts(type = "number")]
     pub modified_at: UnixMs,
+    /// The APK's `versionCode`, from the file beside it. Installed apps with a
+    /// lower one must update before they open.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub version_code: Option<i64>,
 }
 
 /// `GET /api/agent/builds`: an agent binary the coordinator serves at

@@ -240,7 +240,22 @@ enter the coordinator URL, such as `http://omarchy.tailb93eae.ts.net:7420`.
 Every push to `main` or pull request that touches `android/` builds a debug APK. To offer it directly from the
 dashboard's **Connectors** page (no GitHub sign-in needed on phones), run `scripts/fetch-agent-builds.sh --android`
 on the coordinator machine to copy the latest `main` build into `agent-dist/android/hosting-gpu.apk`; the coordinator
-picks it up without a restart. You can also download the `hosting-gpu-debug` artifact from the **android** workflow
+picks it up without a restart.
+
+**Updates:** the app checks the coordinator when it opens and every 5 minutes. If the coordinator has a newer build,
+the app shows an **Update required** screen until it is installed, so nobody has to update by hand. CI numbers each
+build with its run number and signs every build with `android/app/debug.keystore`, so each one installs over the last.
+Phones that installed an APK built before this change need to uninstall it once, because that APK was signed with a
+different key. To pass new builds on without anyone running the script, run it from a timer on the coordinator machine.
+For example, with `crontab -e`:
+
+```
+*/10 * * * * cd /path/to/hosting-gpu && scripts/fetch-agent-builds.sh --android >/dev/null
+```
+
+The script skips a build it already has. Local builds use version 0, which never asks to update.
+
+You can also download the `hosting-gpu-debug` artifact from the **android** workflow
 run directly and open it on the phone. To build it yourself, you need JDK 21 and the Android SDK (platform 37.2,
 build-tools 37):
 

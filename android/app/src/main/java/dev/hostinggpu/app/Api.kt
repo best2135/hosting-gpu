@@ -36,6 +36,9 @@ private val http = OkHttpClient.Builder()
     .readTimeout(30, TimeUnit.SECONDS)
     .build()
 
+/** The APK is big and the tailnet can be slow, so only a stalled read fails. */
+private val downloads = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+
 /** Loads Tailscale profile photos through the app's OkHttp client. */
 fun photoLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(context)
     .components { add(OkHttpNetworkFetcherFactory(callFactory = { http })) }
@@ -176,6 +179,37 @@ class Api(rawBaseUrl: String) {
         val text = call(listOf("android", "build")).trim()
         if (text.isEmpty() || text == "null") return null
         return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString<AndroidBuild>(text) }
+    }
+
+    /** Saves the coordinator's APK to [dest], reporting the fraction done when the size is known. */
+    suspend fun downloadApk(dest: java.io.File, onProgress: (Float?) -> Unit) = withContext(Dispatchers.IO) {
+        val call = downloads.newCall(Request.Builder().url(resolve("download/android/hosting-gpu.apk")).build())
+        val job = coroutineContext[kotlinx.coroutines.Job]
+        val handle = job?.invokeOnCompletion { if (it != null) call.cancel() }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) throw ApiError(response.code, "The coordinator has no app to download.")
+                val body = response.body
+                val total = body.contentLength().takeIf { it > 0 }
+                val partial = java.io.File(dest.path + ".part")
+                partial.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var done = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                            done += read
+                            onProgress(total?.let { done.toFloat() / it })
+                        }
+                    }
+                }
+                if (!partial.renameTo(dest)) throw IOException("Couldn't save the update.")
+            }
+        } finally {
+            handle?.dispose()
+        }
     }
 
     suspend fun services(): List<Service> = get("services")

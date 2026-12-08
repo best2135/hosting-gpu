@@ -103,7 +103,7 @@ const agentBuilds: AgentBuild[] = (
 const fakeApk = Buffer.from("PK\x03\x04stub-hosting-gpu-apk")
 const androidBuild: AndroidBuild | null = options["no-android"]
   ? null
-  : { size_bytes: 15_352_885, modified_at: Date.now() - 2 * 60 * minute }
+  : { size_bytes: 15_352_885, modified_at: Date.now() - 2 * 60 * minute, version_code: 1 }
 const me: Me = { login, display_name: loginName.charAt(0).toUpperCase() + loginName.slice(1), profile_pic_url: null }
 
 type GpuModel = Omit<GpuSpec, "index" | "uuid">

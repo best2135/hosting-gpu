@@ -15,12 +15,24 @@ android {
         applicationId = "dev.hostinggpu.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI passes its run number. Local builds stay at 0, which never asks to update.
+        versionCode = (findProperty("versionCode") as String?)?.toInt() ?: 0
+        versionName = "0.1.$versionCode"
+    }
+
+    // One debug key for every build, so each CI build installs over the last one.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     testOptions {

@@ -1,5 +1,7 @@
 # Builds the Android app and runs its unit and screenshot tests. The debug APK is
-# uploaded as the hosting-gpu-debug artifact for friends to sideload.
+# uploaded as the hosting-gpu-debug artifact for friends to sideload, with its
+# versionCode (this workflow's run number) beside it. Installed apps with an older
+# versionCode update before they open, once the coordinator serves the new APK.
 name: android
 
 on:
@@ -33,9 +35,12 @@ jobs:
         with:
           packages: platforms;android-37.2 build-tools;37.0.0
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew assembleDebug testDebugUnitTest
+      - run: ./gradlew assembleDebug testDebugUnitTest -PversionCode=${{ github.run_number }}
+      - run: echo "${{ github.run_number }}" > app/build/outputs/apk/debug/version-code.txt
       - uses: actions/upload-artifact@v4
         with:
           name: hosting-gpu-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/debug/version-code.txt
           if-no-files-found: error

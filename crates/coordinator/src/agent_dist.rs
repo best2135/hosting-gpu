@@ -54,6 +54,8 @@ const SKILL: &str = include_str!("../../../skills/hosting-gpu/SKILL.md");
 const SCRIPT_MIME: &str = "text/plain; charset=utf-8";
 /// The Android app, relative to `--agent-dir`.
 const APK: &str = "android/hosting-gpu.apk";
+/// The APK's `versionCode` as decimal text, written beside it by `scripts/fetch-agent-builds.sh --android`.
+const APK_VERSION: &str = "android/hosting-gpu.version";
 const APK_NAME: &str = "hosting-gpu.apk";
 const APK_MIME: &str = "application/vnd.android.package-archive";
 
@@ -226,8 +228,14 @@ async fn download_cli(
 
 async fn android_build(State(s): State<DistState>) -> Result<Json<Option<AndroidBuild>>, Response> {
     let apk = s.dist.open(FsPath::new(APK)).await.map_err(internal)?;
+    // A missing or unreadable version only turns off forced updates.
+    let version_code = tokio::fs::read_to_string(s.dist.dir.join(APK_VERSION))
+        .await
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
     Ok(Json(apk.map(|(_, meta)| {
         AndroidBuild {
+            version_code,
             size_bytes: meta.len(),
             modified_at: meta
                 .modified()
@@ -698,6 +706,10 @@ mod tests {
         let listed = listed.unwrap();
         assert_eq!(listed.size_bytes, 6);
         assert!(listed.modified_at > 1_700_000_000_000);
+        assert_eq!(listed.version_code, None);
+        std::fs::write(dir.path().join("android/hosting-gpu.version"), "42\n").unwrap();
+        let Json(listed) = android_build(State(state.clone())).await.unwrap();
+        assert_eq!(listed.unwrap().version_code, Some(42));
 
         let apk = download_android(State(state)).await.unwrap();
         assert_eq!(

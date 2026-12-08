@@ -8,4 +8,9 @@ export type AndroidBuild = { size_bytes: number,
 /**
  * When the APK was copied onto the coordinator.
  */
-modified_at: number, };
+modified_at: number, 
+/**
+ * The APK's `versionCode`, from the file beside it. Installed apps with a
+ * lower one must update before they open.
+ */
+version_code: number | null, };

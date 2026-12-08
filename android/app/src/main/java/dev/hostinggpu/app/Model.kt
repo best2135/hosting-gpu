@@ -52,6 +52,8 @@ data class AgentBuild(
 data class AndroidBuild(
     val sizeBytes: Long,
     val modifiedAt: Long,
+    /** Null when the coordinator doesn't know it, which turns off forced updates. */
+    val versionCode: Long? = null,
 )
 
 @Serializable
