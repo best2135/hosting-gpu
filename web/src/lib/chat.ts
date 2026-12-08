@@ -1,4 +1,5 @@
 import type { ChatMessage } from "../gen/ChatMessage.ts"
+import type { ChatReaction } from "../gen/ChatReaction.ts"
 
 /** Tagging the bot with this sends a chat message to T3 Code. Mirrors `HANDLE` in crates/coordinator/src/chat.rs. */
 export const BOT_HANDLE = "@t3"
@@ -66,4 +67,18 @@ export function formatChatTime(ms: number, now = Date.now()): string {
   const time = at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
   if (at.toDateString() === new Date(now).toDateString()) return time
   return `${at.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${time}`
+}
+
+/** The emoji offered when someone long-presses a message. Mirrored in the Android app's ChatScreen.kt. */
+export const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "👀"]
+
+/** `reactions` by message ID, each message's in the order the coordinator sent them. */
+export function reactionsByMessage(reactions: ChatReaction[]): Map<number, ChatReaction[]> {
+  const byMessage = new Map<number, ChatReaction[]>()
+  for (const reaction of reactions) {
+    const list = byMessage.get(reaction.message_id)
+    if (list) list.push(reaction)
+    else byMessage.set(reaction.message_id, [reaction])
+  }
+  return byMessage
 }

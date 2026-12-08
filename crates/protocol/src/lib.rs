@@ -462,12 +462,28 @@ pub enum ChatBot {
     Working,
 }
 
+/// One emoji on one chat message, and who reacted with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ChatReaction {
+    #[ts(type = "number")]
+    pub message_id: i64,
+    pub emoji: String,
+    /// Oldest reaction first.
+    pub logins: Vec<UserLogin>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ChatState {
     /// Oldest first.
     pub messages: Vec<ChatMessage>,
     pub bot: ChatBot,
+    /// Every reaction on the latest messages, whatever `after` asked for, so
+    /// clients replace theirs with it on each poll. Ordered by message, then
+    /// by each emoji's first use.
+    #[serde(default)]
+    pub reactions: Vec<ChatReaction>,
 }
 
 /// `GET /api/coordinator`: how people outside the browser's own tailnet reach

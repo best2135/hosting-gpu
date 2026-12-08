@@ -54,6 +54,9 @@ private val OCTET = "application/octet-stream".toMediaType()
 private data class NewChatMessage(val text: String)
 
 @Serializable
+private data class NewChatReaction(val emoji: String)
+
+@Serializable
 private data class PauseRequest(val paused: Boolean)
 
 @Serializable
@@ -218,6 +221,13 @@ class Api(rawBaseUrl: String) {
     suspend fun sendChat(text: String): ChatMessage {
         val body = CoordinatorJson.encodeToString(NewChatMessage.serializer(), NewChatMessage(text))
         val reply = call(listOf("chat"), method = "POST", body = body.toRequestBody(JSON))
+        return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(reply) }
+    }
+
+    /** Adds this person's [emoji] to message [id], or takes it back. Returns the message's reactions. */
+    suspend fun reactChat(id: Long, emoji: String): List<ChatReaction> {
+        val body = CoordinatorJson.encodeToString(NewChatReaction.serializer(), NewChatReaction(emoji))
+        val reply = call(listOf("chat", id.toString(), "reactions"), method = "POST", body = body.toRequestBody(JSON))
         return withContext(Dispatchers.Default) { CoordinatorJson.decodeFromString(reply) }
     }
 }

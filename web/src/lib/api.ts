@@ -3,6 +3,7 @@ import type { Engine } from "@/gen/Engine"
 import type { EngineInstall } from "@/gen/EngineInstall"
 import type { HostId } from "@/gen/HostId"
 import type { ChatMessage } from "@/gen/ChatMessage"
+import type { ChatReaction } from "@/gen/ChatReaction"
 import type { ChatState } from "@/gen/ChatState"
 import type { JobDetail } from "@/gen/JobDetail"
 import type { JobId } from "@/gen/JobId"
@@ -98,6 +99,17 @@ export async function sendChatMessage(text: string): Promise<ChatMessage> {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text }),
+  })
+  if (!response.ok) throw await failure(response)
+  return response.json()
+}
+
+/** Adds the caller's `emoji` to message `id`, or takes it back. Answers with the message's reactions. */
+export async function toggleChatReaction(id: number, emoji: string): Promise<ChatReaction[]> {
+  const response = await fetch(`/api/chat/${id}/reactions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ emoji }),
   })
   if (!response.ok) throw await failure(response)
   return response.json()

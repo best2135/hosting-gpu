@@ -57,5 +57,29 @@
       "to_bot": false
     }
   ],
-  "bot": "idle"
+  "bot": "idle",
+  "reactions": [
+    {
+      "message_id": 4,
+      "emoji": "🎉",
+      "logins": [
+        "maya@github",
+        "dhruv@github"
+      ]
+    },
+    {
+      "message_id": 4,
+      "emoji": "🔥",
+      "logins": [
+        "alex@github"
+      ]
+    },
+    {
+      "message_id": 5,
+      "emoji": "👍",
+      "logins": [
+        "maya@github"
+      ]
+    }
+  ]
 }

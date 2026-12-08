@@ -2,7 +2,9 @@ package dev.hostinggpu.app
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,7 +59,13 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -153,10 +161,14 @@ fun ChatScreen(
 ) {
     var login by remember(api) { mutableStateOf<String?>(null) }
     var log by remember(api) { mutableStateOf(ChatLog()) }
+    var reactions by remember(api) { mutableStateOf<Map<Long, List<ChatReaction>>>(emptyMap()) }
     val state = rememberPolled(api, intervalMs = { 2_000 }) {
         // The composer shows only once the chat loads, so the login is known by the time anyone can send.
         login = login ?: api.me().login
-        api.chat(log.cursor).also { log = log.received(it.messages) }
+        api.chat(log.cursor).also {
+            log = log.received(it.messages)
+            reactions = it.reactions.groupBy { reaction -> reaction.messageId }
+        }
     }
     val members = rememberPolled(api, intervalMs = { 30_000 }) { api.members().associateBy { it.login } }
     val draft = rememberTextFieldState()
@@ -174,6 +186,17 @@ fun ChatScreen(
         sendError = sendError,
         contentPadding = contentPadding,
         topBar = topBar,
+        reactions = reactions,
+        onReact = { id, emoji ->
+            sendError = null
+            scope.launch {
+                try {
+                    reactions = reactions + (id to api.reactChat(id, emoji))
+                } catch (failure: IOException) {
+                    sendError = "Couldn't react with $emoji. ${failure.message ?: failure}"
+                }
+            }
+        },
         onSend = send@{
             val text = draft.text.trim().toString()
             if (text.isEmpty() || login == null) return@send
@@ -211,8 +234,17 @@ fun ChatContent(
     contentPadding: PaddingValues,
     topBar: TopBarState,
     now: Long = System.currentTimeMillis(),
+    reactions: Map<Long, List<ChatReaction>> = emptyMap(),
+    onReact: (Long, String) -> Unit = { _, _ -> },
     onSend: () -> Unit,
 ) {
+    val nameOf = { login: String ->
+        if (login == me) {
+            "You"
+        } else {
+            members[login]?.displayName?.ifBlank { null } ?: messages.firstOrNull { it.author == login }?.displayName ?: login
+        }
+    }
     val list = rememberLazyListState()
     val count = messages.size + pending.size
     LaunchedEffect(count, bot) { if (count > 0) list.animateScrollToItem(count) }
@@ -273,10 +305,11 @@ fun ChatContent(
                 }
                 itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
                     val header = startsGroup(message, messages.getOrNull(index - 1))
+                    val reacting = Reacting(reactions[message.id].orEmpty(), me, nameOf) { onReact(message.id, it) }
                     if (message.author != null && message.author == me) {
-                        OwnBubble(message.text, if (header) formatChatTime(message.createdAtMs, now) else null)
+                        OwnBubble(message.text, if (header) formatChatTime(message.createdAtMs, now) else null, reacting = reacting)
                     } else {
-                        OtherBubble(message, message.author?.let(members::get), header, now)
+                        OtherBubble(message, message.author?.let(members::get), header, now, reacting)
                     }
                 }
                 items(pending, key = { "pending-${it.id}" }) { OwnBubble(it.text, "Sending…", pending = true) }
@@ -429,7 +462,7 @@ private fun WorkingRow() {
 }
 
 @Composable
-private fun OwnBubble(text: String, header: String?, pending: Boolean = false) {
+private fun OwnBubble(text: String, header: String?, pending: Boolean = false, reacting: Reacting? = null) {
     Column(
         Modifier.fillMaxWidth().padding(top = if (header != null) 10.dp else 0.dp),
         horizontalAlignment = Alignment.End,
@@ -442,16 +475,18 @@ private fun OwnBubble(text: String, header: String?, pending: Boolean = false) {
                 .fillMaxWidth(0.82f)
                 .wrapContentWidth(Alignment.End)
                 .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                .then(if (reacting != null) Modifier.reactable(text, reacting, own = true) else Modifier)
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = if (pending) 0.6f else 1f))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             color = MaterialTheme.colorScheme.onPrimary,
             style = MaterialTheme.typography.bodyMedium,
         )
+        if (reacting != null) ReactionChips(reacting, own = true)
     }
 }
 
 @Composable
-private fun OtherBubble(message: ChatMessage, member: Member?, header: Boolean, now: Long) {
+private fun OtherBubble(message: ChatMessage, member: Member?, header: Boolean, now: Long, reacting: Reacting) {
     val bot = message.author == null
     val name = if (bot) BOT_NAME else member?.displayName?.ifBlank { null } ?: message.displayName
     val shape = RoundedCornerShape(if (header) 6.dp else 20.dp, 20.dp, 20.dp, 20.dp)
@@ -480,11 +515,13 @@ private fun OtherBubble(message: ChatMessage, member: Member?, header: Boolean, 
                     .fillMaxWidth(0.92f)
                     .wrapContentWidth(Alignment.Start)
                     .clip(shape)
+                    .reactable(message.text, reacting)
                     .background(if (bot) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerHigh)
                     .border(1.dp, farmColors.border, shape)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 style = MaterialTheme.typography.bodyMedium,
             )
+            ReactionChips(reacting)
             val prLinks = if (bot) extractPrLinks(message.text) else emptyList()
             if (prLinks.isNotEmpty()) {
                 val context = LocalContext.current
@@ -493,6 +530,122 @@ private fun OtherBubble(message: ChatMessage, member: Member?, header: Boolean, 
                         SmallAction("PR #$number", { openExternalUrl(context, url) }, icon = R.drawable.ic_external, tint = farmColors.busyFg)
                     }
                 }
+            }
+        }
+    }
+}
+
+/** The emoji offered on a long press. Mirrors `QUICK_REACTIONS` in web/src/lib/chat.ts. */
+val QUICK_REACTIONS = listOf("👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "👀")
+
+/** What a message needs to show and change its reactions. [nameOf] turns a login into a name to show. */
+class Reacting(
+    val reactions: List<ChatReaction>,
+    val me: String?,
+    val nameOf: (String) -> String,
+    val onReact: (String) -> Unit,
+)
+
+/** Opens the reaction picker, with a copy action, on a long press. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.reactable(text: String, reacting: Reacting, own: Boolean = false): Modifier {
+    var picking by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    if (picking) {
+        ReactionPicker(
+            own = own,
+            onDismiss = { picking = false },
+            onPick = {
+                picking = false
+                reacting.onReact(it)
+            },
+            text = text,
+        )
+    }
+    return combinedClickable(
+        onClickLabel = null,
+        onLongClickLabel = "React",
+        onClick = {},
+        onLongClick = {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            picking = true
+        },
+    )
+}
+
+@Composable
+private fun ReactionPicker(own: Boolean, text: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    val density = LocalDensity.current
+    Popup(
+        alignment = if (own) Alignment.TopEnd else Alignment.TopStart,
+        offset = with(density) { IntOffset(0, -52.dp.roundToPx()) },
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Row(
+            Modifier
+                .shadow(8.dp, CircleShape)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .border(1.dp, farmColors.border, CircleShape)
+                .padding(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QUICK_REACTIONS.forEach { emoji ->
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable(onClickLabel = "React $emoji") { onPick(emoji) },
+                    contentAlignment = Alignment.Center,
+                ) { Text(emoji, fontSize = 22.sp) }
+            }
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable(onClickLabel = "Copy text") {
+                        clipboard.setText(AnnotatedString(text))
+                        onDismiss()
+                    },
+                contentAlignment = Alignment.Center,
+            ) { Text("⧉", fontSize = 18.sp, color = farmColors.mutedForeground) }
+        }
+    }
+}
+
+/** One chip per emoji with its count; tapping adds or takes back this person's own. */
+@Composable
+private fun ReactionChips(reacting: Reacting, own: Boolean = false) {
+    if (reacting.reactions.isEmpty()) return
+    FlowRow(
+        Modifier.padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, if (own) Alignment.End else Alignment.Start),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        reacting.reactions.forEach { reaction ->
+            val mine = reacting.me != null && reacting.me in reaction.logins
+            val names = reaction.logins.joinToString(", ", transform = reacting.nameOf)
+            Row(
+                Modifier
+                    .clip(CircleShape)
+                    .background(if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface)
+                    .border(1.dp, if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else farmColors.border, CircleShape)
+                    .clickable { reacting.onReact(reaction.emoji) }
+                    .semantics { contentDescription = "${reaction.emoji} ${reaction.logins.size}, from $names" }
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(reaction.emoji, fontSize = 14.sp)
+                Text(
+                    reaction.logins.size.toString(),
+                    fontSize = 12.sp,
+                    fontWeight = if (mine) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (mine) MaterialTheme.colorScheme.onSurface else farmColors.mutedForeground,
+                )
             }
         }
     }
