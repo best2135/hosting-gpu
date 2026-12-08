@@ -95,12 +95,15 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
             FarmTheme(mode) {
-                App(
-                    url = url.url,
-                    theme = mode,
-                    onSaveUrl = { scope.launch { settings.setCoordinatorUrl(it) } },
-                    onTheme = { scope.launch { settings.setThemeMode(it) } },
-                )
+                val updates = remember(url.url) { url.url?.let(::Api) }
+                UpdateGate(updates) {
+                    App(
+                        url = url.url,
+                        theme = mode,
+                        onSaveUrl = { scope.launch { settings.setCoordinatorUrl(it) } },
+                        onTheme = { scope.launch { settings.setThemeMode(it) } },
+                    )
+                }
             }
         }
     }
