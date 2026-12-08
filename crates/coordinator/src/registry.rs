@@ -7,10 +7,10 @@ use std::{
 };
 
 use protocol::{
-    BrowserEvent, CoordinatorMessage, Engine, EngineInstall, GpuSpec, Host, HostId, HostSpec,
-    HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile, Service, ServiceId,
-    ServiceReport, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus,
-    Telemetry, UnixMs, UserLogin,
+    AgentBuild, AgentUpdate, BrowserEvent, CoordinatorMessage, Engine, EngineInstall, GpuSpec,
+    Host, HostId, HostSpec, HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus, OutputFile,
+    Service, ServiceId, ServiceReport, SessionRuntime, TaskAssignment, TaskId, TaskOutcome,
+    TaskPayload, TaskStatus, Telemetry, UnixMs, UserLogin,
 };
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
@@ -72,6 +72,8 @@ struct Online {
     engine_requests: HashMap<Uuid, EngineAnswer>,
     /// Service log reads sent to this agent and not yet answered.
     log_requests: HashMap<Uuid, LogsAnswer>,
+    /// The SHA-256 of the build last offered to this agent.
+    offered_build: Option<String>,
 }
 
 impl Online {
@@ -88,9 +90,49 @@ struct Entry {
     presence: Presence,
     recent: VecDeque<Telemetry>,
     minute: Option<MinuteFold>,
+    /// The build its agent said it is restarting into, until it says hello again.
+    updating_to: Option<String>,
+    update: AgentUpdate,
 }
 
 impl Entry {
+    fn new(owner: UserLogin, spec: HostSpec, last_seen: UnixMs) -> Self {
+        Entry {
+            owner,
+            spec,
+            last_seen,
+            presence: Presence::Offline,
+            recent: VecDeque::new(),
+            minute: None,
+            updating_to: None,
+            update: AgentUpdate::Unknown,
+        }
+    }
+
+    /// Recomputes `update` against the served builds, and offers an online
+    /// agent a build it should switch to and has not been offered yet.
+    /// Returns whether `update` changed.
+    fn refresh_update(&mut self, builds: &HashMap<String, AgentBuild>) -> bool {
+        let latest = self
+            .spec
+            .build
+            .as_ref()
+            .and_then(|running| builds.get(&running.target));
+        let update = update_state(&self.spec, latest, self.updating_to.as_deref());
+        if let (AgentUpdate::Pending, Some(build), Presence::Online(online)) =
+            (update, latest, &mut self.presence)
+            && online.offered_build.as_ref() != Some(&build.sha256)
+        {
+            let offer = CoordinatorMessage::UpdateAvailable {
+                build: build.clone(),
+            };
+            if online.agent.try_send(offer).is_ok() {
+                online.offered_build = Some(build.sha256.clone());
+            }
+        }
+        std::mem::replace(&mut self.update, update) != update
+    }
+
     fn status(&self, busy: bool) -> HostStatus {
         match &self.presence {
             Presence::Offline => HostStatus::Offline,
@@ -107,7 +149,31 @@ impl Entry {
             spec: self.spec.clone(),
             status: self.status(busy),
             last_seen: self.last_seen,
+            update: self.update,
         }
+    }
+}
+
+/// How an agent running `spec.build` compares with `latest`, the build served
+/// for its target.
+fn update_state(
+    spec: &HostSpec,
+    latest: Option<&AgentBuild>,
+    updating_to: Option<&str>,
+) -> AgentUpdate {
+    let (Some(running), Some(latest)) = (&spec.build, latest) else {
+        return AgentUpdate::Unknown;
+    };
+    if running.sha256 == latest.sha256 {
+        AgentUpdate::Current
+    } else if updating_to == Some(latest.sha256.as_str()) {
+        AgentUpdate::Updating
+    } else if running.rejected.contains(&latest.sha256) {
+        AgentUpdate::Failed
+    } else if !running.auto_update {
+        AgentUpdate::Manual
+    } else {
+        AgentUpdate::Pending
     }
 }
 
@@ -247,6 +313,8 @@ pub struct Registry {
     services: BTreeMap<ServiceId, ServiceRecord>,
     /// The last report about each service from the agent of its host.
     service_reports: HashMap<ServiceId, ServiceReport>,
+    /// The agent build served for each target triple.
+    agent_builds: HashMap<String, AgentBuild>,
 }
 
 impl Registry {
@@ -254,17 +322,7 @@ impl Registry {
     pub fn load(hosts: Vec<Host>) -> Self {
         let hosts = hosts
             .into_iter()
-            .map(|h| {
-                let entry = Entry {
-                    owner: h.owner,
-                    spec: h.spec,
-                    last_seen: h.last_seen,
-                    presence: Presence::Offline,
-                    recent: VecDeque::new(),
-                    minute: None,
-                };
-                (h.id, entry)
-            })
+            .map(|h| (h.id, Entry::new(h.owner, h.spec, h.last_seen)))
             .collect();
         Registry {
             hosts,
@@ -327,6 +385,7 @@ impl Registry {
             spec,
             status,
             last_seen: now.wall,
+            update: AgentUpdate::Unknown,
         };
         Ok((Admission { host, now, peer_ip }, expired))
     }
@@ -347,18 +406,18 @@ impl Registry {
             pending_cancels: VecDeque::new(),
             engine_requests: HashMap::new(),
             log_requests: HashMap::new(),
+            offered_build: None,
         };
-        let entry = self.hosts.entry(host.id).or_insert_with(|| Entry {
-            owner: host.owner.clone(),
-            spec: host.spec.clone(),
-            last_seen: host.last_seen,
-            presence: Presence::Offline,
-            recent: VecDeque::new(),
-            minute: None,
-        });
+        let entry = self
+            .hosts
+            .entry(host.id)
+            .or_insert_with(|| Entry::new(host.owner.clone(), host.spec.clone(), host.last_seen));
         entry.spec = host.spec.clone();
         entry.last_seen = host.last_seen;
         entry.presence = Presence::Online(online);
+        entry.updating_to = None;
+        entry.refresh_update(&self.agent_builds);
+        let host = entry.host(host.id, false);
         self.conns.insert(conn, host.id);
         // Services the agent already runs keep running: it compares this set
         // with its containers and changes only what differs. A host with no
@@ -441,6 +500,46 @@ impl Registry {
             && let Some(answer) = online.engine_requests.remove(&request_id)
         {
             let _ = answer.send(result);
+        }
+    }
+
+    /// The agent builds now served. Online agents of a host with a different
+    /// build hear about it, and browsers see each host whose state changed.
+    pub fn set_agent_builds(&mut self, builds: Vec<AgentBuild>) -> Effects {
+        let builds: HashMap<_, _> = builds.into_iter().map(|b| (b.target.clone(), b)).collect();
+        if builds == self.agent_builds {
+            return Effects::default();
+        }
+        self.agent_builds = builds;
+        let mut effects = Effects::default();
+        let ids: Vec<HostId> = self.hosts.keys().copied().collect();
+        for id in ids {
+            let entry = self.hosts.get_mut(&id).expect("known host");
+            if !entry.refresh_update(&self.agent_builds) {
+                continue;
+            }
+            let busy = self.busy(id);
+            effects.events.push(BrowserEvent::HostUpserted {
+                host: self.hosts[&id].host(id, busy),
+            });
+        }
+        effects
+    }
+
+    /// The agent is restarting into `sha256`.
+    pub fn agent_updating(&mut self, conn: ConnId, sha256: String) -> Effects {
+        let Some(&id) = self.conns.get(&conn) else {
+            return Effects::default();
+        };
+        let entry = self.hosts.get_mut(&id).expect("connected host");
+        entry.updating_to = Some(sha256);
+        entry.refresh_update(&self.agent_builds);
+        let busy = self.busy(id);
+        Effects {
+            events: vec![BrowserEvent::HostUpserted {
+                host: self.hosts[&id].host(id, busy),
+            }],
+            ..Effects::default()
         }
     }
 
@@ -1437,6 +1536,7 @@ pub(crate) mod tests {
             gpus: vec![],
             engines: vec![],
             capabilities: Default::default(),
+            build: None,
         }
     }
 
@@ -1796,6 +1896,7 @@ pub(crate) mod tests {
             spec: spec("box"),
             status: HostStatus::Idle,
             last_seen: T0,
+            update: Default::default(),
         };
         let mut reg = Registry::load(vec![stored]);
         assert_eq!(status(&reg, host_id(1)), HostStatus::Offline);
@@ -1928,6 +2029,133 @@ pub(crate) mod tests {
             .map(|g| g.index)
             .collect();
         assert_eq!(rolled_up, [0]);
+    }
+
+    fn agent_build(target: &str, sha256: &str) -> AgentBuild {
+        AgentBuild {
+            target: target.into(),
+            os: protocol::AgentOs::Linux,
+            arch: protocol::AgentArch::X86_64,
+            size_bytes: 1,
+            sha256: sha256.into(),
+        }
+    }
+
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+
+    /// A build's SHA-256, whether it updates itself, and the builds it rolled back.
+    type Running<'a> = Option<(&'a str, bool, &'a [&'a str])>;
+
+    /// Says hello as an agent running `build` of `LINUX`, or one too old to say.
+    fn connect_running(reg: &mut Registry, conn: u64, build: Running) -> Agent {
+        let (tx, rx) = channel(AGENT_QUEUE);
+        let mut spec = spec("box");
+        spec.build = build.map(|(sha256, auto_update, rejected)| protocol::RunningBuild {
+            target: LINUX.into(),
+            sha256: sha256.into(),
+            auto_update,
+            rejected: rejected.iter().map(|s| s.to_string()).collect(),
+        });
+        let hello = Hello {
+            owner: alice(),
+            host_id: host_id(1),
+            spec,
+            paused: false,
+            peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        };
+        let (admission, _) = reg.admit(hello, at(T0)).unwrap();
+        reg.join(admission, ConnId(conn), tx);
+        Agent {
+            conn: ConnId(conn),
+            rx,
+        }
+    }
+
+    fn update(reg: &Registry) -> AgentUpdate {
+        reg.hosts()[0].host.update
+    }
+
+    fn offers(agent: &mut Agent) -> Vec<String> {
+        agent
+            .received()
+            .into_iter()
+            .filter_map(|m| match m {
+                CoordinatorMessage::UpdateAvailable { build } => Some(build.sha256),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_agent_hears_about_a_different_build_once_per_session_and_on_each_change() {
+        let mut reg = Registry::default();
+        reg.set_agent_builds(vec![agent_build(LINUX, "v1")]);
+        let mut agent = connect_running(&mut reg, 1, Some(("v1", true, &[])));
+        assert_eq!(offers(&mut agent), Vec::<String>::new());
+        assert_eq!(update(&reg), AgentUpdate::Current);
+
+        let effects = reg.set_agent_builds(vec![agent_build(LINUX, "v2")]);
+        assert_eq!(offers(&mut agent), ["v2"]);
+        assert_eq!(update(&reg), AgentUpdate::Pending);
+        assert!(matches!(
+            &effects.events[..],
+            [BrowserEvent::HostUpserted { host }] if host.update == AgentUpdate::Pending
+        ));
+
+        assert_eq!(
+            reg.set_agent_builds(vec![agent_build(LINUX, "v2")]),
+            Effects::default()
+        );
+        reg.set_agent_builds(vec![
+            agent_build(LINUX, "v3"),
+            agent_build("aarch64-apple-darwin", "mac"),
+        ]);
+        assert_eq!(
+            offers(&mut agent),
+            ["v3"],
+            "a newer build replaces the offer"
+        );
+
+        reg.disconnected(agent.conn);
+        let mut again = connect_running(&mut reg, 2, Some(("v1", true, &[])));
+        assert_eq!(
+            offers(&mut again),
+            ["v3"],
+            "offered again on the next hello"
+        );
+    }
+
+    #[test]
+    fn an_updating_agent_shows_as_updating_until_it_returns() {
+        let mut reg = Registry::default();
+        reg.set_agent_builds(vec![agent_build(LINUX, "v2")]);
+        let agent = connect_running(&mut reg, 1, Some(("v1", true, &[])));
+
+        let effects = reg.agent_updating(agent.conn, "v2".into());
+        assert_eq!(update(&reg), AgentUpdate::Updating);
+        assert_eq!(effects.events.len(), 1);
+        reg.disconnected(agent.conn);
+        assert_eq!(update(&reg), AgentUpdate::Updating);
+
+        connect_running(&mut reg, 2, Some(("v2", true, &[])));
+        assert_eq!(update(&reg), AgentUpdate::Current);
+    }
+
+    #[test]
+    fn rolled_back_opted_out_and_old_agents_are_not_offered_a_build() {
+        let mut reg = Registry::default();
+        reg.set_agent_builds(vec![agent_build(LINUX, "v2")]);
+        let cases: [(Running, AgentUpdate); 3] = [
+            (Some(("v1", true, &["v2"])), AgentUpdate::Failed),
+            (Some(("v1", false, &[])), AgentUpdate::Manual),
+            (None, AgentUpdate::Unknown),
+        ];
+        for (conn, (build, expected)) in (1..).zip(cases) {
+            let mut agent = connect_running(&mut reg, conn, build);
+            assert_eq!(update(&reg), expected);
+            assert_eq!(offers(&mut agent), Vec::<String>::new(), "{expected:?}");
+            reg.disconnected(agent.conn);
+        }
     }
 }
 

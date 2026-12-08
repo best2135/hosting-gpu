@@ -94,6 +94,7 @@ impl Hardware {
             gpus: self.gpu_specs(),
             engines,
             capabilities,
+            build: None,
         }
     }
 

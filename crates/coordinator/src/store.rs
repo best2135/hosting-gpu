@@ -514,6 +514,7 @@ impl Store {
                     spec,
                     status: HostStatus::Offline,
                     last_seen: row.get("last_seen"),
+                    update: Default::default(),
                 })
             })
             .collect()
@@ -770,9 +771,11 @@ mod tests {
                 gpus: vec![],
                 engines: vec![],
                 capabilities: Default::default(),
+                build: None,
             },
             status: HostStatus::Idle,
             last_seen,
+            update: Default::default(),
         }
     }
 
