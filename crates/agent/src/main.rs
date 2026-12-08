@@ -6,8 +6,9 @@ mod services;
 mod session;
 mod shell;
 mod state;
+mod update;
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -40,6 +41,16 @@ enum Cmd {
         /// An installed engine, as `unreal=5.4=/path` or `unity=6000.0.1f1=/path`. Repeatable.
         #[arg(long = "engine", value_parser = parse_engine)]
         engines: Vec<EngineInstall>,
+        /// Keep this binary instead of switching to the build the coordinator serves.
+        #[arg(long, env = "HOSTING_GPU_NO_AUTO_UPDATE")]
+        no_auto_update: bool,
+    },
+    /// Check that this binary can probe the host and reach the coordinator,
+    /// then exit. A running agent runs this on a new build before switching to it,
+    /// so every build must keep accepting this command line.
+    SelfTest {
+        #[arg(long)]
+        coordinator: String,
     },
     /// Stop offering this host. Takes effect within a second.
     Pause,
@@ -81,7 +92,11 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args = Args::parse();
+    if let Cmd::SelfTest { coordinator } = &args.command {
+        return session::self_test(coordinator).await;
+    }
     let dir = match args.state_dir {
         Some(dir) => dir,
         None => StateDir::default_path()?,
@@ -91,13 +106,16 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Run {
             coordinator,
             engines,
+            no_auto_update,
         } => {
             let cache_dir = match args.cache_dir {
                 Some(dir) => dir,
                 None => BlobStore::default_cache_dir()?,
             };
-            session::run(coordinator, state, cache_dir, engines).await
+            let updater = update::Updater::start(&state, !no_auto_update, &coordinator, argv)?;
+            session::run(coordinator, state, cache_dir, engines, updater).await
         }
+        Cmd::SelfTest { .. } => unreachable!("handled before opening the state dir"),
         Cmd::Pause => state.set_paused(true),
         Cmd::Resume => state.set_paused(false),
     }

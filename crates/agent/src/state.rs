@@ -138,12 +138,53 @@ impl StateDir {
 
     /// Replaces `engines.json` whole, so a crash leaves the old list or the new one.
     pub fn save_engines(&self, engines: &[SavedEngine]) -> anyhow::Result<()> {
-        let path = self.engines_path();
-        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-        fs::write(&tmp, serde_json::to_vec_pretty(engines)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))
+        replace_json(&self.engines_path(), engines)
     }
+
+    fn update_path(&self) -> PathBuf {
+        self.0.join("update.json")
+    }
+
+    /// What self-update remembers. A missing or unreadable file reads as empty.
+    pub fn update_record(&self) -> UpdateRecord {
+        fs::read(self.update_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_update_record(&self, record: &UpdateRecord) -> anyhow::Result<()> {
+        replace_json(&self.update_path(), record)
+    }
+}
+
+/// Self-update's memory across restarts, in `update.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRecord {
+    /// Set while a freshly swapped-in build has not yet reached the coordinator.
+    #[serde(default)]
+    pub trial: Option<Trial>,
+    /// Builds that were rolled back, by SHA-256, newest last.
+    #[serde(default)]
+    pub rejected: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Trial {
+    /// The build that was replaced, kept beside the binary as `<exe>.old`.
+    pub from: String,
+    /// The build on trial.
+    pub to: String,
+    /// How many times the build on trial has started.
+    pub starts: u32,
+}
+
+/// Replaces `path` whole, so a crash leaves the old contents or the new.
+fn replace_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+    fs::write(&tmp, serde_json::to_vec_pretty(value)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// `unix` under `$HOME`, or `windows` under `%LOCALAPPDATA%` on Windows.
