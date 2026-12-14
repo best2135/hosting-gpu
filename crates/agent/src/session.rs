@@ -106,6 +106,7 @@ fn is_whole_host(payload: &TaskPayload) -> bool {
     matches!(
         payload,
         TaskPayload::Command { whole_host: true, .. }
+            | TaskPayload::Powershell { whole_host: true, .. }
             | TaskPayload::Container { whole_host: true, .. }
             | TaskPayload::Session { whole_host: true, .. }
             | TaskPayload::Distributed { whole_host: true, .. }

@@ -9,7 +9,7 @@ use std::{path::PathBuf, str::FromStr, time::Duration};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use protocol::{
-    CyclesDevice, EnvVar, HostId, HostStatus, JobId, JobSpec, SessionRuntime, TaskId,
+    CyclesDevice, EnvVar, HostId, HostStatus, JobId, JobSpec, ScriptJob, SessionRuntime, TaskId,
 };
 use uuid::Uuid;
 
@@ -78,6 +78,23 @@ impl From<DeviceArg> for CyclesDevice {
     }
 }
 
+#[derive(Clone, Copy, Default, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScriptShell {
+    #[default]
+    Sh,
+    Powershell,
+}
+
+impl ScriptShell {
+    fn job(self, script: ScriptJob) -> JobSpec {
+        match self {
+            Self::Sh => JobSpec::Command(script),
+            Self::Powershell => JobSpec::Powershell(script),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Show the coordinator caller identity (`GET /api/me`).
@@ -113,9 +130,11 @@ enum Cmd {
     Pause { host_id: String },
     /// Resume a paused host you own.
     Resume { host_id: String },
-    /// Submit a native shell/Python script job (supports N-way fanout via --tasks).
+    /// Submit a POSIX shell or Windows PowerShell script job.
     RunScript {
         script: String,
+        #[arg(long, value_enum, default_value = "sh")]
+        shell: ScriptShell,
         #[arg(long)]
         name: Option<String>,
         #[arg(long = "input")]
@@ -460,13 +479,14 @@ async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::
                         .join(",")
                 };
                 println!(
-                    "{} ({})  status={status}  docker={} docker_gpu={} ffmpeg={} sh={} tailnet={}  engines=[{engines}]  gpus=[{gpus}]",
+                    "{} ({})  status={status}  docker={} docker_gpu={} ffmpeg={} sh={} powershell={} tailnet={}  engines=[{engines}]  gpus=[{gpus}]",
                     h.spec.hostname,
                     h.id.0,
                     caps.docker,
                     caps.docker_gpu,
                     caps.ffmpeg,
                     caps.shell,
+                    caps.powershell,
                     caps.tailscale_ip.as_deref().unwrap_or("-"),
                 );
             }
@@ -621,6 +641,7 @@ async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::
         }
         Cmd::RunScript {
             script,
+            shell,
             name,
             inputs,
             env,
@@ -634,14 +655,14 @@ async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::
             timeout_secs,
             out_dir,
         } => {
-            let spec = JobSpec::Command {
+            let spec = shell.job(ScriptJob {
                 script,
                 env: parse_envs(&env)?,
                 tasks,
                 min_vram_bytes: vram_gb_to_bytes(min_vram_gb)?,
                 min_cuda,
                 whole_host,
-            };
+            });
             let outcome = client
                 .submit_and_optionally_wait(
                     name.unwrap_or_else(|| "CLI Script Job".to_string()),

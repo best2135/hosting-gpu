@@ -50,6 +50,12 @@ export const WORKLOAD_META: Record<
     activeVerb: "Running",
     emptyWaitLabel: "a matching host",
   },
+  powershell: {
+    label: "PowerShell",
+    shortLabel: "PowerShell",
+    activeVerb: "Running",
+    emptyWaitLabel: "a Windows PowerShell host",
+  },
   container: {
     label: "Container",
     shortLabel: "Container",
@@ -94,6 +100,7 @@ export function taskPayloadLabel(payload: TaskPayload): string {
     case "unreal":
       return formatFrameRange(payload.frames)
     case "command":
+    case "powershell":
     case "container":
       return `Task ${payload.task_index + 1}/${payload.task_count}`
     case "unity":
@@ -110,6 +117,7 @@ export function taskPayloadLabel(payload: TaskPayload): string {
 export function taskReservesWholeHost(payload: TaskPayload): boolean {
   switch (payload.engine) {
     case "command":
+    case "powershell":
     case "container":
     case "session":
     case "distributed":
@@ -289,7 +297,8 @@ export function jobSpecSummaryParts(spec: JobSpec): string[] {
       if (spec.encode_video) parts.push(videoSummaryTag(spec.video_fps, spec.video_crf))
       return parts
     }
-    case "command": {
+    case "command":
+    case "powershell": {
       const parts = [spec.tasks === 1 ? "1 task" : `${spec.tasks} tasks`]
       if (spec.whole_host) parts.push("whole host")
       if (spec.min_vram_bytes > 0) parts.push(`≥${formatBytes(spec.min_vram_bytes, 0)} VRAM`)
@@ -350,7 +359,8 @@ export function jobSpecDetailParts(spec: JobSpec): string[] {
       if (spec.encode_video) parts.push(videoDetailTag(spec.video_fps, spec.video_crf))
       return parts
     }
-    case "command": {
+    case "command":
+    case "powershell": {
       const parts = [`${spec.tasks} ${spec.tasks === 1 ? "task" : "tasks"}`]
       if (spec.whole_host) parts.push("Whole host (all GPUs)")
       if (spec.min_vram_bytes > 0) parts.push(`Min VRAM ${formatBytes(spec.min_vram_bytes, 0)}`)
@@ -428,7 +438,7 @@ export function compareCudaVersion(actual: string | null, required: string): boo
 
 export type HostMatchQuery =
   | { engine: "blender" }
-  | { engine: "command"; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
+  | { engine: "command" | "powershell"; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "container"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "session"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
   | { engine: "distributed"; useGpu: boolean; minVramBytes: number; minCuda: string | null; wholeHost: boolean }
@@ -442,6 +452,7 @@ export type HostMismatchCode =
   | "no_docker_gpu"
   | "no_gpu"
   | "no_shell"
+  | "no_powershell"
   | "insufficient_vram"
   | "cuda_too_old"
   | "no_single_gpu"
@@ -479,12 +490,13 @@ export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMism
     }
 
     case "command":
+    case "powershell":
     case "container":
     case "session":
     case "distributed": {
-      const isDockerEngine = query.engine !== "command"
-      const useGpu = query.engine !== "command" && query.useGpu
-      if (isDockerEngine) {
+      const usesDocker = "useGpu" in query
+      const useGpu = usesDocker && query.useGpu
+      if (usesDocker) {
         if (!capabilities?.docker) return [{ code: "no_docker", label: "Docker not installed" }]
         if (useGpu && !capabilities?.docker_gpu) {
           return [{ code: "no_docker_gpu", label: "No Docker GPU runtime (docker_gpu)" }]
@@ -493,6 +505,9 @@ export function hostMismatchReasons(host: Host, query: HostMatchQuery): HostMism
 
       if (query.engine === "command" && capabilities?.shell === false) {
         return [{ code: "no_shell", label: NO_SHELL_LABEL }]
+      }
+      if (query.engine === "powershell" && !capabilities?.powershell) {
+        return [{ code: "no_powershell", label: "Windows PowerShell unavailable" }]
       }
 
       const minCuda = query.minCuda?.trim() || null

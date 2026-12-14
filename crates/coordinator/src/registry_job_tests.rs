@@ -621,6 +621,56 @@ fn cpu_only_workloads_share_one_virtual_slot_on_a_host_with_no_gpus() {
 }
 
 #[test]
+fn powershell_jobs_only_dispatch_to_agents_advertising_powershell() {
+    use serde_json::json;
+
+    let mut registry = Registry::default();
+    let mut legacy = connect_spec(&mut registry, ConnId(1), host_id(1), task_host(&[]), false);
+    let mut host = serde_json::to_value(task_host(&[])).unwrap();
+    host["capabilities"]["shell"] = json!(false);
+    host["capabilities"]["powershell"] = json!(true);
+    let mut windows = connect_spec(
+        &mut registry,
+        ConnId(2),
+        host_id(2),
+        serde_json::from_value(host).unwrap(),
+        false,
+    );
+    let script = workload(
+        &mut registry,
+        json!({"engine": "powershell", "script": "Write-Output 'hello'", "tasks": 2}),
+        NOW.wall,
+    );
+    schedule(&mut registry);
+    assert!(legacy.try_recv().is_err());
+    let first = assignment(&mut windows);
+    assert_eq!(first.job_id, script.id);
+    let payload = serde_json::to_value(&first.payload).unwrap();
+    assert_eq!(payload["engine"], "powershell");
+    assert_eq!(payload["script"], "Write-Output 'hello'");
+    assert_eq!(payload["task_index"], 0);
+    assert_eq!(payload["task_count"], 2);
+
+    succeed(&mut registry, ConnId(2), &first);
+    schedule(&mut registry);
+    let second = assignment(&mut windows);
+    assert_eq!(
+        serde_json::to_value(&second.payload).unwrap()["task_index"],
+        1
+    );
+    succeed(&mut registry, ConnId(2), &second);
+
+    let shell = workload(
+        &mut registry,
+        json!({"engine": "command", "script": "echo legacy", "tasks": 2}),
+        NOW.wall + 1,
+    );
+    schedule(&mut registry);
+    assert_eq!(assignment(&mut legacy).job_id, shell.id);
+    assert!(windows.try_recv().is_err());
+}
+
+#[test]
 fn shares_a_gpu_or_cpu_slot_only_with_tasks_from_the_same_job() {
     use serde_json::json;
 

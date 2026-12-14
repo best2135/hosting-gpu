@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input"
 import { SectionCard } from "@/components/ui/section-card"
 import type { HostId } from "@/gen/HostId"
 import { JobSubmitError, submitJob, type InputBlobCandidate, type UploadProgress } from "@/lib/upload"
-import { hostMismatchReasons, WORKLOAD_META, type WorkloadEngine } from "@/lib/workloads"
+import { hostMismatchReasons, WORKLOAD_META } from "@/lib/workloads"
 import { FileDropzone } from "./file-dropzone"
 import { BlenderForm } from "./forms/blender-form"
 import { ContainerForm } from "./forms/container-form"
@@ -33,6 +33,7 @@ import {
   summaryRows,
   taskCountFor,
   type Drafts,
+  type NewJobEngine,
 } from "./model"
 import { PreflightRail, type HostEligibility, type TargetMode } from "./preflight-rail"
 import {
@@ -51,13 +52,13 @@ import {
 
 const STATUS_ORDER = { idle: 0, busy: 1, paused: 2, offline: 3 } as const
 
-function initialJobName(engine: WorkloadEngine): string {
+function initialJobName(engine: NewJobEngine): string {
   if (engine === "session") return SESSION_PRESETS[0].jobName
   if (engine === "distributed") return DISTRIBUTED_PRESETS[0].jobName
   return ""
 }
 
-function submitLabel(engine: WorkloadEngine): string {
+function submitLabel(engine: NewJobEngine): string {
   if (engine === "session") return "Launch interactive session"
   if (engine === "distributed") return "Launch multi-node cluster"
   return `Submit ${WORKLOAD_META[engine].shortLabel} job`
@@ -83,11 +84,11 @@ export function NewJobPage() {
   const busy = uploadProgress !== null
 
   const patch =
-    <E extends WorkloadEngine>(target: E) =>
+    <E extends NewJobEngine>(target: E) =>
     (next: Partial<Drafts[E]>) =>
       setDrafts((current) => ({ ...current, [target]: { ...current[target], ...next } }))
 
-  const selectEngine = (next: WorkloadEngine) => {
+  const selectEngine = (next: NewJobEngine) => {
     setSearchParams(
       (params) => {
         params.set("tab", next)

@@ -50,6 +50,9 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked -p hosting-gpu-agent -p hosting-gpu-cli --target ${{ matrix.target }}
+      - name: Verify the native PowerShell runner
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p hosting-gpu-agent --target ${{ matrix.target }} --test task_runner powershell_workload_runs_natively_and_uploads_output -- --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

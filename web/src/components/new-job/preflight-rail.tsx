@@ -12,9 +12,9 @@ import { formatBytes } from "@/lib/format"
 import { gpuSummary } from "@/lib/telemetry"
 import type { InputBlobCandidate, UploadProgress } from "@/lib/upload"
 import { cn } from "@/lib/utils"
-import { WORKLOAD_META, type HostMismatch, type WorkloadEngine } from "@/lib/workloads"
+import { WORKLOAD_META, type HostMismatch } from "@/lib/workloads"
 import { Segmented } from "./fields"
-import { uploadStageLabel } from "./model"
+import { uploadStageLabel, type NewJobEngine } from "./model"
 
 export type HostEligibility = { host: Host; reasons: HostMismatch[] }
 export type TargetMode = "any" | "specific"
@@ -46,7 +46,7 @@ function Eligibility({
   eligibility,
   nodesNeeded,
 }: {
-  engine: WorkloadEngine
+  engine: NewJobEngine
   eligibility: readonly HostEligibility[]
   nodesNeeded: number | null
 }) {
@@ -204,7 +204,7 @@ export function PreflightRail({
   onCancelUpload,
   submitLabel,
 }: {
-  engine: WorkloadEngine
+  engine: NewJobEngine
   eligibility: readonly HostEligibility[]
   nodesNeeded: number | null
   targetMode: TargetMode

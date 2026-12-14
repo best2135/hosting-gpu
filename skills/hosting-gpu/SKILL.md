@@ -18,11 +18,11 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
 1. **Inspect cluster hardware first:**
    - MCP: `list_hosts`
    - CLI: `hosting-gpu hosts`
-   - Check `status` (`idle`, `busy`, `paused`, `offline`), each GPU's `vram_gb`, `cuda` version, live `util_pct` / `temp_c`, `capabilities.docker`, `capabilities.docker_gpu`, `capabilities.ffmpeg`, `capabilities.shell` (false on a Windows host without Git for Windows, which cannot run `run_script`), `capabilities.tailscale_ip`, and installed 3D `engines`.
+   - Check `status` (`idle`, `busy`, `paused`, `offline`), each GPU's `vram_gb`, `cuda` version, live `util_pct` / `temp_c`, `capabilities.docker`, `capabilities.docker_gpu`, `capabilities.ffmpeg`, `capabilities.shell` (false on a Windows host without a POSIX shell), `capabilities.powershell`, `capabilities.tailscale_ip`, and installed 3D `engines`.
 
 2. **Choose the right workload:**
    - **Quick host GPU/CPU script (`run_script` / `hosting-gpu run-script`):**
-     Best for running local Python/PyTorch/CUDA scripts or multi-shard parameter sweeps directly on a host without building a Docker image. The script runs under `sh -c`; Windows hosts use the `sh.exe` from Git for Windows.
+     Best for running local Python/PyTorch/CUDA scripts or multi-shard parameter sweeps directly on a host without building a Docker image. Scripts default to POSIX `sh`. For a Windows host advertising `capabilities.powershell`, submit PowerShell source with `shell: "powershell"` or CLI `--shell powershell`. PowerShell reads the task paths and shard variables as `$env:WORK_DIR`, `$env:OUT_DIR`, `$env:TASK_INDEX`, and `$env:TASK_COUNT`.
      - Files/dirs passed in `inputs` are uploaded into the task work directory (`$WORK_DIR`).
      - Write all generated models, plots, metrics, JSON, or archives to **`$OUT_DIR`** so they are automatically collected as downloadable artifacts.
      - Emit `PROGRESS: 0..100` lines on stdout for live dashboard progress.

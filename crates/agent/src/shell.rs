@@ -1,5 +1,5 @@
-//! Finds the POSIX shell that runs script jobs. Windows has none built in, so
-//! the agent looks for the one Git for Windows ships.
+//! Finds the interpreters for script jobs. On Windows, POSIX jobs look for
+//! Git for Windows, and PowerShell jobs use Windows PowerShell.
 
 use std::{
     ffi::OsString,
@@ -17,6 +17,36 @@ pub(crate) fn script_shell() -> Option<PathBuf> {
     } else {
         Some(PathBuf::from("sh"))
     }
+}
+
+pub(crate) fn powershell() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let path = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+pub(crate) fn powershell_args(script: &str) -> Vec<OsString> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Windows PowerShell accepts UTF-16LE here. Encoding avoids Windows
+    // command-line parsing of quotes, newlines, and PowerShell syntax.
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &STANDARD.encode(bytes),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect()
 }
 
 /// `sh` on PATH first, then Git for Windows where its installers put it, then

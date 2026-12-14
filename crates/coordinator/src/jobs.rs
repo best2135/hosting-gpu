@@ -8,7 +8,7 @@ use std::{
 
 use protocol::{
     Artifact, CreateJob, EnvVar, HostId, InputFile, Job, JobId, JobSpec, JobStatus, OutputFile,
-    SessionRuntime, Task, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, UnixMs,
+    ScriptJob, SessionRuntime, Task, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus, UnixMs,
     UserLogin,
 };
 use uuid::Uuid;
@@ -193,28 +193,37 @@ fn task_plan(
                 Split::frames(frames, *chunk_size)?,
             )
         }
-        JobSpec::Command {
-            script,
-            env,
-            tasks,
-            min_cuda,
-            whole_host,
-            ..
-        } => {
+        JobSpec::Command(job) | JobSpec::Powershell(job) => {
+            let ScriptJob {
+                script,
+                env,
+                tasks,
+                min_cuda,
+                whole_host,
+                ..
+            } = job;
             if script.trim().is_empty() {
                 return Err("script must be non-empty");
             }
             validate_batch(*tasks, env, min_cuda.as_deref())?;
-            (
+            let payload = if matches!(spec, JobSpec::Powershell(_)) {
+                TaskPayload::Powershell {
+                    script: script.clone(),
+                    env: env.clone(),
+                    task_index: tasks - 1,
+                    task_count: *tasks,
+                    whole_host: *whole_host,
+                }
+            } else {
                 TaskPayload::Command {
                     script: script.clone(),
                     env: env.clone(),
                     task_index: tasks - 1,
                     task_count: *tasks,
                     whole_host: *whole_host,
-                },
-                Split::Batch(*tasks),
-            )
+                }
+            };
+            (payload, Split::Batch(*tasks))
         }
         JobSpec::Container {
             image,
@@ -410,10 +419,9 @@ fn frame_count(task: &Task) -> u32 {
 pub fn whole_host(spec: &JobSpec) -> bool {
     matches!(
         spec,
-        JobSpec::Command {
-            whole_host: true,
-            ..
-        } | JobSpec::Container {
+        JobSpec::Command(ScriptJob { whole_host: true, .. })
+        | JobSpec::Powershell(ScriptJob { whole_host: true, .. })
+        | JobSpec::Container {
             whole_host: true,
             ..
         } | JobSpec::Session {
@@ -553,6 +561,7 @@ impl RenderJob {
                         let mut payload = template.clone();
                         match &mut payload {
                             TaskPayload::Command { task_index, .. }
+                            | TaskPayload::Powershell { task_index, .. }
                             | TaskPayload::Container { task_index, .. }
                             | TaskPayload::Unity { task_index, .. } => {
                                 *task_index = index;
@@ -1272,6 +1281,7 @@ mod tests {
         for oversized in [
             blender,
             request(json!({"engine": "command", "script": huge})),
+            request(json!({"engine": "powershell", "script": huge})),
             request(json!({"engine": "container", "image": "example:v1", "command": [huge]})),
             request(
                 json!({"engine": "unreal", "project_file": "main.uproject", "map": huge,

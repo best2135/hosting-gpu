@@ -275,6 +275,7 @@ pub(crate) fn detect_capabilities(probe: &Probe) -> HostCapabilities {
             python,
             tailscale_ip,
             shell: crate::shell::script_shell().is_some(),
+            powershell: crate::shell::powershell().is_some(),
         }
     })
 }

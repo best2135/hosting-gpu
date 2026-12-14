@@ -186,6 +186,7 @@ function caps(overrides: Partial<HostCapabilities> = {}): HostCapabilities {
     python: null,
     tailscale_ip: null,
     shell: true,
+    powershell: false,
     ...overrides,
   }
 }
@@ -635,8 +636,9 @@ function specToMatchQuery(spec: JobSpec): HostMatchQuery {
     case "blender":
       return { engine: "blender" }
     case "command":
+    case "powershell":
       return {
-        engine: "command",
+        engine: spec.engine,
         minVramBytes: spec.min_vram_bytes,
         minCuda: spec.min_cuda,
         wholeHost: spec.whole_host,
@@ -675,6 +677,7 @@ function specToMatchQuery(spec: JobSpec): HostMatchQuery {
 function isWholeHostSpec(spec: JobSpec): boolean {
   return (
     (spec.engine === "command" ||
+      spec.engine === "powershell" ||
       spec.engine === "container" ||
       spec.engine === "session" ||
       spec.engine === "distributed") &&
@@ -747,9 +750,10 @@ function startupLogsForTask(task: Task, host: Host, gpuIndex: number): string[] 
         `render | Scene: ${payload.blend_file} | Device: ${payload.device.toUpperCase()} | Frames: ${payload.frames.join(",")}`,
       ]
     case "command":
+    case "powershell":
       return [
         `script | Running task ${payload.task_index + 1}/${payload.task_count} on ${host.spec.hostname} (${payload.whole_host ? "all GPUs" : `GPU ${gpuIndex}: ${gpuName}`})`,
-        `script | sh -c "${payload.script.split("\n")[0]?.slice(0, 80) ?? ""}"`,
+        `script | ${payload.engine === "powershell" ? "PowerShell" : "sh -c"} "${payload.script.split("\n")[0]?.slice(0, 80) ?? ""}"`,
       ]
     case "container":
       return [
@@ -2459,13 +2463,14 @@ const server = createServer(async (request, response) => {
         break
       }
 
-      case "command": {
+      case "command":
+      case "powershell": {
         if (!spec.script.trim()) return text(response, 400, "script cannot be empty")
         const count = Math.trunc(spec.tasks || 1)
         if (count < 1 || count > 1000) return text(response, 400, "tasks must be between 1 and 1000")
         for (let i = 0; i < count; i += 1) {
           pushTask(i, {
-            engine: "command",
+            engine: spec.engine,
             script: spec.script,
             env: spec.env ?? [],
             task_index: i,

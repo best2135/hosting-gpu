@@ -1,6 +1,6 @@
 import type { CyclesDevice } from "../../gen/CyclesDevice.ts"
 import type { SessionRuntime } from "../../gen/SessionRuntime.ts"
-import type { WorkloadEngine } from "../../lib/workloads.ts"
+import type { NewJobEngine } from "./model.ts"
 import type {
   ContainerDraft,
   DistributedDraft,
@@ -51,7 +51,7 @@ export type Preset = { id: string; label: string; jobName: string }
 
 export const TASK_ENV = ["OUT_DIR", "WORK_DIR", "TASK_INDEX", "TASK_COUNT"] as const
 
-export const NAME_PLACEHOLDER: Record<WorkloadEngine, string> = {
+export const NAME_PLACEHOLDER: Record<NewJobEngine, string> = {
   blender: "kitchen_interior.blend",
   command: "Distributed Python Shards",
   container: "PyTorch CUDA Batch",
@@ -61,7 +61,7 @@ export const NAME_PLACEHOLDER: Record<WorkloadEngine, string> = {
   unity: "Unity StandaloneLinux64 Build",
 }
 
-export const DROPZONE_COPY: Record<WorkloadEngine, { title: string; hint: string; accept?: string }> = {
+export const DROPZONE_COPY: Record<NewJobEngine, { title: string; hint: string; accept?: string }> = {
   blender: {
     title: "Scene & assets",
     hint: "A .blend file, or a whole project folder with textures and an optional .py pre-script.",

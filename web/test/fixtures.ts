@@ -26,6 +26,7 @@ export function host(id: string, status: Host["status"] = "idle"): Host {
         python: null,
         tailscale_ip: null,
         shell: true,
+        powershell: false,
       },
     },
   }

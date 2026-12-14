@@ -51,6 +51,7 @@ export const sampleHost: Host = {
       python: "3.12.3",
       tailscale_ip: "100.64.0.10",
       shell: true,
+      powershell: false,
     },
   },
 }

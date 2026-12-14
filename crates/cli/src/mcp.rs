@@ -271,9 +271,14 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             }))
         }
         "run_script" => {
+            use crate::ScriptShell;
+            use protocol::ScriptJob;
+
             #[derive(Deserialize)]
             struct Args {
                 script: String,
+                #[serde(default)]
+                shell: ScriptShell,
                 name: Option<String>,
                 #[serde(default)]
                 inputs: Vec<PathBuf>,
@@ -294,14 +299,14 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             }
             let a: Args = serde_json::from_value(args)?;
             let target_hosts = parse_host_ids(&a.target_hosts)?;
-            let spec = JobSpec::Command {
+            let spec = a.shell.job(ScriptJob {
                 script: a.script,
                 env: map_to_env_vars(a.env),
                 tasks: a.tasks.unwrap_or(1),
                 min_vram_bytes: vram_gb_to_bytes(a.min_vram_gb)?,
                 min_cuda: clean_opt(a.min_cuda),
                 whole_host: a.whole_host,
-            };
+            });
             let outcome = client
                 .submit_and_optionally_wait(
                     a.name.unwrap_or_else(|| "Agent Script Job".to_string()),
@@ -822,7 +827,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_hosts",
-            "description": "List all hosts in the hosting-gpu cluster with status (idle/busy/paused/offline), GPUs (VRAM, CUDA, util/temp), Docker/Docker-GPU/FFmpeg/Python capabilities, whether `sh` can run scripts (`capabilities.shell`), and installed 3D engines.",
+            "description": "List all hosts in the hosting-gpu cluster with status (idle/busy/paused/offline), GPUs (VRAM, CUDA, util/temp), Docker/Docker-GPU/FFmpeg/Python capabilities, whether POSIX `sh` or Windows PowerShell are supported (`capabilities.shell` and `capabilities.powershell`), and installed 3D engines.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -859,13 +864,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_script",
-            "description": "Submit a `sh` script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Set `tasks_per_gpu` to share a GPU among this job’s tasks. Files under `$OUT_DIR` become artifacts.",
+            "description": "Submit a script using POSIX sh (default) or Windows PowerShell. Task shards receive TASK_INDEX and TASK_COUNT. Files in OUT_DIR become artifacts.",
             "inputSchema": {
                 "type": "object",
                 "required": ["script"],
                 "properties": {
                     "name": { "type": "string" },
                     "script": { "type": "string" },
+                    "shell": { "type": "string", "enum": ["sh", "powershell"], "default": "sh" },
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "Local file or directory paths to upload into the task working directory." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "tasks": { "type": "integer", "minimum": 1, "maximum": 1000 },
@@ -1209,6 +1215,7 @@ mod tests {
                                         python: Some("3.14".into()),
                                         tailscale_ip: Some("100.65.213.80".into()),
                                         shell: true,
+                                        powershell: false,
                                     },
                                     build: None,
                                 },
@@ -1228,7 +1235,7 @@ mod tests {
                         let job_id = JobId(Uuid::new_v4());
                         let task_id = TaskId(Uuid::new_v4());
                         let (payload, endpoint_url) = match &req.spec {
-                            JobSpec::Command { script, env, .. } => (
+                            JobSpec::Command(protocol::ScriptJob { script, env, .. }) => (
                                 TaskPayload::Command {
                                     script: script.clone(),
                                     env: env.clone(),

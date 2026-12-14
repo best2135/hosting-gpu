@@ -358,6 +358,13 @@ fn prepare_run(
             task_index,
             task_count,
             whole_host,
+        }
+        | TaskPayload::Powershell {
+            script,
+            env: custom_env,
+            task_index,
+            task_count,
+            whole_host,
         } => {
             if script.trim().is_empty() {
                 return Err("command script is empty".into());
@@ -375,11 +382,18 @@ fn prepare_run(
                 *whole_host,
             );
 
-            let shell = crate::shell::script_shell().ok_or(crate::shell::MISSING_SHELL)?;
+            let (program, args) = if matches!(&assignment.payload, TaskPayload::Powershell { .. }) {
+                let program = crate::shell::powershell()
+                    .ok_or("Windows PowerShell is unavailable on this host")?;
+                (program, crate::shell::powershell_args(script))
+            } else {
+                let program = crate::shell::script_shell().ok_or(crate::shell::MISSING_SHELL)?;
+                (program, vec![OsString::from("-c"), OsString::from(script)])
+            };
             Ok(PreparedRun {
                 label: "command",
-                program: shell,
-                args: vec![OsString::from("-c"), OsString::from(script)],
+                program,
+                args,
                 envs,
                 current_dir: Some(work_dir.to_path_buf()),
                 ensure_dirs: Vec::new(),
