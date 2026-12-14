@@ -27,7 +27,7 @@ function makeHost(id: string, spec: Partial<Host["spec"]>, status: Host["status"
   return { ...h, spec: { ...h.spec, ...spec } }
 }
 
-const docker = { docker: true, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null, shell: true }
+const docker = { docker: true, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null, shell: true, powershell: false }
 const dockerGpu = { ...docker, docker_gpu: true }
 
 function codes(host: Host, query: HostMatchQuery): string[] {

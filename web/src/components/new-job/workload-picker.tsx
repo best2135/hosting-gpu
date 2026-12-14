@@ -1,6 +1,6 @@
 import { WorkloadIcon } from "@/components/workload-badge"
 import { cn } from "@/lib/utils"
-import type { WorkloadEngine } from "@/lib/workloads"
+import type { NewJobEngine } from "./model"
 import { WORKLOAD_GROUPS } from "./model"
 
 export function WorkloadPicker({
@@ -8,8 +8,8 @@ export function WorkloadPicker({
   onChange,
   disabled,
 }: {
-  engine: WorkloadEngine
-  onChange: (next: WorkloadEngine) => void
+  engine: NewJobEngine
+  onChange: (next: NewJobEngine) => void
   disabled: boolean
 }) {
   return (

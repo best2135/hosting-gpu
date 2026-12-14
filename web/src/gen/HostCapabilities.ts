@@ -28,4 +28,8 @@ tailscale_ip: string | null,
  * A POSIX `sh` can run scripts. Only a Windows host without Git for
  * Windows lacks one; agents too old to report it are assumed to have it.
  */
-shell: boolean, };
+shell: boolean,
+/**
+ * Windows PowerShell is available for explicitly typed script jobs.
+ */
+powershell: boolean, };

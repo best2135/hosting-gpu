@@ -61,13 +61,13 @@ test("hostMatchesWorkload matches engines, Docker GPU, VRAM, CUDA, whole_host, a
       { engine: "blender", version: "4.5.1", path: "/opt/blender", source: "detected" },
       { engine: "unreal", version: "5.5.4", path: "/opt/ue5", source: "detected" },
     ],
-    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: null, shell: true },
+    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: null, shell: true, powershell: false },
   })
 
   const cpuOnlyHost = makeHost({
     gpus: [],
     engines: [{ engine: "unity", version: "6000.0.42f1", path: "/opt/unity", source: "detected" }],
-    capabilities: { docker: true, docker_gpu: false, ffmpeg: false, python: "3.11.8", tailscale_ip: null, shell: true },
+    capabilities: { docker: true, docker_gpu: false, ffmpeg: false, python: "3.11.8", tailscale_ip: null, shell: true, powershell: false },
   })
 
   assert.equal(hostMatchesWorkload(linuxGpuHost, { engine: "blender" }), true)
@@ -179,7 +179,7 @@ test("parseShellArgs splits quoted tokens cleanly", () => {
 
 test("capability pills and media extension detection work cleanly", () => {
   const h = makeHost({
-    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: null, shell: true },
+    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: null, shell: true, powershell: false },
   })
   assert.deepEqual(
     hostCapabilityPills(h).map((p) => p.label),
@@ -252,17 +252,17 @@ test("hostMatchesWorkload handles Phase 4 session and distributed constraints", 
       { index: 0, uuid: "g0", name: "RTX 4090", vendor: "nvidia", vram_bytes: 24 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 450 },
       { index: 1, uuid: "g1", name: "RTX 3080", vendor: "nvidia", vram_bytes: 10 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 320 },
     ],
-    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: "100.64.0.10", shell: true },
+    capabilities: { docker: true, docker_gpu: true, ffmpeg: true, python: "3.12.3", tailscale_ip: "100.64.0.10", shell: true, powershell: false },
   })
   const dockerCpuHost = makeHost({
     gpus: [],
-    capabilities: { docker: true, docker_gpu: false, ffmpeg: false, python: "3.12.3", tailscale_ip: "100.64.0.11", shell: true },
+    capabilities: { docker: true, docker_gpu: false, ffmpeg: false, python: "3.12.3", tailscale_ip: "100.64.0.11", shell: true, powershell: false },
   })
   const noDockerHost = makeHost({
     gpus: [
       { index: 0, uuid: "g0", name: "RTX 4090", vendor: "nvidia", vram_bytes: 24 * GiB, driver_version: "560", cuda_version: "12.6", power_limit_w: 450 },
     ],
-    capabilities: { docker: false, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null, shell: true },
+    capabilities: { docker: false, docker_gpu: false, ffmpeg: false, python: null, tailscale_ip: null, shell: true, powershell: false },
   })
 
   // Session matching

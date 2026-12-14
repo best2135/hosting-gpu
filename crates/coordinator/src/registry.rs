@@ -1445,12 +1445,13 @@ fn eligible_slot(spec: &JobSpec, host: &HostSpec, gpu: Option<&GpuSpec>) -> bool
             return (gpu.is_some() || *no_graphics)
                 && installed(Engine::Unity, engine_version.as_deref());
         }
-        JobSpec::Command {
-            min_vram_bytes,
-            min_cuda,
-            whole_host,
-            ..
-        } => (*min_vram_bytes, min_cuda, *whole_host),
+        JobSpec::Command(job) if host.capabilities.shell => {
+            (job.min_vram_bytes, &job.min_cuda, job.whole_host)
+        }
+        JobSpec::Powershell(job) if host.capabilities.powershell => {
+            (job.min_vram_bytes, &job.min_cuda, job.whole_host)
+        }
+        JobSpec::Command(_) | JobSpec::Powershell(_) => return false,
         JobSpec::Session {
             min_vram_bytes,
             min_cuda,

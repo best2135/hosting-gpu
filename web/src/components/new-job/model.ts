@@ -10,7 +10,6 @@ import {
   parseShellArgs,
   swarmable,
   type HostMatchQuery,
-  type WorkloadEngine,
 } from "../../lib/workloads.ts"
 
 /**
@@ -109,7 +108,9 @@ export type Drafts = {
 
 export type DraftFormProps<D> = { draft: D; patch: (next: Partial<D>) => void; disabled: boolean }
 
-export type WorkloadTab = { id: WorkloadEngine; label: string; subtitle: string }
+export type NewJobEngine = keyof Drafts
+
+export type WorkloadTab = { id: NewJobEngine; label: string; subtitle: string }
 
 export const WORKLOAD_GROUPS: ReadonlyArray<{ id: string; label: string; tabs: readonly WorkloadTab[] }> = [
   {
@@ -133,7 +134,7 @@ export const WORKLOAD_GROUPS: ReadonlyArray<{ id: string; label: string; tabs: r
   },
 ]
 
-export function parseWorkloadParam(raw: string | null): WorkloadEngine | null {
+export function parseWorkloadParam(raw: string | null): NewJobEngine | null {
   if (!raw) return null
   for (const group of WORKLOAD_GROUPS) {
     const tab = group.tabs.find((t) => t.id === raw)
@@ -145,7 +146,7 @@ export function parseWorkloadParam(raw: string | null): WorkloadEngine | null {
 export const DOCKER_ENGINES = ["container", "session", "distributed"] as const
 export type GpuEngine = "command" | (typeof DOCKER_ENGINES)[number]
 
-export function isGpuEngine(engine: WorkloadEngine): engine is GpuEngine {
+export function isGpuEngine(engine: NewJobEngine): engine is GpuEngine {
   return engine === "command" || engine === "container" || engine === "session" || engine === "distributed"
 }
 
@@ -261,7 +262,7 @@ export function parseBlender(draft: BlenderDraft): BlenderParsed {
 }
 
 /** The first problem blocking submission for the active workload, in field order. */
-export function engineError(engine: WorkloadEngine, drafts: Drafts): string | null {
+export function engineError(engine: NewJobEngine, drafts: Drafts): string | null {
   switch (engine) {
     case "blender": {
       const draft = drafts.blender
@@ -328,7 +329,7 @@ export function engineError(engine: WorkloadEngine, drafts: Drafts): string | nu
   }
 }
 
-export function filesError(engine: WorkloadEngine, files: readonly InputBlobCandidate[]): string | null {
+export function filesError(engine: NewJobEngine, files: readonly InputBlobCandidate[]): string | null {
   const unsafe = files.find((f) => !isSafeRelPath(f.relPath))
   if (unsafe) return `Unsafe file path: ${unsafe.relPath}`
   if (engine === "blender" && !files.some((f) => isBlendPath(f.relPath))) return "Add at least one .blend file to render."
@@ -339,7 +340,7 @@ export function isBlendPath(relPath: string): boolean {
   return relPath.toLowerCase().endsWith(".blend")
 }
 
-export function matchQueryFor(engine: WorkloadEngine, drafts: Drafts): HostMatchQuery {
+export function matchQueryFor(engine: NewJobEngine, drafts: Drafts): HostMatchQuery {
   switch (engine) {
     case "blender":
       return { engine: "blender" }
@@ -372,7 +373,7 @@ export function matchQueryFor(engine: WorkloadEngine, drafts: Drafts): HostMatch
 }
 
 /** How many tasks the coordinator will create, or null while the inputs that decide it are invalid. */
-export function taskCountFor(engine: WorkloadEngine, drafts: Drafts): number | null {
+export function taskCountFor(engine: NewJobEngine, drafts: Drafts): number | null {
   switch (engine) {
     case "blender": {
       const parsed = parseBlender(drafts.blender)
@@ -410,7 +411,7 @@ export function perGpuError(raw: string): string | null {
 }
 
 /** How many of this job's tasks may share one GPU (or one CPU-only host). */
-export function tasksPerGpuFor(engine: WorkloadEngine, drafts: Drafts): number {
+export function tasksPerGpuFor(engine: NewJobEngine, drafts: Drafts): number {
   if (engine === "unity") return parseWholeNumber(drafts.unity.perGpu, 1, MAX_TASKS_PER_GPU) ?? 1
   if (engine !== "command" && engine !== "container") return 1
   // A whole-host task already takes every GPU, so it never shares one.
@@ -419,7 +420,7 @@ export function tasksPerGpuFor(engine: WorkloadEngine, drafts: Drafts): number {
 }
 
 /** Builds the wire spec. Only call once `engineError` returns null. */
-export function buildJobSpec(engine: WorkloadEngine, drafts: Drafts): JobSpec {
+export function buildJobSpec(engine: NewJobEngine, drafts: Drafts): JobSpec {
   switch (engine) {
     case "blender": {
       const draft = drafts.blender
@@ -532,7 +533,7 @@ export function buildJobSpec(engine: WorkloadEngine, drafts: Drafts): JobSpec {
 }
 
 /** Engine-specific lines for the pre-flight summary, in reading order. */
-export function summaryRows(engine: WorkloadEngine, drafts: Drafts): Array<[label: string, value: string]> {
+export function summaryRows(engine: NewJobEngine, drafts: Drafts): Array<[label: string, value: string]> {
   const perGpu = tasksPerGpuFor(engine, drafts)
   const sharing: Array<[string, string]> = perGpu > 1 ? [["Sharing", `Up to ${perGpu} tasks per GPU`]] : []
   const gpuLine = (gpu: GpuConstraintsDraft): Array<[string, string]> => {

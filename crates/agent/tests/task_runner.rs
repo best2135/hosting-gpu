@@ -995,6 +995,74 @@ async fn losing_coordinator_connection_kills_blender() {
     agent.stop().await;
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_workload_runs_natively_and_uploads_output() {
+    let mut coord = FakeCoordinator::start().await;
+    let agent = AgentProc::spawn(&coord.ws_url, "powershell");
+    let (_, hello) = coord.recv(Duration::from_secs(30)).await;
+    let AgentMessage::Hello { spec, .. } = hello else {
+        panic!("expected Hello, got {hello:?}");
+    };
+    assert!(spec.capabilities.powershell);
+
+    let task_id = TaskId(Uuid::new_v4());
+    coord.send(CoordinatorMessage::AssignTask {
+        assignment: TaskAssignment {
+            tasks_per_gpu: 1,
+            task_id,
+            job_id: JobId(Uuid::new_v4()),
+            attempt: 1,
+            gpu_index: 0,
+            inputs: vec![],
+            payload: TaskPayload::Powershell {
+                script: r#"
+$value = "${env:GREETING}: café"
+if ((Get-Location).Path -ne $env:WORK_DIR) { exit 17 }
+[IO.File]::WriteAllText((Join-Path $env:OUT_DIR 'result.txt'), $value)
+Write-Output 'powershell-ok'
+"#
+                .into(),
+                env: vec![EnvVar {
+                    key: "GREETING".into(),
+                    value: "hello".into(),
+                }],
+                task_index: 0,
+                task_count: 1,
+                whole_host: false,
+            },
+        },
+    });
+    let mut logs = Vec::new();
+    let outputs = loop {
+        let (_, msg) = coord.recv(Duration::from_secs(30)).await;
+        match msg {
+            AgentMessage::TaskLog {
+                task_id: id, lines, ..
+            } if id == task_id => logs.extend(lines),
+            AgentMessage::TaskFinished {
+                task_id: id, outcome, ..
+            } if id == task_id => {
+                match outcome {
+                    TaskOutcome::Succeeded { outputs } => break outputs,
+                    other => panic!("expected PowerShell to succeed, got {other:?}; logs: {logs:?}"),
+                }
+            }
+            _ => {}
+        }
+    };
+
+    assert!(logs.iter().any(|line| line.contains("powershell-ok")));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].rel_path, "result.txt");
+    assert_eq!(
+        coord.get_blob(&outputs[0].hash).await.unwrap(),
+        "hello: café".as_bytes()
+    );
+    eprintln!("Windows PowerShell output: powershell-ok; uploaded result.txt matched hello: café");
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn command_workload_streams_progress_logs_and_uploads_nested_outputs() {
     let mut coord = FakeCoordinator::start().await;

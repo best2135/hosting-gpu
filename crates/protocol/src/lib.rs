@@ -119,6 +119,9 @@ pub struct HostCapabilities {
     /// Windows lacks one; agents too old to report it are assumed to have it.
     #[serde(default = "default_true")]
     pub shell: bool,
+    /// Windows PowerShell is available for explicitly typed script jobs.
+    #[serde(default)]
+    pub powershell: bool,
 }
 
 impl Default for HostCapabilities {
@@ -130,6 +133,7 @@ impl Default for HostCapabilities {
             python: None,
             tailscale_ip: None,
             shell: true,
+            powershell: false,
         }
     }
 }
@@ -788,7 +792,7 @@ mod tests {
                 min_cuda: Some("12.0".into()),
                 whole_host: true,
             },
-            JobSpec::Command {
+            JobSpec::Command(ScriptJob {
                 script: "python3 sweep.py".into(),
                 env: vec![EnvVar {
                     key: "SEED".into(),
@@ -798,7 +802,7 @@ mod tests {
                 min_vram_bytes: 0,
                 min_cuda: None,
                 whole_host: false,
-            },
+            }),
             JobSpec::Unreal {
                 project_file: "Game.uproject".into(),
                 map: "/Game/Maps/Main".into(),
@@ -1268,6 +1272,24 @@ pub enum SessionRuntime {
     Custom,
 }
 
+/// Common scheduling and execution inputs for a script job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ScriptJob {
+    pub script: String,
+    #[serde(default)]
+    pub env: Vec<EnvVar>,
+    #[serde(default = "default_one")]
+    pub tasks: u32,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub min_vram_bytes: u64,
+    #[serde(default)]
+    pub min_cuda: Option<String>,
+    #[serde(default)]
+    pub whole_host: bool,
+}
+
 /// What a job runs across hosts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "engine", rename_all = "snake_case")]
@@ -1324,20 +1346,8 @@ pub enum JobSpec {
         #[serde(default)]
         whole_host: bool,
     },
-    Command {
-        script: String,
-        #[serde(default)]
-        env: Vec<EnvVar>,
-        #[serde(default = "default_one")]
-        tasks: u32,
-        #[serde(default)]
-        #[ts(type = "number")]
-        min_vram_bytes: u64,
-        #[serde(default)]
-        min_cuda: Option<String>,
-        #[serde(default)]
-        whole_host: bool,
-    },
+    Command(ScriptJob),
+    Powershell(ScriptJob),
     Unreal {
         project_file: String,
         map: String,
@@ -1505,6 +1515,14 @@ pub enum TaskPayload {
         whole_host: bool,
     },
     Command {
+        script: String,
+        #[serde(default)]
+        env: Vec<EnvVar>,
+        task_index: u32,
+        task_count: u32,
+        whole_host: bool,
+    },
+    Powershell {
         script: String,
         #[serde(default)]
         env: Vec<EnvVar>,
