@@ -10,8 +10,8 @@ use std::{
 
 use protocol::{
     AgentBuild, BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec,
-    JobStatus, Service, ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs,
-    UserLogin,
+    JobStatus, OpenSandbox, Sandbox, SandboxId, SandboxList, SandboxOp, SandboxReply, Service,
+    ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs, UserLogin,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -25,9 +25,10 @@ use crate::{
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{
         AgentTx, ConnId, Effects, EngineChange, EngineResult, Hello, HelloError, HostRequestError,
-        LogsResult, MonoMs, Now, Registry, SessionUpstream, Write,
+        LogsResult, MonoMs, Now, Registry, SandboxResult, SessionUpstream, Write,
     },
     rollup::MINUTE_MS,
+    sandboxes::{self, SandboxError},
     services::{ServiceChange, ServiceError, ServiceRecord},
     store::Store,
 };
@@ -157,9 +158,49 @@ enum Command {
         request_id: Uuid,
         result: LogsResult,
     },
+    Sandboxes {
+        caller: UserLogin,
+        reply: oneshot::Sender<SandboxList>,
+    },
+    OpenSandbox {
+        caller: UserLogin,
+        request: OpenSandbox,
+        reply: oneshot::Sender<Result<(Sandbox, SandboxAnswer), SandboxError>>,
+    },
+    SandboxOp {
+        caller: UserLogin,
+        id: SandboxId,
+        op: SandboxOp,
+        reply: oneshot::Sender<Result<SandboxAnswer, SandboxError>>,
+    },
+    CloseSandbox {
+        caller: Option<UserLogin>,
+        id: SandboxId,
+        reply: oneshot::Sender<Result<Option<SandboxAnswer>, SandboxError>>,
+    },
+    SetSandboxesEnabled {
+        caller: UserLogin,
+        host: HostId,
+        enabled: bool,
+        reply: oneshot::Sender<Result<(), SandboxError>>,
+    },
+    SandboxResult {
+        conn: ConnId,
+        request_id: Uuid,
+        result: SandboxResult,
+    },
     Shutdown {
         reply: oneshot::Sender<bool>,
     },
+}
+
+type SandboxAnswer = oneshot::Receiver<SandboxResult>;
+
+/// Why a sandbox call failed: the coordinator refused it, or its agent did.
+#[derive(Debug)]
+pub enum SandboxCallError {
+    Rejected(SandboxError),
+    Agent(AgentRequestError),
 }
 
 #[derive(Debug, PartialEq)]
@@ -188,15 +229,26 @@ pub struct Hub {
 }
 
 impl Hub {
+    #[cfg(test)]
     pub async fn start(store: Store, files: Files) -> anyhow::Result<Hub> {
+        Self::start_with(store, files, Duration::from_secs(24 * 3600)).await
+    }
+
+    pub async fn start_with(
+        store: Store,
+        files: Files,
+        sandbox_idle: Duration,
+    ) -> anyhow::Result<Hub> {
         let mut registry = Registry::load(store.hosts().await?);
         registry.load_services(store.services().await?);
+        let (sandbox_records, sandboxes_off) = store.sandboxes().await?;
+        registry.load_sandboxes(sandbox_records, sandboxes_off);
         let recovery = registry.recover_jobs(store.unfinished_jobs().await?, now_ms());
         apply_jobs(&store, &files, &recovery).await?;
         let (commands, rx) = mpsc::channel(1024);
         let runner_store = store.clone();
         tokio::spawn(async move {
-            if let Err(e) = run(registry, runner_store, files, rx).await {
+            if let Err(e) = run(registry, runner_store, files, sandbox_idle, rx).await {
                 error!("registry stopped: {e:#}");
             }
         });
@@ -394,6 +446,106 @@ impl Hub {
         .await
     }
 
+    pub async fn sandboxes(&self, caller: UserLogin) -> SandboxList {
+        self.ask(|reply| Command::Sandboxes { caller, reply }).await
+    }
+
+    /// Stores the sandbox, then waits for its host to create the container.
+    /// A sandbox whose container could not be created is closed again.
+    pub async fn open_sandbox(
+        &self,
+        caller: UserLogin,
+        request: OpenSandbox,
+    ) -> Result<Sandbox, SandboxCallError> {
+        let (sandbox, answer) = self
+            .ask(|reply| Command::OpenSandbox {
+                caller,
+                request,
+                reply,
+            })
+            .await
+            .map_err(SandboxCallError::Rejected)?;
+        let op = SandboxOp::Create {
+            spec: sandbox.spec.clone(),
+        };
+        match agent_answer(answer, sandboxes::answer_timeout(&op)).await {
+            Ok(_) => Ok(sandbox),
+            Err(error) => {
+                if let Err(e) = self.close_sandbox(None, sandbox.id).await {
+                    warn!(sandbox = %sandbox.id.0, "closing a sandbox that failed to open: {e:?}");
+                }
+                Err(SandboxCallError::Agent(error))
+            }
+        }
+    }
+
+    pub async fn sandbox_op(
+        &self,
+        caller: UserLogin,
+        id: SandboxId,
+        op: SandboxOp,
+    ) -> Result<SandboxReply, SandboxCallError> {
+        sandboxes::check_work_op(&op)
+            .map_err(|reason| SandboxCallError::Rejected(SandboxError::Invalid(reason)))?;
+        let wait = sandboxes::answer_timeout(&op);
+        let answer = self
+            .ask(|reply| Command::SandboxOp {
+                caller,
+                id,
+                op,
+                reply,
+            })
+            .await
+            .map_err(SandboxCallError::Rejected)?;
+        agent_answer(answer, wait)
+            .await
+            .map_err(SandboxCallError::Agent)
+    }
+
+    /// True once the host removed the container and volume; false when it is
+    /// offline and removes them on its return.
+    pub async fn close_sandbox(
+        &self,
+        caller: Option<UserLogin>,
+        id: SandboxId,
+    ) -> Result<bool, SandboxCallError> {
+        let answer = self
+            .ask(|reply| Command::CloseSandbox { caller, id, reply })
+            .await
+            .map_err(SandboxCallError::Rejected)?;
+        let Some(answer) = answer else {
+            return Ok(false);
+        };
+        agent_answer(answer, sandboxes::answer_timeout(&SandboxOp::Remove))
+            .await
+            .map(|_| true)
+            .map_err(SandboxCallError::Agent)
+    }
+
+    pub async fn set_sandboxes_enabled(
+        &self,
+        caller: UserLogin,
+        host: HostId,
+        enabled: bool,
+    ) -> Result<(), SandboxError> {
+        self.ask(|reply| Command::SetSandboxesEnabled {
+            caller,
+            host,
+            enabled,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn sandbox_result(&self, conn: ConnId, request_id: Uuid, result: SandboxResult) {
+        self.send(Command::SandboxResult {
+            conn,
+            request_id,
+            result,
+        })
+        .await
+    }
+
     /// A `Snapshot` and a receiver for every event after it.
     pub async fn subscribe(&self) -> (BrowserEvent, broadcast::Receiver<BrowserEvent>) {
         self.ask(|reply| Command::Subscribe { reply }).await
@@ -415,6 +567,7 @@ async fn run(
     mut registry: Registry,
     store: Store,
     files: Files,
+    sandbox_idle: Duration,
     mut commands: mpsc::Receiver<Command>,
 ) -> anyhow::Result<()> {
     let clock = Clock(Instant::now());
@@ -422,6 +575,7 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut reconcile = tokio::time::interval(Duration::from_secs(10));
     let mut prune = tokio::time::interval(Duration::from_secs(3600));
+    let mut reclaim = tokio::time::interval(Duration::from_secs(60));
     loop {
         let effects = tokio::select! {
             command = commands.recv() => match command {
@@ -432,11 +586,20 @@ async fn run(
                     let _ = reply.send(saved && jobs.is_ok());
                     return jobs;
                 }
-                Some(command) => handle(&mut registry, &store, &files, &events, clock.now(), command).await?,
+                Some(command) => handle(&mut registry, &store, &files, &events, sandbox_idle, clock.now(), command).await?,
                 None => return Ok(()),
             },
             _ = tick.tick() => registry.tick(clock.now()),
             _ = reconcile.tick() => Effects { reschedule: true, ..Effects::default() },
+            _ = reclaim.tick() => {
+                for id in registry.idle_sandboxes(now_ms(), sandbox_idle) {
+                    info!(sandbox = %id.0, "closing a sandbox nobody used for {sandbox_idle:?}");
+                    if let Err(e) = close_sandbox(&mut registry, &store, None, id).await {
+                        error!(sandbox = %id.0, "reclaiming an idle sandbox: {e:?}");
+                    }
+                }
+                Effects::default()
+            }
             _ = prune.tick() => {
                 match store.prune_rollups(now_ms() - ROLLUP_RETENTION_MS).await {
                     Ok(n) => info!(rows = n, "pruned rollups older than 7 days"),
@@ -627,11 +790,101 @@ async fn change_service(
     Ok((Some(view), registry.put_service(next)))
 }
 
+async fn close_sandbox(
+    registry: &mut Registry,
+    store: &Store,
+    caller: Option<&UserLogin>,
+    id: SandboxId,
+) -> Result<Option<SandboxAnswer>, SandboxError> {
+    let answer = registry.close_sandbox(caller, id)?;
+    store
+        .delete_sandbox(id)
+        .await
+        .map_err(SandboxError::Internal)?;
+    Ok(answer)
+}
+
+async fn sandbox_command(
+    registry: &mut Registry,
+    store: &Store,
+    sandbox_idle: Duration,
+    now: UnixMs,
+    command: Command,
+) {
+    match command {
+        Command::Sandboxes { caller, reply } => {
+            let _ = reply.send(registry.sandbox_list(&caller, sandbox_idle));
+        }
+        Command::OpenSandbox {
+            caller,
+            request,
+            reply,
+        } => {
+            let opened = async {
+                let record = registry.new_sandbox(request, caller, now)?;
+                store
+                    .put_sandbox(&record)
+                    .await
+                    .map_err(SandboxError::Internal)?;
+                match registry.insert_sandbox(record.clone()) {
+                    Ok(answer) => Ok((record.view(sandbox_idle), answer)),
+                    Err(error) => {
+                        if let Err(e) = store.delete_sandbox(record.id).await {
+                            error!("forgetting a sandbox that could not be sent: {e:#}");
+                        }
+                        Err(error)
+                    }
+                }
+            };
+            let _ = reply.send(opened.await);
+        }
+        Command::SandboxOp {
+            caller,
+            id,
+            op,
+            reply,
+        } => {
+            let sent = registry.sandbox_op(&caller, id, op, now);
+            if let Ok((_, record)) = &sent
+                && let Err(e) = store.put_sandbox(record).await
+            {
+                warn!(sandbox = %id.0, "saving when a sandbox was last used: {e:#}");
+            }
+            let _ = reply.send(sent.map(|(answer, _)| answer));
+        }
+        Command::CloseSandbox { caller, id, reply } => {
+            let _ = reply.send(close_sandbox(registry, store, caller.as_ref(), id).await);
+        }
+        Command::SetSandboxesEnabled {
+            caller,
+            host,
+            enabled,
+            reply,
+        } => {
+            let result = match registry.set_sandboxes_enabled(&caller, host, enabled) {
+                Ok(()) => store
+                    .set_sandboxes_enabled(host, enabled)
+                    .await
+                    .map_err(SandboxError::Internal),
+                Err(error) => Err(error),
+            };
+            let _ = reply.send(result);
+        }
+        Command::SandboxResult {
+            conn,
+            request_id,
+            result,
+        } => registry.sandbox_result(conn, request_id, result),
+        _ => unreachable!("only sandbox commands"),
+    }
+}
+
 async fn handle(
     registry: &mut Registry,
     store: &Store,
     files: &Files,
     events: &broadcast::Sender<BrowserEvent>,
+    sandbox_idle: Duration,
     now: Now,
     command: Command,
 ) -> anyhow::Result<Effects> {
@@ -786,6 +1039,15 @@ async fn handle(
             result,
         } => {
             registry.service_logs_result(conn, request_id, result);
+            Effects::default()
+        }
+        command @ (Command::Sandboxes { .. }
+        | Command::OpenSandbox { .. }
+        | Command::SandboxOp { .. }
+        | Command::CloseSandbox { .. }
+        | Command::SetSandboxesEnabled { .. }
+        | Command::SandboxResult { .. }) => {
+            sandbox_command(registry, store, sandbox_idle, now.wall, command).await;
             Effects::default()
         }
         Command::Shutdown { .. } => unreachable!("run handles shutdown"),

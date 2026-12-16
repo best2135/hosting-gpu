@@ -346,6 +346,11 @@ pub enum AgentMessage {
     Updating {
         sha256: String,
     },
+    /// Answers the `SandboxRequest` with the same `request_id`.
+    SandboxResult {
+        request_id: Uuid,
+        result: Result<SandboxReply, String>,
+    },
 }
 
 /// Coordinator to agent.
@@ -401,6 +406,18 @@ pub enum CoordinatorMessage {
     /// served build changes. Agents from before self-update ignore it.
     UpdateAvailable {
         build: AgentBuild,
+    },
+    /// Every sandbox this host should keep. Sent after `Welcome`; the agent
+    /// removes any other sandbox container and volume, such as one closed or
+    /// reclaimed while it was offline.
+    SetSandboxes {
+        ids: Vec<SandboxId>,
+    },
+    /// Do `op` in a sandbox and answer with `SandboxResult`.
+    SandboxRequest {
+        request_id: Uuid,
+        sandbox_id: SandboxId,
+        op: SandboxOp,
     },
 }
 
@@ -1825,5 +1842,196 @@ mod service_tests {
             serde_json::from_str::<AgentMessage>(&json).unwrap(),
             reports
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxes: a long-lived, locked-down container on someone else's host that
+// one member's AI agent works inside, through exec and file copies.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SandboxId(pub Uuid);
+
+/// The container a sandbox runs. Fixed for its life.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SandboxSpec {
+    pub image: String,
+    pub use_gpu: bool,
+    /// Hard memory limit, swap included.
+    #[ts(type = "number")]
+    pub memory_bytes: u64,
+    pub cpus: u32,
+}
+
+/// `POST /api/sandboxes`. Unset fields take the coordinator's defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct OpenSandbox {
+    pub host: HostId,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub use_gpu: bool,
+    #[serde(default)]
+    pub memory_gb: Option<f64>,
+    #[serde(default)]
+    pub cpus: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Sandbox {
+    pub id: SandboxId,
+    pub name: String,
+    /// Who opened it. Only they and the host's owner can use or close it.
+    pub owner: UserLogin,
+    pub host: HostId,
+    pub spec: SandboxSpec,
+    #[ts(type = "number")]
+    pub created_at: UnixMs,
+    #[ts(type = "number")]
+    pub last_used_at: UnixMs,
+    /// When the coordinator closes it unless someone uses it first.
+    #[ts(type = "number")]
+    pub expires_at: UnixMs,
+}
+
+/// `GET /api/sandboxes`: the caller's sandboxes and those on hosts they own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SandboxList {
+    pub sandboxes: Vec<Sandbox>,
+    /// Hosts whose owner turned sandboxes off.
+    pub disabled_hosts: Vec<HostId>,
+}
+
+/// Work inside a sandbox. `POST /api/sandboxes/{id}/op` takes every op but
+/// `Create` and `Remove`, which open and close it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SandboxOp {
+    Create {
+        spec: SandboxSpec,
+    },
+    /// `sh -c command`. In the background it answers at once with a job id.
+    Exec {
+        command: String,
+        #[serde(default)]
+        workdir: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u32>,
+        #[serde(default)]
+        background: bool,
+    },
+    /// Whether a background job ended, and the end of its output.
+    JobOutput {
+        job_id: String,
+        #[serde(default)]
+        tail_bytes: Option<u32>,
+    },
+    /// Extract this uploaded tar into `dest_dir`, made if missing.
+    Upload {
+        blob: BlobHash,
+        dest_dir: String,
+    },
+    /// Upload a tar of `path` as a blob.
+    Download {
+        path: String,
+    },
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SandboxReply {
+    Created,
+    Exec(ExecOutput),
+    Started {
+        job_id: String,
+    },
+    Job(JobOutput),
+    Uploaded,
+    Downloaded {
+        blob: BlobHash,
+        #[ts(type = "number")]
+        size_bytes: u64,
+    },
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ExecOutput {
+    /// `None` when the command was killed for running past its timeout.
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// What was cut, such as "stdout: kept the last 65536 of 120000 bytes".
+    pub truncated: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JobOutput {
+    /// `None` while the job runs.
+    pub exit_code: Option<i32>,
+    /// The end of its stdout and stderr, merged.
+    pub output: String,
+    #[ts(type = "number")]
+    pub output_bytes: u64,
+    pub truncated: Option<String>,
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_messages_round_trip_with_tagged_ops() {
+        let request = CoordinatorMessage::SandboxRequest {
+            request_id: Uuid::from_u128(1),
+            sandbox_id: SandboxId(Uuid::from_u128(2)),
+            op: SandboxOp::Exec {
+                command: "nvidia-smi".into(),
+                workdir: None,
+                timeout_secs: Some(30),
+                background: false,
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["type"], "sandbox_request");
+        assert_eq!(json["op"]["op"], "exec");
+        assert_eq!(
+            serde_json::from_value::<CoordinatorMessage>(json).unwrap(),
+            request
+        );
+        let op: SandboxOp = serde_json::from_str(r#"{"op":"exec","command":"ls"}"#).unwrap();
+        assert!(matches!(
+            op,
+            SandboxOp::Exec {
+                background: false,
+                timeout_secs: None,
+                ..
+            }
+        ));
+
+        let result = AgentMessage::SandboxResult {
+            request_id: Uuid::from_u128(1),
+            result: Ok(SandboxReply::Exec(ExecOutput {
+                exit_code: Some(0),
+                stdout: "ok".into(),
+                stderr: String::new(),
+                truncated: None,
+            })),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), result);
     }
 }

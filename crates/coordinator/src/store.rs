@@ -6,18 +6,21 @@ use std::{collections::BTreeMap, str::FromStr};
 use anyhow::Context;
 use protocol::{
     Artifact, BlobHash, ChatMessage, ChatReaction, Host, HostId, HostSpec, HostStatus, Job,
-    JobDetail, JobId, Me, Member, ServiceId, Task, TaskId, TelemetryRollup, UnixMs, UserLogin,
+    JobDetail, JobId, Me, Member, SandboxId, ServiceId, Task, TaskId, TelemetryRollup, UnixMs,
+    UserLogin,
 };
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
+use uuid::Uuid;
 
 use crate::{
     chat::BOT_NAME,
     jobs::{JobChange, RenderJob},
     registry::Write,
     rollup::{GpuFold, MinuteFold},
+    sandboxes::SandboxRecord,
     services::ServiceRecord,
 };
 
@@ -542,6 +545,53 @@ impl Store {
     pub async fn delete_service(&self, id: ServiceId) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM services WHERE id = ?")
             .bind(id.0.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn sandboxes(&self) -> anyhow::Result<(Vec<SandboxRecord>, Vec<HostId>)> {
+        let records = sqlx::query_scalar("SELECT record FROM sandboxes ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        let off: Vec<String> = sqlx::query_scalar("SELECT host_id FROM sandbox_hosts_off")
+            .fetch_all(&self.pool)
+            .await?;
+        let off = off
+            .iter()
+            .map(|id| Ok(HostId(Uuid::parse_str(id)?)))
+            .collect::<anyhow::Result<_>>()?;
+        Ok((decode_records(records)?, off))
+    }
+
+    pub async fn put_sandbox(&self, record: &SandboxRecord) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO sandboxes (id, record) VALUES (?, ?)
+             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+        )
+        .bind(record.id.0.to_string())
+        .bind(serde_json::to_string(record)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_sandbox(&self, id: SandboxId) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sandboxes WHERE id = ?")
+            .bind(id.0.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_sandboxes_enabled(&self, host: HostId, enabled: bool) -> anyhow::Result<()> {
+        let query = if enabled {
+            "DELETE FROM sandbox_hosts_off WHERE host_id = ?"
+        } else {
+            "INSERT INTO sandbox_hosts_off (host_id) VALUES (?) ON CONFLICT DO NOTHING"
+        };
+        sqlx::query(query)
+            .bind(host.0.to_string())
             .execute(&self.pool)
             .await?;
         Ok(())

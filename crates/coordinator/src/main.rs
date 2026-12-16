@@ -7,6 +7,7 @@ mod identity;
 mod jobs;
 mod registry;
 mod rollup;
+mod sandboxes;
 mod services;
 mod session_proxy;
 mod store;
@@ -14,6 +15,8 @@ mod tailnet;
 
 #[cfg(test)]
 mod phase4_tests;
+#[cfg(test)]
+mod sandbox_tests;
 #[cfg(test)]
 mod service_tests;
 
@@ -40,6 +43,10 @@ struct Args {
     /// Address to listen on. Defaults to this machine's Tailscale IPv4 on port 7420.
     #[arg(long)]
     listen: Option<SocketAddr>,
+    /// Hours a sandbox may go unused before the coordinator closes it,
+    /// deleting its container and volume.
+    #[arg(long, env = "HOSTING_GPU_SANDBOX_IDLE_HOURS", default_value_t = 24.0)]
+    sandbox_idle_hours: f64,
     /// SQLite database file.
     #[arg(long, default_value = "./hosting-gpu.db")]
     db: String,
@@ -120,7 +127,12 @@ async fn run() -> anyhow::Result<()> {
         args.improve_project,
         args.improve_provider.zip(args.improve_model),
     );
-    let hub = Hub::start(store, files.clone()).await?;
+    anyhow::ensure!(
+        args.sandbox_idle_hours.is_finite() && args.sandbox_idle_hours > 0.0,
+        "--sandbox-idle-hours must be positive"
+    );
+    let sandbox_idle = Duration::from_secs_f64(args.sandbox_idle_hours * 3600.0);
+    let hub = Hub::start_with(store, files.clone(), sandbox_idle).await?;
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await

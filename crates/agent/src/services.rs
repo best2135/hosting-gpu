@@ -536,7 +536,7 @@ pub fn run_args(
     args
 }
 
-async fn docker<I: IntoIterator<Item = OsString>>(args: I) -> anyhow::Result<()> {
+pub(crate) async fn docker<I: IntoIterator<Item = OsString>>(args: I) -> anyhow::Result<()> {
     let args: Vec<OsString> = args.into_iter().collect();
     let output = Command::new("docker")
         .args(&args)
@@ -556,7 +556,7 @@ async fn docker<I: IntoIterator<Item = OsString>>(args: I) -> anyhow::Result<()>
 }
 
 /// The line of Docker's stderr that says what went wrong, without its usage hint.
-fn docker_error(stderr: &[u8]) -> String {
+pub(crate) fn docker_error(stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
     let line = stderr
         .lines()
@@ -566,7 +566,7 @@ fn docker_error(stderr: &[u8]) -> String {
     line.strip_prefix("docker: ").unwrap_or(line).to_owned()
 }
 
-async fn docker_output(args: &[&str]) -> anyhow::Result<Vec<u8>> {
+pub(crate) async fn docker_output(args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let output = Command::new("docker")
         .args(args)
         .stdin(Stdio::null())
