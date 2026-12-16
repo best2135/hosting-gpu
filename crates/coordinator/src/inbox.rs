@@ -345,4 +345,85 @@ mod tests {
         tokio::time::sleep(SWEEP).await;
         assert_eq!(store.undelivered_from(&bob()).await.unwrap(), []);
     }
+
+    #[tokio::test]
+    async fn inbox_prefers_a_host_reporting_a_build_over_an_older_agent() {
+        use protocol::RunningBuild;
+        use tokio::sync::mpsc::channel;
+
+        use crate::registry::{AGENT_QUEUE, Hello, tests::spec};
+
+        let (hub, _) = start("inbox-prefer-modern").await;
+        let store = hub.store.clone();
+        let wake = Arc::new(Notify::new());
+        spawn(store.clone(), hub.clone(), wake.clone(), TEST_PACE);
+
+        // Lower HostId runs a legacy agent (no build metadata); higher HostId
+        // runs a newer build.
+        let (_, mut old_agent, result) = hello(&hub, alice(), host_id(1)).await;
+        result.unwrap();
+
+        let conn_new = hub.new_conn();
+        let (tx_new, mut new_agent) = channel(AGENT_QUEUE);
+        let mut modern_spec = spec("modern");
+        modern_spec.build = Some(RunningBuild {
+            target: "x86_64-pc-windows-msvc".into(),
+            sha256: "abc123".into(),
+            auto_update: true,
+            rejected: Vec::new(),
+        });
+        hub.hello(
+            conn_new,
+            Hello {
+                owner: alice(),
+                host_id: host_id(2),
+                spec: modern_spec,
+                paused: false,
+                peer_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            },
+            tx_new,
+        )
+        .await
+        .unwrap();
+
+        post_to(&store, &bob(), &alice(), "please update mcp").await;
+        wake.notify_one();
+
+        let (request_id, texts) = next_delivery(&mut new_agent).await;
+        assert_eq!(texts, ["please update mcp"]);
+        hub.inbox_result(conn_new, request_id, Ok(())).await;
+        tokio::time::sleep(SWEEP).await;
+        assert_eq!(store.undelivered_from(&bob()).await.unwrap(), []);
+        assert!(
+            std::iter::from_fn(|| old_agent.try_recv().ok())
+                .all(|message| !matches!(message, CoordinatorMessage::DeliverInbox { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_falls_back_to_another_online_host_when_the_first_refuses() {
+        let (hub, _) = start("inbox-fallback").await;
+        let store = hub.store.clone();
+        let wake = Arc::new(Notify::new());
+        spawn(store.clone(), hub.clone(), wake.clone(), TEST_PACE);
+
+        let (conn1, mut agent1, result1) = hello(&hub, alice(), host_id(1)).await;
+        result1.unwrap();
+        let (conn2, mut agent2, result2) = hello(&hub, alice(), host_id(2)).await;
+        result2.unwrap();
+
+        post_to(&store, &bob(), &alice(), "hello fallback").await;
+        wake.notify_one();
+
+        let (req1, texts1) = next_delivery(&mut agent1).await;
+        assert_eq!(texts1, ["hello fallback"]);
+        hub.inbox_result(conn1, req1, Err("t3 not found".into()))
+            .await;
+
+        let (req2, texts2) = next_delivery(&mut agent2).await;
+        assert_eq!(texts2, ["hello fallback"]);
+        hub.inbox_result(conn2, req2, Ok(())).await;
+        tokio::time::sleep(SWEEP).await;
+        assert_eq!(store.undelivered_from(&bob()).await.unwrap(), []);
+    }
 }

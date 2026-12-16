@@ -195,7 +195,8 @@ enum Command {
     DeliverInbox {
         recipient: UserLogin,
         messages: Vec<ChatMessage>,
-        reply: oneshot::Sender<Result<oneshot::Receiver<InboxResult>, HostRequestError>>,
+        tried: Vec<HostId>,
+        reply: oneshot::Sender<Result<(HostId, oneshot::Receiver<InboxResult>), HostRequestError>>,
     },
     InboxResult {
         conn: ConnId,
@@ -559,22 +560,47 @@ impl Hub {
         .await
     }
 
-    /// Hands `messages` to the T3 Code inbox of `recipient`, through the
-    /// agent on one of their online hosts, and waits for its answer.
+    /// Hands `messages` to the T3 Code inbox of `recipient`, trying each of
+    /// their eligible online hosts in preference order until one accepts them.
     pub async fn deliver_inbox(
         &self,
         recipient: UserLogin,
         messages: Vec<ChatMessage>,
     ) -> Result<(), AgentRequestError> {
-        let answer = self
-            .ask(|reply| Command::DeliverInbox {
-                recipient,
-                messages,
-                reply,
-            })
-            .await
-            .map_err(AgentRequestError::Host)?;
-        agent_answer(answer, INBOX_TIMEOUT).await
+        let mut tried = Vec::new();
+        let mut last_error: Option<AgentRequestError> = None;
+        loop {
+            let (host_id, answer) = match self
+                .ask(|reply| Command::DeliverInbox {
+                    recipient: recipient.clone(),
+                    messages: messages.clone(),
+                    tried: tried.clone(),
+                    reply,
+                })
+                .await
+            {
+                Ok(pair) => pair,
+                Err(HostRequestError::Offline) => {
+                    return Err(last_error.unwrap_or(AgentRequestError::Host(
+                        HostRequestError::Offline,
+                    )));
+                }
+                Err(error) => return Err(AgentRequestError::Host(error)),
+            };
+            tried.push(host_id);
+            match agent_answer(answer, INBOX_TIMEOUT).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    warn!(
+                        recipient = recipient.0,
+                        host = %host_id.0,
+                        ?error,
+                        "inbox delivery attempt failed; trying next host if any"
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
     }
 
     pub async fn inbox_result(&self, conn: ConnId, request_id: Uuid, result: InboxResult) {
@@ -1093,9 +1119,10 @@ async fn handle(
         Command::DeliverInbox {
             recipient,
             messages,
+            tried,
             reply,
         } => {
-            let _ = reply.send(registry.request_inbox_delivery(&recipient, messages));
+            let _ = reply.send(registry.request_inbox_delivery(&recipient, messages, &tried));
             Effects::default()
         }
         Command::InboxResult {
