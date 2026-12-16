@@ -9,8 +9,8 @@ use std::{
 };
 
 use protocol::{
-    AgentBuild, BrowserEvent, EngineInstall, HostId, HostWithRecent, Job, JobId, JobSpec,
-    JobStatus, Service, ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs,
+    AgentBuild, BrowserEvent, ChatMessage, EngineInstall, HostId, HostWithRecent, Job, JobId,
+    JobSpec, JobStatus, Service, ServiceId, ServiceReport, TaskId, TaskOutcome, Telemetry, UnixMs,
     UserLogin,
 };
 use tokio::{
@@ -25,7 +25,7 @@ use crate::{
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{
         AgentTx, ConnId, Effects, EngineChange, EngineResult, Hello, HelloError, HostRequestError,
-        LogsResult, MonoMs, Now, Registry, SessionUpstream, Write,
+        InboxResult, LogsResult, MonoMs, Now, Registry, SessionUpstream, Write,
     },
     rollup::MINUTE_MS,
     services::{ServiceChange, ServiceError, ServiceRecord},
@@ -38,6 +38,9 @@ const ROLLUP_RETENTION_MS: UnixMs = 7 * 24 * 60 * MINUTE_MS;
 const ENGINE_CHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// `docker logs` answers quickly. An agent that predates services never does.
 const SERVICE_LOGS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Starting a T3 Code thread can take minutes. An agent that predates the
+/// inbox never answers.
+const INBOX_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// Reads both clocks. `mono` counts from the hub's start on tokio's clock.
 #[derive(Clone, Copy)]
@@ -156,6 +159,16 @@ enum Command {
         conn: ConnId,
         request_id: Uuid,
         result: LogsResult,
+    },
+    DeliverInbox {
+        recipient: UserLogin,
+        messages: Vec<ChatMessage>,
+        reply: oneshot::Sender<Result<oneshot::Receiver<InboxResult>, HostRequestError>>,
+    },
+    InboxResult {
+        conn: ConnId,
+        request_id: Uuid,
+        result: InboxResult,
     },
     Shutdown {
         reply: oneshot::Sender<bool>,
@@ -387,6 +400,33 @@ impl Hub {
 
     pub async fn service_logs_result(&self, conn: ConnId, request_id: Uuid, result: LogsResult) {
         self.send(Command::ServiceLogsResult {
+            conn,
+            request_id,
+            result,
+        })
+        .await
+    }
+
+    /// Hands `messages` to the T3 Code inbox of `recipient`, through the
+    /// agent on one of their online hosts, and waits for its answer.
+    pub async fn deliver_inbox(
+        &self,
+        recipient: UserLogin,
+        messages: Vec<ChatMessage>,
+    ) -> Result<(), AgentRequestError> {
+        let answer = self
+            .ask(|reply| Command::DeliverInbox {
+                recipient,
+                messages,
+                reply,
+            })
+            .await
+            .map_err(AgentRequestError::Host)?;
+        agent_answer(answer, INBOX_TIMEOUT).await
+    }
+
+    pub async fn inbox_result(&self, conn: ConnId, request_id: Uuid, result: InboxResult) {
+        self.send(Command::InboxResult {
             conn,
             request_id,
             result,
@@ -788,13 +828,29 @@ async fn handle(
             registry.service_logs_result(conn, request_id, result);
             Effects::default()
         }
+        Command::DeliverInbox {
+            recipient,
+            messages,
+            reply,
+        } => {
+            let _ = reply.send(registry.request_inbox_delivery(&recipient, messages));
+            Effects::default()
+        }
+        Command::InboxResult {
+            conn,
+            request_id,
+            result,
+        } => {
+            registry.inbox_result(conn, request_id, result);
+            Effects::default()
+        }
         Command::Shutdown { .. } => unreachable!("run handles shutdown"),
     };
     Ok(effects)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use protocol::{CoordinatorMessage, Host, HostStatus};
     use tokio::sync::mpsc::{Receiver, channel};
 
@@ -808,7 +864,7 @@ mod tests {
     };
 
     /// A hub over a fresh database file, and that file's URL.
-    async fn start(name: &str) -> (Hub, String) {
+    pub(crate) async fn start(name: &str) -> (Hub, String) {
         let path =
             std::env::temp_dir().join(format!("hosting-gpu-hub-{name}-{}.db", std::process::id()));
         for suffix in ["", "-wal", "-shm"] {
@@ -824,7 +880,7 @@ mod tests {
         (hub, url)
     }
 
-    async fn hello(
+    pub(crate) async fn hello(
         hub: &Hub,
         owner: UserLogin,
         id: HostId,

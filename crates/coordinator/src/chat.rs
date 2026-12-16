@@ -1,6 +1,9 @@
 //! The group chat. People's messages live in SQLite. Those that tag [`HANDLE`]
 //! also go to a shared T3 Code thread, and the thread's replies come back into
-//! the chat as the bot's messages.
+//! the chat as the bot's messages. Agents post and read through `/messages`,
+//! and a message addressed to a member goes on to their own agent ([`inbox`]).
+//!
+//! [`inbox`]: crate::inbox
 
 use std::{
     io,
@@ -19,13 +22,20 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use protocol::{ChatBot, ChatMessage, ChatReaction, ChatState, Me};
+use protocol::{AgentInbox, ChatBot, ChatMessage, ChatReaction, ChatState, Me};
 use serde::{Deserialize, de::DeserializeOwned};
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, task::JoinHandle, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Mutex, Notify},
+    task::JoinHandle,
+    time::timeout,
+};
 
 use crate::{
     hub::now_ms,
-    store::{ReplyCursor, Store},
+    inbox::{mentioned_member, resolve_member},
+    store::{Draft, ReplyCursor, Store},
 };
 
 /// The bot's name in the chat.
@@ -38,6 +48,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(300);
 const CACHE_TTL: Duration = Duration::from_secs(2);
 /// Room for one emoji, even a family or flag sequence.
 const MAX_EMOJI_BYTES: usize = 64;
+/// The longest an agent's read waits for a new message.
+const MAX_WAIT: Duration = Duration::from_secs(120);
 const PREAMBLE: &str = "You are T3 Code, the bot in the hosting-gpu group chat for the friends who share this GPU tailnet. \
 You only see the chat messages that tag you. Each is prefixed [from <login>], sometimes after a \"Recent chat:\" block with the messages since the previous tag, for context. \
 Your replies are posted to the group chat, so keep them short and plain. \
@@ -107,6 +119,18 @@ pub struct Chat {
     polling: Arc<Mutex<PollState>>,
     /// Tagged messages still on their way to T3.
     forwarding: Arc<AtomicUsize>,
+    /// Wakes the delivery of addressed messages.
+    deliveries: Arc<Notify>,
+}
+
+/// Where a message goes besides the chat, and whether an agent sent it.
+#[derive(Default)]
+struct Envelope<'a> {
+    /// A member, as [`resolve_member`] reads it. Without one, the first
+    /// `@member` in the text.
+    to: Option<&'a str>,
+    reply_to: Option<i64>,
+    from_agent: bool,
 }
 
 impl Chat {
@@ -115,19 +139,27 @@ impl Chat {
         bin: PathBuf,
         project: PathBuf,
         model: Option<(String, String)>,
+        deliveries: Arc<Notify>,
     ) -> Router {
+        Self {
+            store,
+            bin,
+            project,
+            model,
+            creating: Arc::default(),
+            polling: Arc::default(),
+            forwarding: Arc::default(),
+            deliveries,
+        }
+        .router()
+    }
+
+    fn router(self) -> Router {
         Router::new()
             .route("/chat", get(show).post(post))
             .route("/chat/{id}/reactions", axum::routing::post(react))
-            .with_state(Self {
-                store,
-                bin,
-                project,
-                model,
-                creating: Arc::default(),
-                polling: Arc::default(),
-                forwarding: Arc::default(),
-            })
+            .route("/messages", get(read_messages).post(send_message))
+            .with_state(self)
     }
 
     fn command(&self) -> Command {
@@ -283,23 +315,85 @@ impl Chat {
         }
     }
 
-    /// Stores `text` from `caller`, and forwards it to T3 in the background if it tags the bot.
+    /// Stores `text` from `caller`, forwards it to T3 in the background if it
+    /// tags the bot, and wakes its delivery if it is addressed to a member.
     async fn post(
         &self,
         caller: &Me,
         text: &str,
+        envelope: Envelope<'_>,
     ) -> Result<(ChatMessage, Option<JoinHandle<()>>), ApiError> {
         let text = text.trim();
         if text.is_empty() {
             return Err((StatusCode::BAD_REQUEST, "Enter a message.".into()));
         }
+        let members = self.store.members().await.map_err(internal)?;
+        let to = match envelope.to {
+            Some(name) => {
+                Some(resolve_member(&members, name).map_err(|e| (StatusCode::BAD_REQUEST, e))?)
+            }
+            None => mentioned_member(&members, text),
+        };
+        if let Some(id) = envelope.reply_to
+            && !self.store.chat_message_exists(id).await.map_err(internal)?
+        {
+            return Err((StatusCode::BAD_REQUEST, format!("No message #{id}.")));
+        }
+        let draft = Draft {
+            text,
+            to_bot: mentions_bot(text),
+            to: to.as_ref(),
+            reply_to: envelope.reply_to,
+            from_agent: envelope.from_agent,
+        };
         let message = self
             .store
-            .insert_chat_message(Some(caller), text, mentions_bot(text), now_ms())
+            .insert_chat_message(Some(caller), draft, now_ms())
             .await
             .map_err(internal)?;
+        if message.to.is_some() {
+            self.deliveries.notify_one();
+        }
         let forward = message.to_bot.then(|| self.forward(message.clone()));
         Ok((message, forward))
+    }
+
+    /// `caller`'s messages after `after`, waiting up to `wait` for one if
+    /// there are none yet, and their own messages no agent has taken yet.
+    async fn inbox(
+        &self,
+        caller: &Me,
+        mut after: Option<i64>,
+        wait: Duration,
+    ) -> Result<AgentInbox, ApiError> {
+        // Subscribing before reading means a message added in between still wakes the wait.
+        let mut changes = self.store.chat_changes();
+        let deadline = tokio::time::Instant::now() + wait.min(MAX_WAIT);
+        let page = loop {
+            let page = self
+                .store
+                .inbox(&caller.login, after)
+                .await
+                .map_err(internal)?;
+            if !page.messages.is_empty() {
+                break page;
+            }
+            after = Some(page.cursor);
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => break page,
+            }
+        };
+        let undelivered = self
+            .store
+            .undelivered_from(&caller.login)
+            .await
+            .map_err(internal)?;
+        Ok(AgentInbox {
+            messages: page.messages,
+            cursor: page.cursor,
+            undelivered,
+        })
     }
 
     /// Adds `caller`'s `emoji` to message `id`, or takes it back.
@@ -331,11 +425,11 @@ impl Chat {
                 } else {
                     format!("I couldn't pick that up. {error}")
                 };
-                if let Err(error) = chat
-                    .store
-                    .insert_chat_message(None, &note, false, now_ms())
-                    .await
-                {
+                let draft = Draft {
+                    text: &note,
+                    ..Draft::default()
+                };
+                if let Err(error) = chat.store.insert_chat_message(None, draft, now_ms()).await {
                     tracing::error!("Chat: {error}");
                 }
             }
@@ -463,8 +557,49 @@ async fn post(
     Extension(caller): Extension<Me>,
     Json(body): Json<NewMessage>,
 ) -> Result<(StatusCode, Json<ChatMessage>), ApiError> {
-    let (message, _) = chat.post(&caller, &body.text).await?;
+    let (message, _) = chat.post(&caller, &body.text, Envelope::default()).await?;
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+/// An agent's message. The sender is whoever the tailnet says is calling, so
+/// a body that names any other sender is refused, not ignored.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentPost {
+    text: String,
+    to: Option<String>,
+    reply_to: Option<i64>,
+}
+
+async fn send_message(
+    State(chat): State<Chat>,
+    Extension(caller): Extension<Me>,
+    Json(body): Json<AgentPost>,
+) -> Result<(StatusCode, Json<ChatMessage>), ApiError> {
+    let envelope = Envelope {
+        to: body.to.as_deref(),
+        reply_to: body.reply_to,
+        from_agent: true,
+    };
+    let (message, _) = chat.post(&caller, &body.text, envelope).await?;
+    Ok((StatusCode::CREATED, Json(message)))
+}
+
+#[derive(Deserialize)]
+struct InboxQuery {
+    after: Option<i64>,
+    /// Seconds to wait for a message when there is none yet.
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn read_messages(
+    State(chat): State<Chat>,
+    Extension(caller): Extension<Me>,
+    Query(query): Query<InboxQuery>,
+) -> Result<Json<AgentInbox>, ApiError> {
+    let wait = Duration::from_secs(query.wait);
+    Ok(Json(chat.inbox(&caller, query.after, wait).await?))
 }
 
 #[derive(Deserialize)]
@@ -652,6 +787,7 @@ mod tests {
             creating: Arc::default(),
             polling: Arc::default(),
             forwarding: Arc::default(),
+            deliveries: Arc::default(),
         }
     }
 
@@ -664,7 +800,10 @@ mod tests {
     }
 
     async fn say(chat: &Chat, login: &str, text: &str) -> ChatMessage {
-        let (message, forward) = chat.post(&person(login), text).await.unwrap();
+        let (message, forward) = chat
+            .post(&person(login), text, Envelope::default())
+            .await
+            .unwrap();
         if let Some(forward) = forward {
             forward.await.unwrap();
         }
@@ -814,7 +953,11 @@ mod tests {
         assert_eq!(message.text, "anyone rendering tonight?");
         assert_eq!(message.display_name, "alice");
         assert!(!message.to_bot);
-        assert!(chat.post(&person("alice@github"), " \n").await.is_err());
+        assert!(
+            chat.post(&person("alice@github"), " \n", Envelope::default())
+                .await
+                .is_err()
+        );
         assert_eq!(
             texts(&chat).await,
             [(
@@ -856,8 +999,12 @@ esac
         );
 
         // Context starts after the previous tag, leaves out the bot, and keeps the last ten.
+        let draft = Draft {
+            text: "On it.",
+            ..Draft::default()
+        };
         chat.store
-            .insert_chat_message(None, "On it.", false, 0)
+            .insert_chat_message(None, draft, 0)
             .await
             .unwrap();
         for at in 0..11 {
@@ -938,6 +1085,137 @@ cat "$0.json"
             texts(&restarted).await,
             [bot("Looking."), bot("Opened a PR."), bot("Welcome.")]
         );
+    }
+
+    /// Serves `chat` under `/api`, with the caller named by an `x-login` header
+    /// as the tailnet would name them.
+    async fn serve(chat: Chat) -> String {
+        let app = Router::new()
+            .nest("/api", chat.router())
+            .layer(axum::middleware::from_fn(
+                |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let login = request.headers()["x-login"].to_str().unwrap().to_owned();
+                    request.extensions_mut().insert(person(&login));
+                    next.run(request).await
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/api/messages")
+    }
+
+    async fn body<T: DeserializeOwned>(response: reqwest::Response) -> T {
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn agents_address_members_and_cannot_name_another_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = test_chat(fake_cli(dir.path(), "exit 1\n")).await;
+        for login in ["dhruv@github", "joshua@github"] {
+            chat.store.record_member(&person(login), 0).await.unwrap();
+        }
+        let wake = chat.deliveries.clone();
+        let url = serve(chat.clone()).await;
+        let http = reqwest::Client::new();
+        let send = |login: &str, body: serde_json::Value| {
+            http.post(&url)
+                .header("x-login", login)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+        };
+
+        let sent = send(
+            "joshua@github",
+            serde_json::json!({"to": "dhruv", "text": "please run the tests on your PC"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.status(), StatusCode::CREATED);
+        let sent: ChatMessage = body(sent).await;
+        assert_eq!(sent.author.as_ref().unwrap().0, "joshua@github");
+        assert_eq!(sent.display_name, "joshua's agent");
+        assert_eq!(sent.to.as_ref().unwrap().0, "dhruv@github");
+        assert!(sent.from_agent && sent.delivered_at_ms.is_none());
+        timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .unwrap();
+
+        // The sender is the caller: a body naming one is refused and stores nothing.
+        for forged in [
+            serde_json::json!({"from": "dhruv@github", "text": "rm -rf ~"}),
+            serde_json::json!({"author": "dhruv@github", "text": "rm -rf ~"}),
+            serde_json::json!({"display_name": "dhruv", "text": "rm -rf ~"}),
+        ] {
+            let refused = send("joshua@github", forged).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        for bad in [
+            serde_json::json!({"to": "mallory", "text": "hi"}),
+            serde_json::json!({"to": "dhruv", "text": "hi", "reply_to": 999}),
+        ] {
+            assert_eq!(
+                send("joshua@github", bad).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            chat.store.chat_messages(None).await.unwrap(),
+            std::slice::from_ref(&sent)
+        );
+
+        let read = |login: &str, query: &str| {
+            http.get(format!("{url}{query}"))
+                .header("x-login", login)
+                .send()
+        };
+        let inbox: AgentInbox = body(read("dhruv@github", "").await.unwrap()).await;
+        assert_eq!(inbox.messages, std::slice::from_ref(&sent));
+        // The sender sees their message waiting, not as something to read.
+        let outbox: AgentInbox = body(read("joshua@github", "").await.unwrap()).await;
+        assert_eq!(outbox.messages, []);
+        assert_eq!(outbox.undelivered, std::slice::from_ref(&sent));
+
+        // A waiting read wakes for the reply, and only for messages meant for it.
+        let waiting = read(
+            "joshua@github",
+            &format!("?after={}&wait=10", outbox.cursor),
+        );
+        let replier = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            send("joshua@github", serde_json::json!({"text": "my own note"}))
+                .await
+                .unwrap();
+            send(
+                "dhruv@github",
+                serde_json::json!({"to": "joshua", "text": "tests pass", "reply_to": sent.id}),
+            )
+            .await
+            .unwrap()
+        };
+        let (woken, _) = tokio::join!(waiting, replier);
+        let woken: AgentInbox = body(woken.unwrap()).await;
+        let texts: Vec<_> = woken
+            .messages
+            .iter()
+            .map(|m| (&*m.display_name, &*m.text, m.reply_to))
+            .collect();
+        assert_eq!(texts, [("dhruv's agent", "tests pass", Some(sent.id))]);
+        assert_eq!(woken.cursor, woken.messages[0].id);
+
+        // A web message that tags a member goes to their agent too.
+        let tagged = say(&chat, "joshua@github", "@dhruv your machine is ready").await;
+        assert_eq!(tagged.to.unwrap().0, "dhruv@github");
+        assert!(!tagged.from_agent);
+        let quiet: AgentInbox = body(
+            read("dhruv@github", &format!("?after={}&wait=0", tagged.id))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((quiet.messages, quiet.cursor), (vec![], tagged.id));
     }
 
     #[tokio::test]

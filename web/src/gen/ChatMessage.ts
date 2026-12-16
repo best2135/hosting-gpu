@@ -16,4 +16,22 @@ author: UserLogin | null, display_name: string, text: string, created_at_ms: num
 /**
  * The message tagged the bot, so it went to T3 Code too.
  */
-to_bot: boolean, };
+to_bot: boolean, 
+/**
+ * The member whose own agent this message is addressed to. `None` for
+ * the whole chat.
+ */
+to: UserLogin | null, 
+/**
+ * The message this one answers.
+ */
+reply_to: number | null, 
+/**
+ * An agent sent it through the MCP server, on behalf of `author`.
+ */
+from_agent: boolean, 
+/**
+ * When an agent of `to` took the message into its T3 Code inbox. `None`
+ * while it waits for one of their machines.
+ */
+delivered_at_ms: number | null, };

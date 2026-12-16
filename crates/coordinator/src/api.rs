@@ -555,6 +555,8 @@ async fn agent_session(hub: Hub, me: Me, peer_ip: IpAddr, mut socket: WebSocket)
                 Some(AgentMessage::ServiceReports { reports }) => hub.service_reports(conn, reports).await,
                 Some(AgentMessage::ServiceLogs { request_id, result }) =>
                     hub.service_logs_result(conn, request_id, result).await,
+                Some(AgentMessage::InboxDelivered { request_id, result }) =>
+                    hub.inbox_result(conn, request_id, result).await,
                 None => break,
             },
         }

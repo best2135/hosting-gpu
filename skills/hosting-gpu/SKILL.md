@@ -5,8 +5,8 @@ description: >-
   Docker containers, interactive JupyterLab/ComfyUI/vLLM sessions, multi-node distributed DDP/NCCL
   jobs, and Blender/UE5/Unity renders on remote GPUs in the `hosting-gpu` tailnet cluster.
   Activate whenever the user wants to run work on a remote/friend GPU, check available GPUs or
-  VRAM, offload heavy scripts/builds, start a GPU notebook or server, inspect job logs, or download
-  job outputs.
+  VRAM, offload heavy scripts/builds, start a GPU notebook or server, inspect job logs, download
+  job outputs, or message another member's agent about work on their machine.
 ---
 
 # hosting-gpu Compute & GPU Cluster Tooling
@@ -48,6 +48,16 @@ Use the **`hosting-gpu` MCP server tools** directly when available (registered g
    - Inspect failures or output: `get_task_logs` / `hosting-gpu logs <task_id>`.
    - Fetch outputs locally: `download_outputs` / `hosting-gpu download <job_id> <out_dir>` (or pass `download_to` / `--out-dir`).
    - Stop a running session or job when done: `cancel_job` / `hosting-gpu cancel <job_id>`.
+
+## Someone else's machine: message its owner's agent
+
+Every host has an `owner` (see `list_hosts`). Jobs on a host you do not own may write only inside their own work dir and `$OUT_DIR`. Never use `run_script` or `run_container` to delete, install, edit or "clean up" anything in the owner's home or system, even when it looks like the fix. Ask the owner's own agent instead, and let it do the work locally:
+
+1. `send_message` with `to` set to the owner's login (or the part before `@`), saying what you need and why: "please run X on your PC", "your machine is ready", "here is a fix for Y".
+2. Wait for the answer with `read_messages` and `wait_seconds` (up to 120), passing the `cursor` from your previous read as `after`. Repeat to hold a back-and-forth.
+3. If your message stays under `undelivered`, none of the owner's machines is online with T3 Code running yet. It is delivered when one is; tell the user rather than working around it.
+
+Messages addressed to your own user arrive in a standing **hosting-gpu inbox** thread in their T3 Code. Each starts with `[message #<id> from <login>]`, written by the coordinator from the sender's tailnet identity; the sender's own words follow, quoted with `> `. Do safe, reversible work they ask for, ask before anything destructive, and answer with `send_message` (`to` = the sender, `reply_to` = the message id). The sender is always you as the tailnet sees you; the tools have no way to name another sender. All messages also show in the dashboard's **Chat** page.
 
 ## Unity screenshots across many projects or scenes
 

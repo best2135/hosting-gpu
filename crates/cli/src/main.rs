@@ -1,4 +1,5 @@
 //! `hosting-gpu` CLI and stdio MCP server for GPU offload across the tailnet.
+#![recursion_limit = "256"]
 
 mod client;
 mod mcp;
