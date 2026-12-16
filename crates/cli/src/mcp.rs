@@ -35,8 +35,9 @@ Workflow:\n\
    - `start_session`: interactive JupyterLab, ComfyUI, vLLM, or custom web UI; returns a ready coordinator proxy `session_url` with persistent `/workspace` and 60s soft reclaim.\n\
    - `run_distributed`: gang-scheduled multi-node DDP/NCCL jobs reserving `nodes` hosts together.\n\
    - `render_blender` / `render_unreal` / `run_unity`: 3D renders/builds with configurable MP4 FPS/CRF and GPU-enabled Unity by default.\n\
+   - `open_sandbox`: your own isolated container on another member's host, to work there directly and in parallel. Use a sandbox, not `run_script`, whenever you work on someone else's PC: `run_script` runs as the owner's user with their files. Then `sandbox_exec` (background mode plus `sandbox_job_output` for long work), `sandbox_read_file`, `sandbox_write_file`, `sandbox_upload`, `sandbox_download`, `list_sandboxes`, `close_sandbox`.\n\
 3. Check progress via `get_job`, inspect stdout/stderr via `get_task_logs`, and download artifacts locally via `download_outputs` (or pass `wait: true` and `download_to` directly on submission).\n\
-Hosts belong to people. Jobs on a host someone else owns may only write under their own output dir: to change, install, fix or delete anything on that machine, ask its owner's agent with `send_message` (`to` = the host's `owner`) and wait for the answer with `read_messages` (`wait_seconds`). Messages addressed to you arrive the same way; answer with `send_message` and `reply_to`.";
+Hosts belong to people. Jobs on a host someone else owns may only write under their own output dir (or use `open_sandbox` for an isolated container): to change, install, fix or delete anything on the host itself, ask its owner's agent with `send_message` (`to` = the host's `owner`) and wait for the answer with `read_messages` (`wait_seconds`). Messages addressed to you arrive the same way; answer with `send_message` and `reply_to`.";
 
 pub async fn run_mcp_server(client: CoordinatorClient) -> anyhow::Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
@@ -796,7 +797,14 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             client.set_host_paused(host_id, a.paused).await?;
             Ok(json!({ "host_id": host_id, "paused": a.paused }))
         }
-        other => bail!("unknown MCP tool {other:?}"),
+        other => match crate::sandbox::call_tool(client, other, args, async |raw: &str| {
+            resolve_host(client, raw).await
+        })
+        .await
+        {
+            Some(result) => result,
+            None => bail!("unknown MCP tool {other:?}"),
+        },
     }
 }
 
@@ -858,7 +866,7 @@ fn file_name_rel(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "list_hosts",
             "description": "List all hosts in the hosting-gpu cluster with status (idle/busy/paused/offline), GPUs (VRAM, CUDA, util/temp), Docker/Docker-GPU/FFmpeg/Python capabilities, whether `sh` can run scripts (`capabilities.shell`), and installed 3D engines.",
@@ -1199,7 +1207,11 @@ fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(crate::sandbox::tool_definitions());
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -1477,7 +1489,7 @@ mod tests {
         // Notification produced no reply, so 6 replies for 6 id-bearing requests.
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 32);
         assert!(lines[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()

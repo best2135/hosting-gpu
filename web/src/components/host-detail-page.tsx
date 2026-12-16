@@ -7,6 +7,7 @@ import { coordinatorBlock, useDashboard } from "@/app/dashboard-context"
 import { MetricChart } from "@/components/charts/metric-chart"
 import { CoordinatorError } from "@/components/coordinator-error"
 import { AddEngineDialog, EngineList } from "@/components/host-engines"
+import { HostSandboxes } from "@/components/host-sandboxes"
 import { StaleNote } from "@/components/stale-note"
 import { StatusBadge } from "@/components/status-badge"
 import { WorkloadIcon } from "@/components/workload-badge"
@@ -369,6 +370,14 @@ function SpecPanel({ host, latest, isOwner }: { host: Host; latest: Telemetry | 
           <EngineList host={host} canEdit={isOwner} />
         </Panel>
       </Section>
+
+      {isOwner && (
+        <Section title="Sandboxes">
+          <Panel>
+            <HostSandboxes host={host} />
+          </Panel>
+        </Section>
+      )}
     </div>
   )
 }

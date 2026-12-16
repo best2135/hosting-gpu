@@ -212,6 +212,29 @@ host's owner. Restart and Edit both replace the container. Delete removes the co
 on the host. The MCP tools are `run_service`, `list_services`, `get_service_logs`, `start_service`, `stop_service`,
 `restart_service` and `delete_service`.
 
+## Sandboxes
+
+A sandbox lets a member's AI agent work directly on another member's PC without touching that person's files. It is
+a long-lived Docker container on one host, opened with the `open_sandbox` MCP tool or `POST /api/sandboxes`, that the
+agent drives with `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_upload` and
+`sandbox_download`. Several can run on one host at once. Agents working on someone else's machine should use a
+sandbox rather than `run_script`, which runs as the host owner's user.
+
+- **Isolation.** The only mount is the sandbox's own volume at `/workspace`. There is no Docker socket, no
+  privileged mode, every capability is dropped except the few package installs need, `no-new-privileges` is set,
+  and memory, swap, CPUs and process count are limited. The GPU is passed through only when asked for. The default
+  bridge network reaches the internet, but routes in the sandbox's network namespace make the tailnet, private LANs
+  and link-local unreachable, so a sandbox can't call the coordinator as the host's owner.
+- **Who can use one.** Only its creator, as the coordinator identifies them from their tailnet login, and the host's
+  owner can run commands in it or close it. The host's owner sees every sandbox on their hosts on the host's page in
+  the dashboard, can close any of them, and can turn sandboxes off for that host.
+- **Lifetime.** A sandbox lasts until it is closed, which deletes its container and volume, or until nobody uses it
+  for `--sandbox-idle-hours` (24 by default). Pausing the host stops its sandboxes and refuses work in them until it
+  resumes. Opening one is refused with the reason when the host lacks free RAM, VRAM or disk.
+
+[docs/sandboxes.md](docs/sandboxes.md) has the details, the limits, and a tested recipe for running a Windows Unity
+build under GE-Proton in a sandbox.
+
 ## Chat
 
 Open **Chat** in the dashboard or the Android app to talk with everyone on the
@@ -339,13 +362,14 @@ The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `age
 ./scripts/install-agent-tools.sh --coordinator http://100.65.213.80:7420
 ```
 
-This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, `send_message`, `read_messages`, plus the [service tools](#always-on-services)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
+This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, `send_message`, `read_messages`, plus the [service tools](#always-on-services) and [sandbox tools](docs/sandboxes.md)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
 
 ## Documentation
 
 - [docs/phase-2-jobs-design.md](docs/phase-2-jobs-design.md): job and task design for phase 2, from a read of Flamenco
 - [docs/phase-3-api.md](docs/phase-3-api.md): multi-workload compute & engine connectors API
 - [docs/phase-4-api.md](docs/phase-4-api.md): interactive GPU sessions, soft reclaim & distributed gang compute
+- [docs/sandboxes.md](docs/sandboxes.md): sandboxes for agents working on another member's PC
 - [crates/protocol/src/lib.rs](crates/protocol/src/lib.rs): every message between agent, coordinator and dashboard
 
 ### Automatic agent and CLI updates

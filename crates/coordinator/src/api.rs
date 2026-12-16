@@ -21,8 +21,8 @@ use axum::{
 };
 use protocol::{
     AgentMessage, BrowserEvent, CoordinatorInfo, CreateJob, CreateService, Engine, EngineInstall,
-    HostId, InputFile, Job, JobDetail, JobId, MAX_MESSAGE_BYTES, Me, Member, Service, ServiceId,
-    TaskId, TelemetryRollup,
+    HostId, InputFile, Job, JobDetail, JobId, MAX_MESSAGE_BYTES, Me, Member, OpenSandbox, Sandbox,
+    SandboxId, SandboxList, SandboxOp, SandboxReply, Service, ServiceId, TaskId, TelemetryRollup,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
@@ -30,10 +30,11 @@ use tracing::{error, info, warn};
 
 use crate::{
     files::{Files, file_response, get_blob, missing_blobs, put_blob},
-    hub::{AgentRequestError, CancelResult, Hub, now_ms},
+    hub::{AgentRequestError, CancelResult, Hub, SandboxCallError, now_ms},
     jobs::{JOB_HISTORY_MS, RenderJob, TaskUpdate},
     registry::{AGENT_QUEUE, EngineChange, Hello, HelloError, HostRequestError},
     rollup::{MINUTE_MS, minute_of},
+    sandboxes::SandboxError,
     services::{ServiceAction, ServiceChange, ServiceError},
 };
 
@@ -60,6 +61,7 @@ pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files, tailnet: Coordina
         .route("/hosts", get(hosts))
         .route("/hosts/{id}/history", get(history))
         .route("/hosts/{id}/pause", post(pause))
+        .route("/hosts/{id}/sandboxes", put(set_sandboxes_enabled))
         .route(
             "/hosts/{id}/engines",
             post(add_engine).delete(remove_engine),
@@ -79,6 +81,9 @@ pub fn routes(hub: Hub, origins: AllowedOrigins, files: Files, tailnet: Coordina
         )
         .route("/services/{id}/logs", get(service_logs))
         .route("/services/{id}/{action}", post(service_action))
+        .route("/sandboxes", get(sandboxes).post(open_sandbox))
+        .route("/sandboxes/{id}", axum::routing::delete(close_sandbox))
+        .route("/sandboxes/{id}/op", post(sandbox_op))
         .route("/agent", get(agent_socket))
         .route("/events", get(browser_socket))
         .with_state(ApiState {
@@ -459,6 +464,109 @@ async fn service_logs(
     }
 }
 
+fn sandbox_error(error: SandboxCallError) -> Response {
+    match error {
+        SandboxCallError::Rejected(SandboxError::NotFound) => {
+            (StatusCode::NOT_FOUND, "No such sandbox or host.").into_response()
+        }
+        SandboxCallError::Rejected(SandboxError::Forbidden) => (
+            StatusCode::FORBIDDEN,
+            "Only the sandbox's creator or its host's owner can use or close it.",
+        )
+            .into_response(),
+        SandboxCallError::Rejected(SandboxError::Invalid(reason)) => {
+            (StatusCode::BAD_REQUEST, reason).into_response()
+        }
+        SandboxCallError::Rejected(SandboxError::Unavailable(reason)) => {
+            (StatusCode::CONFLICT, reason).into_response()
+        }
+        SandboxCallError::Rejected(SandboxError::Internal(error)) => internal(error),
+        SandboxCallError::Agent(AgentRequestError::Refused(reason)) => {
+            (StatusCode::BAD_GATEWAY, reason).into_response()
+        }
+        SandboxCallError::Agent(AgentRequestError::WentOffline) => {
+            (StatusCode::CONFLICT, "The host went offline.").into_response()
+        }
+        SandboxCallError::Agent(AgentRequestError::NoAnswer) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "The host's agent didn't answer in time. Its agent may predate sandboxes, or the work outlived its timeout.",
+        )
+            .into_response(),
+        SandboxCallError::Agent(AgentRequestError::Host(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+async fn sandboxes(State(hub): State<Hub>, Extension(me): Extension<Me>) -> Json<SandboxList> {
+    Json(hub.sandboxes(me.login).await)
+}
+
+/// The creator is the authenticated caller; nothing in the body can name another.
+async fn open_sandbox(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Json(request): Json<OpenSandbox>,
+) -> Result<(StatusCode, Json<Sandbox>), Response> {
+    let sandbox = hub
+        .open_sandbox(me.login, request)
+        .await
+        .map_err(sandbox_error)?;
+    Ok((StatusCode::CREATED, Json(sandbox)))
+}
+
+async fn sandbox_op(
+    State(hub): State<Hub>,
+    State(files): State<Files>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<SandboxId>,
+    Json(op): Json<SandboxOp>,
+) -> Result<Json<SandboxReply>, Response> {
+    if let SandboxOp::Upload { blob, .. } = &op
+        && !files
+            .has_blob(blob)
+            .await
+            .map_err(IntoResponse::into_response)?
+    {
+        return Err((StatusCode::BAD_REQUEST, "upload the blob first").into_response());
+    }
+    hub.sandbox_op(me.login, id, op)
+        .await
+        .map(Json)
+        .map_err(sandbox_error)
+}
+
+async fn close_sandbox(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(id): Path<SandboxId>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let removed = hub
+        .close_sandbox(Some(me.login), id)
+        .await
+        .map_err(sandbox_error)?;
+    Ok(Json(
+        serde_json::json!({ "closed": true, "removed_now": removed }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SandboxesEnabledBody {
+    enabled: bool,
+}
+
+async fn set_sandboxes_enabled(
+    State(hub): State<Hub>,
+    Extension(me): Extension<Me>,
+    Path(host): Path<HostId>,
+    Json(body): Json<SandboxesEnabledBody>,
+) -> Result<StatusCode, Response> {
+    hub.set_sandboxes_enabled(me.login, host, body.enabled)
+        .await
+        .map_err(|e| sandbox_error(SandboxCallError::Rejected(e)))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Agents are not browsers, so any `Origin` means a page is trying to pose as one.
 async fn agent_socket(
     State(hub): State<Hub>,
@@ -555,6 +663,8 @@ async fn agent_session(hub: Hub, me: Me, peer_ip: IpAddr, mut socket: WebSocket)
                 Some(AgentMessage::ServiceReports { reports }) => hub.service_reports(conn, reports).await,
                 Some(AgentMessage::ServiceLogs { request_id, result }) =>
                     hub.service_logs_result(conn, request_id, result).await,
+                Some(AgentMessage::SandboxResult { request_id, result }) =>
+                    hub.sandbox_result(conn, request_id, result).await,
                 Some(AgentMessage::InboxDelivered { request_id, result }) =>
                     hub.inbox_result(conn, request_id, result).await,
                 None => break,

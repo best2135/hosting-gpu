@@ -198,7 +198,11 @@ impl CoordinatorClient {
         }
     }
 
-    async fn ensure_ok(&self, resp: reqwest::Response, ctx: &str) -> anyhow::Result<reqwest::Response> {
+    pub(crate) async fn ensure_ok(
+        &self,
+        resp: reqwest::Response,
+        ctx: &str,
+    ) -> anyhow::Result<reqwest::Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);

@@ -1,0 +1,24 @@
+#!/bin/sh
+# run-windows-game GAME.exe [ARGS...]
+# Runs a Windows game under GE-Proton on an Xvfb display. The Wine prefix
+# lives on the sandbox volume, so the first run (about a minute) sets it up
+# and later runs reuse it. SCREEN sets the virtual display, default 1920x1080x24.
+set -eu
+[ $# -ge 1 ] || { echo "usage: run-windows-game GAME.exe [ARGS...]" >&2; exit 2; }
+
+export DISPLAY="${DISPLAY:-:99}"
+display_number="${DISPLAY#:}"
+if [ ! -S "/tmp/.X11-unix/X${display_number}" ]; then
+    Xvfb "$DISPLAY" -screen 0 "${SCREEN:-1920x1080x24}" -nolisten tcp >/tmp/xvfb.log 2>&1 &
+    for _ in $(seq 1 50); do
+        [ -S "/tmp/.X11-unix/X${display_number}" ] && break
+        sleep 0.1
+    done
+fi
+
+export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-/workspace/.proton}"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-/opt/steam-stub}"
+export SteamAppId="${SteamAppId:-0}" SteamGameId="${SteamGameId:-0}"
+export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"
+mkdir -p "$STEAM_COMPAT_DATA_PATH"
+exec python3 /opt/proton/proton run "$@"

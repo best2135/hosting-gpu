@@ -9,8 +9,9 @@ use std::{
 use protocol::{
     AgentBuild, AgentUpdate, BrowserEvent, ChatMessage, CoordinatorMessage, Engine, EngineInstall,
     GpuSpec, Host, HostId, HostSpec, HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus,
-    OutputFile, Service, ServiceId, ServiceReport, SessionRuntime, TaskAssignment, TaskId,
-    TaskOutcome, TaskPayload, TaskStatus, Telemetry, UnixMs, UserLogin,
+    OpenSandbox, OutputFile, SandboxId, SandboxList, SandboxOp, SandboxReply, Service, ServiceId,
+    ServiceReport, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus,
+    Telemetry, UnixMs, UserLogin,
 };
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
@@ -25,6 +26,7 @@ use crate::{
         progress, requeue, single_attempt, whole_host,
     },
     rollup::MinuteFold,
+    sandboxes::{HostNow, SandboxError, SandboxRecord},
     services::ServiceRecord,
 };
 
@@ -306,6 +308,9 @@ pub type EngineAnswer = oneshot::Sender<EngineResult>;
 /// The agent's answer to a service log read: the lines, or why it could not.
 pub type LogsResult = Result<Vec<String>, String>;
 pub type LogsAnswer = oneshot::Sender<LogsResult>;
+/// The agent's answer to a sandbox op, or why it failed.
+pub type SandboxResult = Result<SandboxReply, String>;
+pub type SandboxAnswer = oneshot::Sender<SandboxResult>;
 /// The agent's answer to an inbox delivery: delivered, or why not.
 pub type InboxResult = Result<(), String>;
 pub type InboxAnswer = oneshot::Sender<InboxResult>;
@@ -322,6 +327,13 @@ pub struct Registry {
     service_reports: HashMap<ServiceId, ServiceReport>,
     /// The agent builds served, one per target triple.
     agent_builds: Vec<AgentBuild>,
+    sandboxes: BTreeMap<SandboxId, SandboxRecord>,
+    /// Hosts whose owner turned sandboxes off.
+    sandboxes_off: BTreeSet<HostId>,
+    /// Hosts that missed the removal of a closed sandbox while offline.
+    sandbox_cleanup: BTreeSet<HostId>,
+    /// Sandbox ops sent to an agent connection and not yet answered.
+    sandbox_requests: HashMap<Uuid, (ConnId, SandboxAnswer)>,
 }
 
 impl Registry {
@@ -432,6 +444,17 @@ impl Registry {
         // services hears an empty set once its agent reports a container.
         if self.services.values().any(|r| r.host == host.id) {
             self.push_services(host.id);
+        }
+        // Sandboxes closed while the host was away are removed now.
+        let ids = self.sandbox_ids(host.id);
+        if (!ids.is_empty() || self.sandbox_cleanup.contains(&host.id))
+            && let Presence::Online(online) = entry_presence(&self.hosts, host.id)
+            && online
+                .agent
+                .try_send(CoordinatorMessage::SetSandboxes { ids })
+                .is_ok()
+        {
+            self.sandbox_cleanup.remove(&host.id);
         }
         BrowserEvent::HostUpserted { host }
     }
@@ -570,6 +593,8 @@ impl Registry {
                 online.log_requests.retain(|_, answer| !answer.is_closed());
             }
         }
+        self.sandbox_requests
+            .retain(|_, (_, answer)| !answer.is_closed());
         // Cancels that found an agent's queue full go out as soon as it drains.
         self.flush_cancels();
         effects.events.extend(
@@ -680,6 +705,9 @@ impl Registry {
             return;
         };
         self.conns.remove(&online.conn);
+        // Dropping an answer tells its caller the host went offline.
+        self.sandbox_requests
+            .retain(|_, (conn, _)| *conn != online.conn);
         let host = entry.host(id, false);
         effects
             .events
@@ -1469,6 +1497,225 @@ impl Registry {
                 service: self.service_view(r),
             })
             .collect()
+    }
+}
+
+fn entry_presence(hosts: &BTreeMap<HostId, Entry>, id: HostId) -> &Presence {
+    hosts.get(&id).map_or(&Presence::Offline, |e| &e.presence)
+}
+
+/// Sandboxes. The coordinator keeps who opened each and forwards work to the
+/// agent of its host, which runs the container.
+impl Registry {
+    pub fn load_sandboxes(&mut self, records: Vec<SandboxRecord>, off: Vec<HostId>) {
+        self.sandboxes = records.into_iter().map(|r| (r.id, r)).collect();
+        self.sandboxes_off = off.into_iter().collect();
+    }
+
+    fn sandbox_ids(&self, host: HostId) -> Vec<SandboxId> {
+        self.sandboxes
+            .values()
+            .filter(|r| r.host == host)
+            .map(|r| r.id)
+            .collect()
+    }
+
+    fn host_owner(&self, host: HostId) -> Option<&UserLogin> {
+        self.hosts.get(&host).map(|e| &e.owner)
+    }
+
+    /// The caller's sandboxes, and every sandbox on a host they own.
+    pub fn sandbox_list(&self, caller: &UserLogin, idle: std::time::Duration) -> SandboxList {
+        SandboxList {
+            sandboxes: self
+                .sandboxes
+                .values()
+                .filter(|r| r.may_use(caller, self.host_owner(r.host)))
+                .map(|r| r.view(idle))
+                .collect(),
+            disabled_hosts: self.sandboxes_off.iter().copied().collect(),
+        }
+    }
+
+    /// Checks that the host can take a new sandbox and builds its record.
+    /// Nothing changes until `insert_sandbox`.
+    pub fn new_sandbox(
+        &self,
+        request: OpenSandbox,
+        caller: UserLogin,
+        now: UnixMs,
+    ) -> Result<SandboxRecord, SandboxError> {
+        let host = request.host;
+        let entry = self
+            .hosts
+            .get(&host)
+            .ok_or_else(|| SandboxError::Invalid("unknown host; call list_hosts".into()))?;
+        self.check_ready(host)?;
+        let committed_memory = self
+            .sandboxes
+            .values()
+            .filter(|r| r.host == host)
+            .map(|r| r.spec.memory_bytes)
+            .sum();
+        SandboxRecord::open(
+            request,
+            caller,
+            HostNow {
+                spec: &entry.spec,
+                latest: entry.recent.back(),
+                committed_memory,
+            },
+            now,
+        )
+    }
+
+    /// Takes a stored record and asks its host's agent to create the container.
+    pub fn insert_sandbox(
+        &mut self,
+        record: SandboxRecord,
+    ) -> Result<oneshot::Receiver<SandboxResult>, SandboxError> {
+        let (id, host) = (record.id, record.host);
+        let op = SandboxOp::Create {
+            spec: record.spec.clone(),
+        };
+        let answer = self.send_sandbox(host, id, op)?;
+        self.sandboxes.insert(id, record);
+        Ok(answer)
+    }
+
+    /// Sends work to a sandbox the caller may use, and marks it used.
+    pub fn sandbox_op(
+        &mut self,
+        caller: &UserLogin,
+        id: SandboxId,
+        op: SandboxOp,
+        now: UnixMs,
+    ) -> Result<(oneshot::Receiver<SandboxResult>, SandboxRecord), SandboxError> {
+        let record = self.usable_sandbox(caller, id)?;
+        self.check_ready(record.host)?;
+        let host = record.host;
+        let answer = self.send_sandbox(host, id, op)?;
+        let record = self.sandboxes.get_mut(&id).expect("checked above");
+        record.last_used_at = now;
+        Ok((answer, record.clone()))
+    }
+
+    /// Forgets the sandbox and asks its agent to remove the container and
+    /// volume. `None` while the host is offline: its agent removes them when
+    /// it returns. `caller` is `None` when the coordinator reclaims it.
+    pub fn close_sandbox(
+        &mut self,
+        caller: Option<&UserLogin>,
+        id: SandboxId,
+    ) -> Result<Option<oneshot::Receiver<SandboxResult>>, SandboxError> {
+        let host = match caller {
+            Some(caller) => self.usable_sandbox(caller, id)?.host,
+            None => self.sandboxes.get(&id).ok_or(SandboxError::NotFound)?.host,
+        };
+        self.sandboxes.remove(&id);
+        let answer = self.send_sandbox(host, id, SandboxOp::Remove).ok();
+        if answer.is_none() {
+            self.sandbox_cleanup.insert(host);
+        }
+        Ok(answer)
+    }
+
+    pub fn idle_sandboxes(&self, now: UnixMs, idle: std::time::Duration) -> Vec<SandboxId> {
+        self.sandboxes
+            .values()
+            .filter(|r| r.idle_since(now, idle))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// Only the host's owner turns its sandboxes on or off.
+    pub fn set_sandboxes_enabled(
+        &mut self,
+        caller: &UserLogin,
+        host: HostId,
+        enabled: bool,
+    ) -> Result<(), SandboxError> {
+        match self.host_owner(host) {
+            None => return Err(SandboxError::NotFound),
+            Some(owner) if owner != caller => return Err(SandboxError::Forbidden),
+            Some(_) => {}
+        }
+        if enabled {
+            self.sandboxes_off.remove(&host);
+        } else {
+            self.sandboxes_off.insert(host);
+        }
+        Ok(())
+    }
+
+    pub fn sandbox_result(&mut self, conn: ConnId, request_id: Uuid, result: SandboxResult) {
+        if self
+            .sandbox_requests
+            .get(&request_id)
+            .is_some_and(|(sent_to, _)| *sent_to == conn)
+            && let Some((_, answer)) = self.sandbox_requests.remove(&request_id)
+        {
+            let _ = answer.send(result);
+        }
+    }
+
+    fn usable_sandbox(
+        &self,
+        caller: &UserLogin,
+        id: SandboxId,
+    ) -> Result<&SandboxRecord, SandboxError> {
+        let record = self.sandboxes.get(&id).ok_or(SandboxError::NotFound)?;
+        if record.may_use(caller, self.host_owner(record.host)) {
+            Ok(record)
+        } else {
+            Err(SandboxError::Forbidden)
+        }
+    }
+
+    /// Online, not paused, and its owner allows sandboxes.
+    fn check_ready(&self, host: HostId) -> Result<(), SandboxError> {
+        let unavailable = |reason: &str| Err(SandboxError::Unavailable(reason.into()));
+        if self.sandboxes_off.contains(&host) {
+            return unavailable("the host's owner turned sandboxes off on it");
+        }
+        match entry_presence(&self.hosts, host) {
+            Presence::Offline => unavailable("the host is offline"),
+            Presence::Online(Online { paused: true, .. }) => {
+                unavailable("the host's owner paused it; try again after they resume")
+            }
+            Presence::Online(_) => Ok(()),
+        }
+    }
+
+    fn send_sandbox(
+        &mut self,
+        host: HostId,
+        sandbox_id: SandboxId,
+        op: SandboxOp,
+    ) -> Result<oneshot::Receiver<SandboxResult>, SandboxError> {
+        let offline = || SandboxError::Unavailable("the host is offline".into());
+        let Some(Presence::Online(online)) = self.hosts.get_mut(&host).map(|e| &mut e.presence)
+        else {
+            return Err(offline());
+        };
+        let request_id = Uuid::new_v4();
+        match online.agent.try_send(CoordinatorMessage::SandboxRequest {
+            request_id,
+            sandbox_id,
+            op,
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                return Err(SandboxError::Unavailable(
+                    "the host's agent isn't responding; try again in a few seconds".into(),
+                ));
+            }
+            Err(TrySendError::Closed(_)) => return Err(offline()),
+        }
+        let conn = online.conn;
+        let (answer, receiver) = oneshot::channel();
+        self.sandbox_requests.insert(request_id, (conn, answer));
+        Ok(receiver)
     }
 }
 

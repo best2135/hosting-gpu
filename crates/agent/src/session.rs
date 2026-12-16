@@ -27,6 +27,7 @@ use crate::{
     hardware::{Hardware, Probe, detect_capabilities},
     inbox::Inbox,
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
+    sandboxes,
     services::Services,
     state::StateDir,
     update::Updater,
@@ -355,6 +356,8 @@ async fn session_loop(
     // Checking an added engine can take seconds, so it runs off this loop.
     let mut engine_checks = FuturesUnordered::new();
     let mut log_reads = FuturesUnordered::new();
+    let mut sandbox_work = FuturesUnordered::new();
+    let host_id = state.host_id()?;
     // A delivery runs as its own task, so one cut short by a reconnect still
     // records what it handed over and is not sent twice.
     let mut inbox_deliveries = FuturesUnordered::new();
@@ -396,6 +399,9 @@ async fn session_loop(
                 .context("coordinator stopped reading")??;
                 if *reported_paused != was_paused {
                     services.nudge();
+                    if *reported_paused {
+                        tokio::spawn(sandboxes::stop_all(host_id));
+                    }
                 }
                 // Sessions are tasks too, so this waits for them to end.
                 if let Some(sha256) = updater.ready(active.by_id.is_empty()) {
@@ -414,6 +420,7 @@ async fn session_loop(
                         state.set_paused(paused)?;
                         if paused {
                             cancel_all(active, CancelReason::PauseReclaim);
+                            tokio::spawn(sandboxes::stop_all(host_id));
                         }
                         services.nudge();
                         timeout(SILENCE_TIMEOUT, sync_paused(socket, state, reported_paused))
@@ -458,6 +465,21 @@ async fn session_loop(
                             (request_id, services.logs(service_id, tail).await)
                         });
                     }
+                    Some(CoordinatorMessage::SetSandboxes { ids }) => {
+                        tokio::spawn(async move {
+                            if let Err(e) = sandboxes::keep_only(host_id, &ids).await {
+                                warn!("removing closed sandboxes: {e:#}");
+                            }
+                        });
+                    }
+                    Some(CoordinatorMessage::SandboxRequest { request_id, sandbox_id, op }) => {
+                        let blobs = blobs.clone();
+                        let paused = state.is_paused();
+                        sandbox_work.push(async move {
+                            let result = sandboxes::handle(host_id, &blobs, paused, sandbox_id, op).await;
+                            (request_id, result)
+                        });
+                    }
                     Some(CoordinatorMessage::UpdateAvailable { build }) => updater.offer(&build),
                     Some(CoordinatorMessage::DeliverInbox { request_id, messages }) => {
                         info!(count = messages.len(), "delivering messages to the T3 Code inbox");
@@ -479,6 +501,9 @@ async fn session_loop(
             }
             Some((request_id, result)) = log_reads.next() => {
                 send_with_timeout(socket, &AgentMessage::ServiceLogs { request_id, result }).await?;
+            }
+            Some((request_id, result)) = sandbox_work.next() => {
+                send_with_timeout(socket, &AgentMessage::SandboxResult { request_id, result }).await?;
             }
             Ok(()) = reports.changed() => {
                 let current = reports.borrow_and_update().clone();

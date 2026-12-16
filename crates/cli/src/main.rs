@@ -3,6 +3,7 @@
 
 mod client;
 mod mcp;
+mod sandbox;
 mod update;
 
 use std::{path::PathBuf, str::FromStr, time::Duration};

@@ -2,6 +2,8 @@
 import type { AgentBuild } from "./AgentBuild";
 import type { ChatMessage } from "./ChatMessage";
 import type { Engine } from "./Engine";
+import type { SandboxId } from "./SandboxId";
+import type { SandboxOp } from "./SandboxOp";
 import type { ServiceAssignment } from "./ServiceAssignment";
 import type { ServiceId } from "./ServiceId";
 import type { TaskAssignment } from "./TaskAssignment";
@@ -11,4 +13,4 @@ import type { UserLogin } from "./UserLogin";
 /**
  * Coordinator to agent.
  */
-export type CoordinatorMessage = { "type": "welcome", owner: UserLogin, } | { "type": "set_paused", paused: boolean, } | { "type": "assign_task", assignment: TaskAssignment, } | { "type": "cancel_task", task_id: TaskId, attempt: number, } | { "type": "add_engine", request_id: string, engine: Engine, path: string, version?: string, } | { "type": "remove_engine", request_id: string, path: string, } | { "type": "set_services", services: Array<ServiceAssignment>, } | { "type": "service_logs", request_id: string, service_id: ServiceId, tail: number, } | { "type": "update_available", build: AgentBuild, } | { "type": "deliver_inbox", request_id: string, messages: Array<ChatMessage>, };
+export type CoordinatorMessage = { "type": "welcome", owner: UserLogin, } | { "type": "set_paused", paused: boolean, } | { "type": "assign_task", assignment: TaskAssignment, } | { "type": "cancel_task", task_id: TaskId, attempt: number, } | { "type": "add_engine", request_id: string, engine: Engine, path: string, version?: string, } | { "type": "remove_engine", request_id: string, path: string, } | { "type": "set_services", services: Array<ServiceAssignment>, } | { "type": "service_logs", request_id: string, service_id: ServiceId, tail: number, } | { "type": "update_available", build: AgentBuild, } | { "type": "set_sandboxes", ids: Array<SandboxId>, } | { "type": "sandbox_request", request_id: string, sandbox_id: SandboxId, op: SandboxOp, } | { "type": "deliver_inbox", request_id: string, messages: Array<ChatMessage>, };
