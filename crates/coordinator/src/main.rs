@@ -4,6 +4,7 @@ mod chat;
 mod files;
 mod hub;
 mod identity;
+mod inbox;
 mod jobs;
 mod registry;
 mod rollup;
@@ -114,13 +115,16 @@ async fn run() -> anyhow::Result<()> {
     let store = Store::open(&args.db).await?;
     let files = files::Files::new(args.data_dir);
     let identity = Identity::new(args.dev_user.map(UserLogin), store.clone());
+    let deliveries = std::sync::Arc::new(tokio::sync::Notify::new());
     let chat = chat::Chat::routes(
         store.clone(),
         args.t3_bin,
         args.improve_project,
         args.improve_provider.zip(args.improve_model),
+        deliveries.clone(),
     );
-    let hub = Hub::start(store, files.clone()).await?;
+    let hub = Hub::start(store.clone(), files.clone()).await?;
+    inbox::spawn(store, hub.clone(), deliveries, inbox::PACE);
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await

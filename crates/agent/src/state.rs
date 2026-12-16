@@ -67,6 +67,17 @@ impl StateDir {
         self.0.join("workspaces").join(sanitize_owner(owner))
     }
 
+    /// The T3 Code project folder of the owner's inbox thread.
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.0.join("inbox")
+    }
+
+    /// The inbox thread's id and how far it got, kept outside the project
+    /// folder so the inbox agent does not trip over it.
+    pub fn inbox_file(&self) -> PathBuf {
+        self.0.join("inbox.json")
+    }
+
     fn paused_path(&self) -> PathBuf {
         self.0.join("paused")
     }

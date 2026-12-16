@@ -12,6 +12,7 @@ use sqlx::{
     QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
+use tokio::sync::watch;
 
 use crate::{
     chat::BOT_NAME,
@@ -25,6 +26,27 @@ use crate::{
 const CHAT_PAGE: i64 = 200;
 /// The most earlier messages forwarded with one that tags the bot.
 const CHAT_CONTEXT: i64 = 10;
+/// The most messages an agent's first read returns, and the most undelivered
+/// messages one delivery pass hands out.
+const INBOX_PAGE: i64 = 50;
+
+/// What a new chat message says and where it goes. Who sent it is separate,
+/// so nothing in here can claim another sender.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Draft<'a> {
+    pub text: &'a str,
+    pub to_bot: bool,
+    pub to: Option<&'a UserLogin>,
+    pub reply_to: Option<i64>,
+    pub from_agent: bool,
+}
+
+/// One read of an agent's messages: the new ones, and the cursor to pass next.
+#[derive(Debug, PartialEq)]
+pub struct InboxPage {
+    pub messages: Vec<ChatMessage>,
+    pub cursor: i64,
+}
 
 /// How far the chat has copied the bot's replies from its T3 thread: the run of
 /// the last copied reply, and how many of that run's replies were copied.
@@ -42,12 +64,18 @@ fn chat_message(row: &sqlx::sqlite::SqliteRow) -> ChatMessage {
         text: row.get("text"),
         created_at_ms: row.get("created_at_ms"),
         to_bot: row.get("to_bot"),
+        to: row.get::<Option<String>, _>("recipient").map(UserLogin),
+        reply_to: row.get("reply_to"),
+        from_agent: row.get("from_agent"),
+        delivered_at_ms: row.get("delivered_at_ms"),
     }
 }
 
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// The newest chat message id, so readers can wait for the next one.
+    newest_chat: std::sync::Arc<watch::Sender<i64>>,
 }
 
 impl Store {
@@ -59,7 +87,18 @@ impl Store {
             .await
             .with_context(|| format!("opening {path}"))?;
         sqlx::migrate!().run(&pool).await?;
-        Ok(Store { pool })
+        let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM chat_messages")
+            .fetch_one(&pool)
+            .await?;
+        Ok(Store {
+            pool,
+            newest_chat: std::sync::Arc::new(watch::channel(newest).0),
+        })
+    }
+
+    /// Changes whenever a chat message is added.
+    pub fn chat_changes(&self) -> watch::Receiver<i64> {
+        self.newest_chat.subscribe()
     }
 
     pub async fn chat_thread(&self) -> sqlx::Result<Option<(String, ReplyCursor)>> {
@@ -97,42 +136,144 @@ impl Store {
     pub async fn insert_chat_message(
         &self,
         author: Option<&Me>,
-        text: &str,
-        to_bot: bool,
+        draft: Draft<'_>,
         at: UnixMs,
     ) -> sqlx::Result<ChatMessage> {
         let mut conn = self.pool.acquire().await?;
-        Self::append_chat_message(&mut conn, author, text, to_bot, at).await
+        let message = Self::append_chat_message(&mut conn, author, draft, at).await?;
+        self.newest_chat.send_replace(message.id);
+        Ok(message)
     }
 
     async fn append_chat_message(
         conn: &mut SqliteConnection,
         author: Option<&Me>,
-        text: &str,
-        to_bot: bool,
+        draft: Draft<'_>,
         at: UnixMs,
     ) -> sqlx::Result<ChatMessage> {
-        let display_name = author.map_or(BOT_NAME, |me| &me.display_name);
+        let display_name = match author {
+            None => BOT_NAME.to_owned(),
+            Some(me) if draft.from_agent => format!("{}'s agent", me.display_name),
+            Some(me) => me.display_name.clone(),
+        };
         let id = sqlx::query(
-            "INSERT INTO chat_messages (author, display_name, text, created_at_ms, to_bot)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO chat_messages
+                 (author, display_name, text, created_at_ms, to_bot, recipient, reply_to, from_agent)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(author.map(|me| &me.login.0))
-        .bind(display_name)
-        .bind(text)
+        .bind(&display_name)
+        .bind(draft.text)
         .bind(at)
-        .bind(to_bot)
+        .bind(draft.to_bot)
+        .bind(draft.to.map(|login| &login.0))
+        .bind(draft.reply_to)
+        .bind(draft.from_agent)
         .execute(conn)
         .await?
         .last_insert_rowid();
         Ok(ChatMessage {
             id,
             author: author.map(|me| me.login.clone()),
-            display_name: display_name.to_owned(),
-            text: text.to_owned(),
+            display_name,
+            text: draft.text.to_owned(),
             created_at_ms: at,
-            to_bot,
+            to_bot: draft.to_bot,
+            to: draft.to.cloned(),
+            reply_to: draft.reply_to,
+            from_agent: draft.from_agent,
+            delivered_at_ms: None,
         })
+    }
+
+    pub async fn chat_message_exists(&self, id: i64) -> sqlx::Result<bool> {
+        Ok(sqlx::query("SELECT 1 FROM chat_messages WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    /// Messages for `login`'s agent after `after`, oldest first: those
+    /// addressed to them and those to the whole chat, leaving out their own
+    /// agent's. Without `after`, the latest [`INBOX_PAGE`] of them.
+    pub async fn inbox(&self, login: &UserLogin, after: Option<i64>) -> sqlx::Result<InboxPage> {
+        let mut tx = self.pool.begin().await?;
+        let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM chat_messages")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut rows = sqlx::query(
+            "SELECT * FROM chat_messages
+             WHERE id > ?1 AND id <= ?2
+               AND (recipient IS NULL OR recipient = ?3)
+               AND NOT (author IS ?3 AND from_agent)
+             ORDER BY id DESC LIMIT ?4",
+        )
+        .bind(after.unwrap_or(0))
+        .bind(newest)
+        .bind(&login.0)
+        .bind(if after.is_some() {
+            CHAT_PAGE
+        } else {
+            INBOX_PAGE
+        })
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.reverse();
+        let messages: Vec<ChatMessage> = rows.iter().map(chat_message).collect();
+        // A full page may stop short of the newest message, so the next read starts after it.
+        let cursor = match messages.last() {
+            Some(last) if after.is_some() && messages.len() == CHAT_PAGE as usize => last.id,
+            _ => newest,
+        };
+        Ok(InboxPage { messages, cursor })
+    }
+
+    /// `login`'s messages to members whose agents have not taken them yet.
+    pub async fn undelivered_from(&self, login: &UserLogin) -> sqlx::Result<Vec<ChatMessage>> {
+        let rows = sqlx::query(
+            "SELECT * FROM chat_messages
+             WHERE author = ? AND recipient IS NOT NULL AND delivered_at_ms IS NULL
+             ORDER BY id LIMIT ?",
+        )
+        .bind(&login.0)
+        .bind(INBOX_PAGE)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(chat_message).collect())
+    }
+
+    /// The oldest undelivered addressed messages, for every recipient.
+    pub async fn undelivered(&self) -> sqlx::Result<Vec<ChatMessage>> {
+        let rows = sqlx::query(
+            "SELECT * FROM chat_messages
+             WHERE recipient IS NOT NULL AND delivered_at_ms IS NULL
+             ORDER BY id LIMIT ?",
+        )
+        .bind(INBOX_PAGE)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(chat_message).collect())
+    }
+
+    /// Marks `recipient`'s messages up to `through` delivered.
+    pub async fn mark_delivered(
+        &self,
+        recipient: &UserLogin,
+        through: i64,
+        at: UnixMs,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE chat_messages SET delivered_at_ms = ?
+             WHERE recipient = ? AND id <= ? AND delivered_at_ms IS NULL",
+        )
+        .bind(at)
+        .bind(&recipient.0)
+        .bind(through)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Up to [`CHAT_PAGE`] messages, oldest first: the first ones after `after`,
@@ -278,10 +419,22 @@ impl Store {
         if moved == 0 {
             return Ok(false);
         }
+        let mut newest = None;
         for reply in replies {
-            Self::append_chat_message(&mut tx, None, reply, false, at).await?;
+            let draft = Draft {
+                text: reply,
+                ..Draft::default()
+            };
+            newest = Some(
+                Self::append_chat_message(&mut tx, None, draft, at)
+                    .await?
+                    .id,
+            );
         }
         tx.commit().await?;
+        if let Some(id) = newest {
+            self.newest_chat.send_replace(id);
+        }
         Ok(true)
     }
 

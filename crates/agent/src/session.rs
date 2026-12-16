@@ -25,6 +25,7 @@ use crate::{
     blobs::BlobStore,
     engines::{self, EngineSet},
     hardware::{Hardware, Probe, detect_capabilities},
+    inbox::Inbox,
     runner::{self, CancelReason, RunnerEnv, TaskEvent},
     services::Services,
     state::StateDir,
@@ -123,6 +124,7 @@ pub async fn run(
     let blobs = BlobStore::new(&url, cache_dir)?;
     // Services run whether or not the coordinator is reachable.
     let services = Services::start(host_id, state.clone(), blobs.clone());
+    let inbox = Inbox::new(state.clone());
     let mut hardware = Hardware::new()?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     spawn_signal_watcher(shutdown_tx);
@@ -170,6 +172,7 @@ pub async fn run(
             &state,
             &blobs,
             &services,
+            &inbox,
             probes.as_mut().expect("host probes initialized"),
             &mut hardware,
             &mut updater,
@@ -272,6 +275,7 @@ async fn connect(
     state: &StateDir,
     blobs: &BlobStore,
     services: &Services,
+    inbox: &Inbox,
     probes: &mut HostProbes,
     hardware: &mut Hardware,
     updater: &mut Updater,
@@ -318,6 +322,7 @@ async fn connect(
         state,
         blobs,
         services,
+        inbox,
         runner_env,
         &mut probes.engines,
         hardware,
@@ -337,6 +342,7 @@ async fn session_loop(
     state: &StateDir,
     blobs: &BlobStore,
     services: &Services,
+    inbox: &Inbox,
     mut runner_env: RunnerEnv,
     engine_set: &mut EngineSet,
     hardware: &mut Hardware,
@@ -349,6 +355,9 @@ async fn session_loop(
     // Checking an added engine can take seconds, so it runs off this loop.
     let mut engine_checks = FuturesUnordered::new();
     let mut log_reads = FuturesUnordered::new();
+    // A delivery runs as its own task, so one cut short by a reconnect still
+    // records what it handed over and is not sent twice.
+    let mut inbox_deliveries = FuturesUnordered::new();
     // The coordinator learns what already runs here, so it never recreates it.
     let mut reports = services.reports();
     reports.mark_changed();
@@ -450,9 +459,23 @@ async fn session_loop(
                         });
                     }
                     Some(CoordinatorMessage::UpdateAvailable { build }) => updater.offer(&build),
+                    Some(CoordinatorMessage::DeliverInbox { request_id, messages }) => {
+                        info!(count = messages.len(), "delivering messages to the T3 Code inbox");
+                        let inbox = inbox.clone();
+                        let delivery = tokio::spawn(async move { inbox.deliver(messages).await });
+                        inbox_deliveries.push(async move { (request_id, delivery.await) });
+                    }
                     Some(CoordinatorMessage::Welcome { .. }) => warn!("ignoring a second welcome"),
                     None => {}
                 }
+            }
+            Some((request_id, delivered)) = inbox_deliveries.next() => {
+                let result = delivered
+                    .unwrap_or_else(|e| Err(format!("inbox delivery panicked: {e}")));
+                if let Err(error) = &result {
+                    warn!("inbox delivery failed: {error}");
+                }
+                send_with_timeout(socket, &AgentMessage::InboxDelivered { request_id, result }).await?;
             }
             Some((request_id, result)) = log_reads.next() => {
                 send_with_timeout(socket, &AgentMessage::ServiceLogs { request_id, result }).await?;
@@ -776,6 +799,7 @@ mod tests {
             checked_at: Instant::now(),
         };
         let services = Services::start(HostId(Default::default()), state.clone(), blobs.clone());
+        let inbox = Inbox::new(state.clone());
         let install = selfupdate::Install::new(base.join("agent"), selfupdate::Platform::CURRENT);
         let mut updater = Updater::new(install, "test".into(), false, vec![], &url).unwrap();
         let session = connect(
@@ -784,6 +808,7 @@ mod tests {
             &state,
             &blobs,
             &services,
+            &inbox,
             &mut probes,
             &mut hardware,
             &mut updater,

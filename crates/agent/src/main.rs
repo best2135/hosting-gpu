@@ -1,6 +1,7 @@
 mod blobs;
 mod engines;
 mod hardware;
+mod inbox;
 mod runner;
 mod services;
 mod session;

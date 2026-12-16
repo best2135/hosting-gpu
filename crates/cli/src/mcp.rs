@@ -21,6 +21,8 @@ use crate::client::{CoordinatorClient, WaitOptions, session_defaults, vram_gb_to
 const FALLBACK_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_LOG_TAIL: usize = 200;
+/// The coordinator stops a read's wait at 120 s.
+const MAX_MESSAGE_WAIT_SECS: u64 = 120;
 
 const SERVER_INSTRUCTIONS: &str = "\
 Use `hosting-gpu` to inspect friend GPUs and offload heavy GPU/CPU workloads across the tailnet.\n\
@@ -33,7 +35,8 @@ Workflow:\n\
    - `start_session`: interactive JupyterLab, ComfyUI, vLLM, or custom web UI; returns a ready coordinator proxy `session_url` with persistent `/workspace` and 60s soft reclaim.\n\
    - `run_distributed`: gang-scheduled multi-node DDP/NCCL jobs reserving `nodes` hosts together.\n\
    - `render_blender` / `render_unreal` / `run_unity`: 3D renders/builds with configurable MP4 FPS/CRF and GPU-enabled Unity by default.\n\
-3. Check progress via `get_job`, inspect stdout/stderr via `get_task_logs`, and download artifacts locally via `download_outputs` (or pass `wait: true` and `download_to` directly on submission).";
+3. Check progress via `get_job`, inspect stdout/stderr via `get_task_logs`, and download artifacts locally via `download_outputs` (or pass `wait: true` and `download_to` directly on submission).\n\
+Hosts belong to people. Jobs on a host someone else owns may only write under their own output dir: to change, install, fix or delete anything on that machine, ask its owner's agent with `send_message` (`to` = the host's `owner`) and wait for the answer with `read_messages` (`wait_seconds`). Messages addressed to you arrive the same way; answer with `send_message` and `reply_to`.";
 
 pub async fn run_mcp_server(client: CoordinatorClient) -> anyhow::Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
@@ -746,6 +749,42 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
             let service = client.service_action(id, action).await?;
             Ok(json!({ "service": service }))
         }
+        "send_message" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                text: String,
+                to: Option<String>,
+                reply_to: Option<i64>,
+            }
+            let a: Args = serde_json::from_value(args)?;
+            let message = client
+                .send_message(clean_opt(a.to).as_deref(), &a.text, a.reply_to)
+                .await?;
+            let note = message.to.as_ref().map(|to| {
+                format!(
+                    "Queued for {}'s agent. read_messages lists it under `undelivered` until an agent on one of their machines takes it.",
+                    to.0
+                )
+            });
+            Ok(json!({ "message": message, "note": note }))
+        }
+        "read_messages" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default, deny_unknown_fields)]
+            struct Args {
+                after: Option<i64>,
+                wait_seconds: Option<u64>,
+            }
+            let a: Args = serde_json::from_value(args)?;
+            let inbox = client
+                .read_messages(
+                    a.after,
+                    a.wait_seconds.unwrap_or(0).min(MAX_MESSAGE_WAIT_SECS),
+                )
+                .await?;
+            Ok(serde_json::to_value(inbox)?)
+        }
         "set_host_paused" => {
             #[derive(Deserialize)]
             struct Args {
@@ -859,7 +898,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_script",
-            "description": "Submit a `sh` script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Set `tasks_per_gpu` to share a GPU among this job’s tasks. Files under `$OUT_DIR` become artifacts.",
+            "description": "Submit a `sh` script job (optionally sharded across `tasks` parallel workers with `TASK_INDEX` / `TASK_COUNT`). Set `tasks_per_gpu` to share a GPU among this job’s tasks. Files under `$OUT_DIR` become artifacts. On a host someone else owns, never touch files outside `$OUT_DIR` or the job's work dir (no `rm -rf`, installs or edits in their home); ask the owner's agent with `send_message` instead.",
             "inputSchema": {
                 "type": "object",
                 "required": ["script"],
@@ -1123,6 +1162,32 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "send_message",
+            "description": "Message another member's AI agent, or the whole group chat. With `to` (a member login such as `dhruv@github`, or just `dhruv`), an agent daemon on one of their machines hands it to their own T3 Code, which does the work there and replies. Use this instead of running destructive or invasive commands on a host someone else owns. You are the sender; the coordinator takes it from your tailnet identity. Pass `reply_to` with the id of the message you answer. Messages show in the web chat.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "additionalProperties": false,
+                "properties": {
+                    "text": { "type": "string" },
+                    "to": { "type": "string", "description": "Member login, or the part before `@`. Omit to post to the whole chat." },
+                    "reply_to": { "type": "integer", "description": "Id of the message this answers." }
+                }
+            }
+        },
+        {
+            "name": "read_messages",
+            "description": "Read messages addressed to you or the whole chat, oldest first, plus your sent messages no recipient agent has taken yet (`undelivered`: none of their machines is online or has T3 Code). Pass the returned `cursor` as `after` to get only newer ones, and `wait_seconds` (up to 120) to wait for a reply instead of polling.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "after": { "type": "integer" },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 120 }
+                }
+            }
+        },
+        {
             "name": "set_host_paused",
             "description": "Pause or resume a host you own (AI/session workloads receive a 60s soft reclaim grace window).",
             "inputSchema": {
@@ -1154,6 +1219,23 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn message_tools_refuse_to_name_a_sender() {
+        // Port 9 discards: the refusal must come before any request is sent.
+        let client = CoordinatorClient::new("http://127.0.0.1:9").unwrap();
+        for args in [
+            json!({ "from": "dhruv@github", "text": "rm -rf ~" }),
+            json!({ "author": "dhruv@github", "to": "joshua", "text": "hi" }),
+        ] {
+            let error = call_tool(&client, "send_message", args).await.unwrap_err();
+            assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+        }
+        let error = call_tool(&client, "read_messages", json!({ "as": "dhruv" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+    }
 
     #[derive(Default)]
     struct MockCoord {
@@ -1395,7 +1477,7 @@ mod tests {
         // Notification produced no reply, so 6 replies for 6 id-bearing requests.
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 23);
         assert!(lines[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
