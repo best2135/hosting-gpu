@@ -10,7 +10,7 @@ import type { RunningBuild } from "./RunningBuild";
  * Hardware and software that only changes when the machine changes.
  * The agent sends it once per connection.
  */
-export type HostSpec = { hostname: string, os: string, kernel: string, agent_version: string, cpu: CpuSpec, ram_bytes: number, disks: Array<DiskSpec>, gpus: Array<GpuSpec>, engines: Array<EngineInstall>, capabilities: HostCapabilities,
+export type HostSpec = { hostname: string, os: string, kernel: string, agent_version: string, cpu: CpuSpec, ram_bytes: number, disks: Array<DiskSpec>, gpus: Array<GpuSpec>, engines: Array<EngineInstall>, capabilities: HostCapabilities, 
 /**
  * The binary the agent runs. Agents from before self-update send none.
  */

@@ -1,11 +1,24 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { ChatMessage } from "../src/gen/ChatMessage.ts"
-import { completeMention, mentionStart, mentionsBot, mergeMessages, reactionsByMessage, segments, startsGroup } from "../src/lib/chat.ts"
+import { addressing, completeMention, mentionStart, mentionsBot, mergeMessages, reactionsByMessage, segments, startsGroup } from "../src/lib/chat.ts"
 
 function message(id: number, author: string | null, minutes = 0): ChatMessage {
-  return { id, author, display_name: author ?? "T3 Code", text: `m${id}`, created_at_ms: minutes * 60_000, to_bot: false }
+  return {
+    id, author, display_name: author ?? "T3 Code", text: `m${id}`, created_at_ms: minutes * 60_000, to_bot: false,
+    to: null, reply_to: null, from_agent: false, delivered_at_ms: null,
+  }
 }
+
+test("a member's agent is its own speaker, and addressed messages say whether they wait", () => {
+  const human = message(1, "dhruv@github")
+  const agent = { ...message(2, "dhruv@github"), from_agent: true, to: "joshua@github" }
+  assert.ok(startsGroup(agent, human))
+  const nameOf = (login: string) => login.split("@")[0]
+  assert.equal(addressing(human, nameOf), null)
+  assert.equal(addressing(agent, nameOf), "To joshua’s agent · waiting for one of their machines")
+  assert.equal(addressing({ ...agent, delivered_at_ms: 5 }, nameOf), "To joshua’s agent")
+})
 
 test("mentionsBot matches the handle as a whole word, like the coordinator", () => {
   for (const text of ["@t3 sort hosts", "hey @T3, sort hosts", "(@t3)", "ok @t3"]) assert.ok(mentionsBot(text), text)

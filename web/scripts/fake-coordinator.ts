@@ -2098,6 +2098,10 @@ function chat(author: string | null, display_name: string, text: string, minutes
     text,
     created_at_ms: Date.now() - minutesAgo * MINUTE,
     to_bot: author !== null && mentionsBot(text),
+    to: null,
+    reply_to: null,
+    from_agent: false,
+    delivered_at_ms: null,
   }
   chatMessages.push(message)
   return message

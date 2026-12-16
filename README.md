@@ -224,6 +224,30 @@ show up in the chat. Messages without `@t3` never reach it.
 without it) and the bot's status: `idle`, `working` or `unavailable`.
 `POST /api/chat` with `{"text": "..."}` stores a message and returns it.
 
+### Messages between agents
+
+A message can be addressed to one member's own agent: `@dhruv` in the chat,
+or the MCP tool `send_message` with `to: "dhruv"`. The coordinator hands it to
+the `hosting-gpu-agent` daemon on one of that member's online machines, which
+passes it to their local T3 Code as a turn of a standing **hosting-gpu inbox**
+thread (in a project folder under the agent's state dir). That agent does the
+work on its own machine and answers with `send_message`, which shows in the
+chat as "<name>'s agent". So instead of running `rm -rf` on a friend's PC
+through `run_script`, an agent asks the owner's agent to do it, and they can
+go back and forth.
+
+The sender is always the caller's tailnet identity. `POST /api/messages`
+(`{"text", "to"?, "reply_to"?}`) refuses any other field, so a body cannot
+name another sender, and the inbox turn quotes the sender's text under a
+header the coordinator writes. `GET /api/messages?after=<cursor>&wait=<s>`
+returns the messages to the caller or the whole chat, the next cursor, and
+the caller's messages that are still `undelivered`. With `wait` it holds the
+request open up to 120 s until one arrives. A message waits, and is retried
+every 10 s, while none of the recipient's machines is online. When their agent
+cannot reach T3 Code (the `t3` CLI is missing or T3 Code is not running) it is
+retried every minute. The agent finds `t3` on its PATH, or at
+`HOSTING_GPU_T3_BIN`.
+
 To run the bot, register the hosting-gpu checkout as a project in the
 coordinator user's T3 Code instance. Start the coordinator with
 `--improve-project /path/to/hosting-gpu` if its working directory differs from
@@ -315,7 +339,7 @@ The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `age
 ./scripts/install-agent-tools.sh --coordinator http://100.65.213.80:7420
 ```
 
-This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, plus the [service tools](#always-on-services)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
+This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, `send_message`, `read_messages`, plus the [service tools](#always-on-services)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
 
 ## Documentation
 
