@@ -1414,35 +1414,59 @@ impl Registry {
         Ok(receiver)
     }
 
-    /// Asks the agent of one of `recipient`'s online hosts to hand `messages`
-    /// to their T3 Code inbox. Hosts are tried in id order, so one machine
-    /// keeps the inbox thread while it stays online.
+    /// Asks the agent of one of `recipient`'s online hosts (skipping any in
+    /// `tried`) to hand `messages` to their T3 Code inbox. Hosts that report a
+    /// build (auto-update era, with `AgentUpdate::Current` first) take
+    /// precedence over older agents that predate `DeliverInbox`; within a tier,
+    /// `HostId` order keeps the inbox thread on one machine while it stays up.
     pub fn request_inbox_delivery(
         &mut self,
         recipient: &UserLogin,
         messages: Vec<ChatMessage>,
-    ) -> Result<oneshot::Receiver<InboxResult>, HostRequestError> {
-        let online = self
+        tried: &[HostId],
+    ) -> Result<(HostId, oneshot::Receiver<InboxResult>), HostRequestError> {
+        let has_modern = self.hosts.values().any(|entry| {
+            &entry.owner == recipient
+                && matches!(entry.presence, Presence::Online(_))
+                && entry.spec.build.is_some()
+        });
+        let mut candidates: Vec<(bool, HostId)> = self
             .hosts
-            .values_mut()
-            .filter(|entry| &entry.owner == recipient)
-            .find_map(|entry| match &mut entry.presence {
-                Presence::Online(online) => Some(online),
-                Presence::Offline => None,
+            .iter()
+            .filter(|(id, entry)| {
+                &entry.owner == recipient
+                    && matches!(entry.presence, Presence::Online(_))
+                    && (!has_modern || entry.spec.build.is_some())
+                    && !tried.contains(id)
             })
-            .ok_or(HostRequestError::Offline)?;
-        let request_id = Uuid::new_v4();
-        match online.agent.try_send(CoordinatorMessage::DeliverInbox {
-            request_id,
-            messages,
-        }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => return Err(HostRequestError::AgentBusy),
-            Err(TrySendError::Closed(_)) => return Err(HostRequestError::Offline),
+            .map(|(id, entry)| (entry.update == AgentUpdate::Current, *id))
+            .collect();
+        candidates.sort_by(|(a_current, a_id), (b_current, b_id)| {
+            b_current.cmp(a_current).then_with(|| a_id.cmp(b_id))
+        });
+        let mut last_error = HostRequestError::Offline;
+        for (_, host_id) in candidates {
+            let Some(entry) = self.hosts.get_mut(&host_id) else {
+                continue;
+            };
+            let Presence::Online(online) = &mut entry.presence else {
+                continue;
+            };
+            let request_id = Uuid::new_v4();
+            match online.agent.try_send(CoordinatorMessage::DeliverInbox {
+                request_id,
+                messages: messages.clone(),
+            }) {
+                Ok(()) => {
+                    let (answer, receiver) = oneshot::channel();
+                    online.inbox_requests.insert(request_id, answer);
+                    return Ok((host_id, receiver));
+                }
+                Err(TrySendError::Full(_)) => last_error = HostRequestError::AgentBusy,
+                Err(TrySendError::Closed(_)) => last_error = HostRequestError::Offline,
+            }
         }
-        let (answer, receiver) = oneshot::channel();
-        online.inbox_requests.insert(request_id, answer);
-        Ok(receiver)
+        Err(last_error)
     }
 
     pub fn inbox_result(&mut self, conn: ConnId, request_id: Uuid, result: InboxResult) {
