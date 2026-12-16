@@ -351,6 +351,12 @@ pub enum AgentMessage {
         request_id: Uuid,
         result: Result<SandboxReply, String>,
     },
+    /// Answers the `DeliverInbox` with the same `request_id`: the messages
+    /// are in the owner's T3 Code inbox thread, or why they are not.
+    InboxDelivered {
+        request_id: Uuid,
+        result: Result<(), String>,
+    },
 }
 
 /// Coordinator to agent.
@@ -418,6 +424,13 @@ pub enum CoordinatorMessage {
         request_id: Uuid,
         sandbox_id: SandboxId,
         op: SandboxOp,
+    },
+    /// Hand these messages, oldest first, to the owner's T3 Code inbox thread
+    /// and answer with `InboxDelivered`. A message the agent already handed
+    /// over is acknowledged without being sent again.
+    DeliverInbox {
+        request_id: Uuid,
+        messages: Vec<ChatMessage>,
     },
 }
 
@@ -533,6 +546,35 @@ pub struct ChatMessage {
     pub created_at_ms: UnixMs,
     /// The message tagged the bot, so it went to T3 Code too.
     pub to_bot: bool,
+    /// The member whose own agent this message is addressed to. `None` for
+    /// the whole chat.
+    #[serde(default)]
+    pub to: Option<UserLogin>,
+    /// The message this one answers.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub reply_to: Option<i64>,
+    /// An agent sent it through the MCP server, on behalf of `author`.
+    #[serde(default)]
+    pub from_agent: bool,
+    /// When an agent of `to` took the message into its T3 Code inbox. `None`
+    /// while it waits for one of their machines.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub delivered_at_ms: Option<UnixMs>,
+}
+
+/// `GET /api/messages`: what an agent's member has to read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentInbox {
+    /// Messages to the member or the whole chat, oldest first, leaving out
+    /// their own agent's.
+    pub messages: Vec<ChatMessage>,
+    /// Pass as `after` to read only newer messages.
+    pub cursor: i64,
+    /// The member's addressed messages that no agent of the recipient has
+    /// taken yet, because none of their machines is online or has T3 Code.
+    pub undelivered: Vec<ChatMessage>,
 }
 
 /// The T3 Code bot that answers chat messages tagging it.

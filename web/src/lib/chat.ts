@@ -59,7 +59,15 @@ export function completeMention(text: string, start: number, caret: number): { t
 export function startsGroup(message: ChatMessage, previous: ChatMessage | undefined): boolean {
   return previous === undefined
     || previous.author !== message.author
+    || previous.from_agent !== message.from_agent
     || message.created_at_ms - previous.created_at_ms > 5 * 60_000
+}
+
+/** Who a message addressed to one member's agent is for, and whether it still waits. */
+export function addressing(message: ChatMessage, nameOf: (login: string) => string): string | null {
+  if (message.to === null) return null
+  const waiting = message.delivered_at_ms === null ? " · waiting for one of their machines" : ""
+  return `To ${nameOf(message.to)}’s agent${waiting}`
 }
 
 export function formatChatTime(ms: number, now = Date.now()): string {

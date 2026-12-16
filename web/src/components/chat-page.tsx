@@ -19,6 +19,7 @@ import {
   reactionsByMessage,
   segments,
   startsGroup,
+  addressing,
 } from "@/lib/chat"
 import { cn } from "@/lib/utils"
 
@@ -166,12 +167,13 @@ function ReactionChips({ reacting, own }: { reacting: Reacting; own?: boolean })
   )
 }
 
-function OwnBubble({ text, time, header, pending, reacting }: {
+function OwnBubble({ text, time, header, pending, reacting, note }: {
   text: string
   time?: string
   header: boolean
   pending?: boolean
   reacting?: Reacting
+  note?: string | null
 }) {
   const bubble = (
     <p className={cn(
@@ -186,6 +188,7 @@ function OwnBubble({ text, time, header, pending, reacting }: {
       )}
       <div className="flex max-w-[85%] flex-col items-end gap-1 sm:max-w-[75%]">
         {reacting ? <Reactable text={text} own reacting={reacting}>{bubble}</Reactable> : bubble}
+        {note && <span className="px-1 text-xs text-muted-foreground">{note}</span>}
         {reacting && <ReactionChips reacting={reacting} own />}
       </div>
     </li>
@@ -199,13 +202,15 @@ function OtherBubble({ message, member, header, reacting }: {
   reacting: Reacting
 }) {
   const bot = message.author === null
+  const name = bot ? BOT_NAME : message.from_agent ? message.display_name : member?.display_name ?? message.display_name
+  const note = addressing(message, reacting.nameOf)
   return (
     <li className={cn("flex gap-2.5", header && "pt-3")}>
       <div className="w-8 shrink-0">{header && <ChatAvatar message={message} member={member} />}</div>
       <div className="flex min-w-0 max-w-[85%] flex-col items-start gap-1 sm:max-w-[75%]">
         {header && (
           <span className="flex items-baseline gap-2 px-1 text-xs">
-            <span className="font-semibold">{bot ? BOT_NAME : member?.display_name ?? message.display_name}</span>
+            <span className="font-semibold">{name}</span>
             <span className="text-muted-foreground">{formatChatTime(message.created_at_ms)}</span>
           </span>
         )}
@@ -216,6 +221,7 @@ function OtherBubble({ message, member, header, reacting }: {
             bot ? "border bg-card" : "bg-muted",
           )}><RichText text={message.text} /></p>
         </Reactable>
+        {note && <span className="px-1 text-xs text-muted-foreground">{note}</span>}
         <ReactionChips reacting={reacting} />
       </div>
     </li>
@@ -484,9 +490,11 @@ export function ChatPage() {
             <ol className="flex flex-col gap-1 px-3 pt-1 pb-4 sm:px-5">
               {messages.map((message, index) => {
                 const header = startsGroup(message, messages[index - 1])
-                return message.author !== null && message.author === login ? (
+                // Your agent's messages are its own, not yours.
+                return message.author !== null && message.author === login && !message.from_agent ? (
                   <OwnBubble key={message.id} text={message.text} header={header}
-                    time={formatChatTime(message.created_at_ms)} reacting={reactingTo(message)} />
+                    time={formatChatTime(message.created_at_ms)} reacting={reactingTo(message)}
+                    note={addressing(message, nameOf)} />
                 ) : (
                   <OtherBubble key={message.id} message={message} header={header} reacting={reactingTo(message)}
                     member={message.author === null ? undefined : roster.get(message.author)} />

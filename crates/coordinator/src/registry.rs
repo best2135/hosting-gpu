@@ -7,8 +7,8 @@ use std::{
 };
 
 use protocol::{
-    AgentBuild, AgentUpdate, BrowserEvent, CoordinatorMessage, Engine, EngineInstall, GpuSpec,
-    Host, HostId, HostSpec, HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus,
+    AgentBuild, AgentUpdate, BrowserEvent, ChatMessage, CoordinatorMessage, Engine, EngineInstall,
+    GpuSpec, Host, HostId, HostSpec, HostStatus, HostWithRecent, Job, JobId, JobSpec, JobStatus,
     OpenSandbox, OutputFile, SandboxId, SandboxList, SandboxOp, SandboxReply, Service, ServiceId,
     ServiceReport, SessionRuntime, TaskAssignment, TaskId, TaskOutcome, TaskPayload, TaskStatus,
     Telemetry, UnixMs, UserLogin,
@@ -54,6 +54,8 @@ pub type AgentTx = mpsc::Sender<CoordinatorMessage>;
 /// Room for an 8-GPU host running 8 tasks per GPU.
 pub const AGENT_QUEUE: usize = 64;
 
+// One per host, so boxing the online state would save nothing worth the indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum Presence {
     Offline,
@@ -74,6 +76,8 @@ struct Online {
     engine_requests: HashMap<Uuid, EngineAnswer>,
     /// Service log reads sent to this agent and not yet answered.
     log_requests: HashMap<Uuid, LogsAnswer>,
+    /// Inbox deliveries sent to this agent and not yet answered.
+    inbox_requests: HashMap<Uuid, InboxAnswer>,
     /// The SHA-256 of the build last offered to this agent.
     offered_build: Option<String>,
 }
@@ -307,6 +311,9 @@ pub type LogsAnswer = oneshot::Sender<LogsResult>;
 /// The agent's answer to a sandbox op, or why it failed.
 pub type SandboxResult = Result<SandboxReply, String>;
 pub type SandboxAnswer = oneshot::Sender<SandboxResult>;
+/// The agent's answer to an inbox delivery: delivered, or why not.
+pub type InboxResult = Result<(), String>;
+pub type InboxAnswer = oneshot::Sender<InboxResult>;
 
 #[derive(Debug, Default)]
 pub struct Registry {
@@ -418,6 +425,7 @@ impl Registry {
             pending_cancels: VecDeque::new(),
             engine_requests: HashMap::new(),
             log_requests: HashMap::new(),
+            inbox_requests: HashMap::new(),
             offered_build: None,
         };
         let entry = self
@@ -1404,6 +1412,46 @@ impl Registry {
         let (answer, receiver) = oneshot::channel();
         online.log_requests.insert(request_id, answer);
         Ok(receiver)
+    }
+
+    /// Asks the agent of one of `recipient`'s online hosts to hand `messages`
+    /// to their T3 Code inbox. Hosts are tried in id order, so one machine
+    /// keeps the inbox thread while it stays online.
+    pub fn request_inbox_delivery(
+        &mut self,
+        recipient: &UserLogin,
+        messages: Vec<ChatMessage>,
+    ) -> Result<oneshot::Receiver<InboxResult>, HostRequestError> {
+        let online = self
+            .hosts
+            .values_mut()
+            .filter(|entry| &entry.owner == recipient)
+            .find_map(|entry| match &mut entry.presence {
+                Presence::Online(online) => Some(online),
+                Presence::Offline => None,
+            })
+            .ok_or(HostRequestError::Offline)?;
+        let request_id = Uuid::new_v4();
+        match online.agent.try_send(CoordinatorMessage::DeliverInbox {
+            request_id,
+            messages,
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err(HostRequestError::AgentBusy),
+            Err(TrySendError::Closed(_)) => return Err(HostRequestError::Offline),
+        }
+        let (answer, receiver) = oneshot::channel();
+        online.inbox_requests.insert(request_id, answer);
+        Ok(receiver)
+    }
+
+    pub fn inbox_result(&mut self, conn: ConnId, request_id: Uuid, result: InboxResult) {
+        if let Some((_, entry)) = self.connected(conn)
+            && let Presence::Online(online) = &mut entry.presence
+            && let Some(answer) = online.inbox_requests.remove(&request_id)
+        {
+            let _ = answer.send(result);
+        }
     }
 
     pub fn service_logs_result(&mut self, conn: ConnId, request_id: Uuid, result: LogsResult) {

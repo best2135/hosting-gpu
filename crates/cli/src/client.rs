@@ -8,8 +8,9 @@ use std::{
 
 use anyhow::{Context, bail};
 use protocol::{
-    AgentBuild, BlobHash, BlobList, CreateJob, CreateService, EnvVar, HostId, HostWithRecent, InputFile, Job,
-    JobDetail, JobId, JobSpec, JobStatus, Me, Service, ServiceId, SessionRuntime, TaskId,
+    AgentBuild, AgentInbox, BlobHash, BlobList, ChatMessage, CreateJob, CreateService, EnvVar,
+    HostId, HostWithRecent, InputFile, Job, JobDetail, JobId, JobSpec, JobStatus, Me, Service,
+    ServiceId, SessionRuntime, TaskId,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -260,6 +261,52 @@ impl CoordinatorClient {
             .json()
             .await
             .context("decoding /api/hosts response")
+    }
+
+    /// Posts `text` as the caller's agent, to member `to` or the whole chat.
+    /// The coordinator takes the sender from the caller's tailnet identity.
+    pub async fn send_message(
+        &self,
+        to: Option<&str>,
+        text: &str,
+        reply_to: Option<i64>,
+    ) -> anyhow::Result<ChatMessage> {
+        let resp = self
+            .http
+            .post(format!("{}/api/messages", self.base_url))
+            .json(&serde_json::json!({ "to": to, "text": text, "reply_to": reply_to }))
+            .send()
+            .await
+            .context("posting to /api/messages")?;
+        self.ensure_ok(resp, "POST /api/messages")
+            .await?
+            .json()
+            .await
+            .context("decoding the sent message")
+    }
+
+    /// Messages to the caller or the whole chat after `after`, waiting up to
+    /// `wait_secs` for one when there are none yet.
+    pub async fn read_messages(
+        &self,
+        after: Option<i64>,
+        wait_secs: u64,
+    ) -> anyhow::Result<AgentInbox> {
+        let mut url = format!("{}/api/messages?wait={wait_secs}", self.base_url);
+        if let Some(after) = after {
+            url.push_str(&format!("&after={after}"));
+        }
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .context("requesting /api/messages")?;
+        self.ensure_ok(resp, "GET /api/messages")
+            .await?
+            .json()
+            .await
+            .context("decoding /api/messages response")
     }
 
     pub async fn set_host_paused(&self, host_id: HostId, paused: bool) -> anyhow::Result<()> {
