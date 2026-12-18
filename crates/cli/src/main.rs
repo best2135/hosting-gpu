@@ -3,6 +3,7 @@
 
 mod client;
 mod mcp;
+mod mcp_http;
 mod sandbox;
 mod update;
 
@@ -10,9 +11,7 @@ use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use protocol::{
-    CyclesDevice, EnvVar, HostId, HostStatus, JobId, JobSpec, SessionRuntime, TaskId,
-};
+use protocol::{CyclesDevice, EnvVar, HostId, HostStatus, JobId, JobSpec, SessionRuntime, TaskId};
 use uuid::Uuid;
 
 use crate::client::{
@@ -341,8 +340,13 @@ enum Cmd {
         #[arg(long = "host")]
         target_hosts: Vec<String>,
     },
-    /// Run a newline-delimited JSON-RPC 2.0 MCP server over stdio.
-    Mcp,
+    /// Run the MCP server: newline-delimited JSON-RPC 2.0 over stdio, or streamable HTTP at
+    /// `http://ADDR/mcp` with `--http` (for OpenBot and other HTTP-only MCP clients).
+    Mcp {
+        /// Serve MCP over HTTP at this address instead of stdio. `--http` alone binds 127.0.0.1:7421.
+        #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:7421")]
+        http: Option<std::net::SocketAddr>,
+    },
 }
 
 fn parse_resolution(raw: &str) -> Result<[u32; 2], String> {
@@ -363,7 +367,11 @@ fn parse_envs(raw: &[String]) -> anyhow::Result<Vec<EnvVar>> {
 
 fn parse_hosts(raw: &[String]) -> anyhow::Result<Vec<HostId>> {
     raw.iter()
-        .map(|s| Ok(HostId(Uuid::from_str(s.trim()).with_context(|| format!("invalid host UUID {s:?}"))?)))
+        .map(|s| {
+            Ok(HostId(
+                Uuid::from_str(s.trim()).with_context(|| format!("invalid host UUID {s:?}"))?,
+            ))
+        })
         .collect()
 }
 
@@ -371,6 +379,16 @@ fn parse_job_id(raw: &str) -> anyhow::Result<JobId> {
     Ok(JobId(
         Uuid::from_str(raw.trim()).with_context(|| format!("invalid job UUID {raw:?}"))?,
     ))
+}
+
+async fn serve_mcp(
+    client: CoordinatorClient,
+    http: Option<std::net::SocketAddr>,
+) -> anyhow::Result<()> {
+    match http {
+        Some(addr) => mcp_http::run_mcp_http_server(client, addr).await,
+        None => mcp::run_mcp_server(client).await,
+    }
 }
 
 #[tokio::main]
@@ -381,10 +399,10 @@ async fn main() -> anyhow::Result<()> {
     let as_json = args.json;
 
     // The update runs beside the command and only replaces the file on disk.
-    if let Cmd::Mcp = args.command {
+    if let Cmd::Mcp { http } = args.command {
         let updating = client.clone();
         tokio::spawn(async move { update::report(update::run(&updating).await) });
-        return mcp::run_mcp_server(client).await;
+        return serve_mcp(client, http).await;
     }
     let (result, updated) = tokio::join!(
         run(args.command, client.clone(), as_json),
@@ -396,13 +414,18 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::Result<()> {
     match command {
-        Cmd::Mcp => mcp::run_mcp_server(client).await,
+        Cmd::Mcp { http } => serve_mcp(client, http).await,
         Cmd::Whoami => {
             let me = client.me().await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&me)?);
             } else {
-                println!("{} ({}) @ {}", me.display_name, me.login.0, client.base_url());
+                println!(
+                    "{} ({}) @ {}",
+                    me.display_name,
+                    me.login.0,
+                    client.base_url()
+                );
             }
             Ok(())
         }
@@ -521,7 +544,8 @@ async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::
                     task.id.0,
                     task.index,
                     task.status,
-                    task.host.map_or_else(|| "-".to_string(), |h| h.0.to_string()),
+                    task.host
+                        .map_or_else(|| "-".to_string(), |h| h.0.to_string()),
                     task.gpu_index,
                     task.endpoint_url
                         .as_deref()
@@ -598,7 +622,12 @@ async fn run(command: Cmd, client: CoordinatorClient, as_json: bool) -> anyhow::
                 println!("{}", serde_json::to_string_pretty(&files)?);
             } else {
                 for f in files {
-                    println!("{} -> {} ({} bytes)", f.rel_path, f.local_path.display(), f.size_bytes);
+                    println!(
+                        "{} -> {} ({} bytes)",
+                        f.rel_path,
+                        f.local_path.display(),
+                        f.size_bytes
+                    );
                 }
             }
             Ok(())
@@ -964,7 +993,12 @@ fn print_outcome(outcome: &SubmitOutcome, as_json: bool) -> anyhow::Result<()> {
         println!("Session URL: {session_url}");
     }
     for f in &outcome.downloaded {
-        println!("Downloaded: {} -> {} ({} bytes)", f.rel_path, f.local_path.display(), f.size_bytes);
+        println!(
+            "Downloaded: {} -> {} ({} bytes)",
+            f.rel_path,
+            f.local_path.display(),
+            f.size_bytes
+        );
     }
     Ok(())
 }
