@@ -89,7 +89,7 @@ These checks ran against a temporary coordinator and a real agent:
 
 - Two sandboxes opened in parallel in 0.88 s. Sandbox B couldn't see a file in sandbox A's `/workspace`, and
   `sandbox_read_file` on that path failed.
-- Inside a sandbox, `/home/best2135` and `/var/run/docker.sock` were absent. `/proc/self/mountinfo` listed only the
+- Inside a sandbox, the owner's home directory and `/var/run/docker.sock` were absent. `/proc/self/mountinfo` listed only the
   overlay root, the volume at `/workspace`, and Docker's `hostname`, `hosts` and `resolv.conf`. `CapEff` was
   `00000000000000fb` and `NoNewPrivs` was `1`.
 - `docker inspect` showed `Privileged=false`, `CapDrop=[ALL]`, `no-new-privileges`, no binds, `Memory=MemorySwap=8 GiB`,

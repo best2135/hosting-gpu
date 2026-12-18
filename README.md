@@ -284,7 +284,7 @@ still works for people.
 `android/` holds a small Kotlin app with the dashboard's Hosts, Jobs, Team and Chat
 screens. Install the Tailscale app on the phone and join the tailnet; the
 coordinator identifies you by tailnet IP, so there is no login. On first launch,
-enter the coordinator URL, such as `http://omarchy.tailb93eae.ts.net:7420`.
+enter the coordinator URL, such as `http://coordinator.tailnet.ts.net:7420`.
 
 Every push to `main` or pull request that touches `android/` builds a debug APK. To offer it directly from the
 dashboard's **Connectors** page (no GitHub sign-in needed on phones), run `scripts/fetch-agent-builds.sh --android`
@@ -350,8 +350,8 @@ cd web && pnpm lint && pnpm build
 On any machine that can reach the coordinator, one line installs the `hosting-gpu` CLI / stdio MCP server, saves the coordinator's address, registers the server with Claude Code, Codex, and Antigravity (whichever are installed), and installs the `hosting-gpu` skill. The dashboard's Connectors page shows it with your coordinator's address filled in:
 
 ```bash
-curl -fsSL http://100.65.213.80:7420/install-mcp.sh | sh      # Linux, macOS
-irm http://100.65.213.80:7420/install-mcp.ps1 | iex           # Windows PowerShell
+curl -fsSL http://<coordinator-tailscale-ip>:7420/install-mcp.sh | sh      # Linux, macOS
+irm http://<coordinator-tailscale-ip>:7420/install-mcp.ps1 | iex           # Windows PowerShell
 ```
 
 The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `agent-dist/` next to the agent. From a checkout, the same setup is:
@@ -359,7 +359,7 @@ The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `age
 ```bash
 ./scripts/install-agent-tools.sh
 # Or point all agents at a remote tailnet coordinator by default:
-./scripts/install-agent-tools.sh --coordinator http://100.65.213.80:7420
+./scripts/install-agent-tools.sh --coordinator http://<coordinator-tailscale-ip>:7420
 ```
 
 This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, `send_message`, `read_messages`, plus the [service tools](#always-on-services) and [sandbox tools](docs/sandboxes.md)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
