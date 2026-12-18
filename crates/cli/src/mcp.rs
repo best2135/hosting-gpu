@@ -1,15 +1,12 @@
 //! Newline-delimited JSON-RPC 2.0 MCP server over stdio for Claude Code, Codex, and Antigravity.
+//! `handle` is also the dispatch behind the HTTP transport in `mcp_http`.
 
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    str::FromStr,
-};
+use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use anyhow::{Context, bail};
 use protocol::{
-    CreateService, CyclesDevice, EnvVar, HostId, JobId, JobSpec, JobStatus, ServiceId,
-    ServiceSpec, SessionRuntime, TaskId,
+    CreateService, CyclesDevice, EnvVar, HostId, JobId, JobSpec, JobStatus, ServiceId, ServiceSpec,
+    SessionRuntime, TaskId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,36 +62,37 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
-                });
-                write_json_line(writer, &err_resp).await?;
-                continue;
-            }
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => handle(&client, msg).await,
+            Err(err) => Some(parse_error(&err)),
         };
-
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            continue;
-        };
-        let id = msg.get("id").cloned();
-        if id.is_none() || id.as_ref() == Some(&Value::Null) {
-            // Notification (e.g. notifications/initialized, notifications/cancelled) -> no reply.
-            continue;
+        if let Some(response) = response {
+            write_json_line(writer, &response).await?;
         }
-        let id = id.unwrap();
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let response = handle_request(&client, id, method, params).await;
-        write_json_line(writer, &response).await?;
     }
     Ok(())
 }
 
-async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> anyhow::Result<()> {
+/// Answers one JSON-RPC message. Notifications and anything without a method get no reply.
+pub(crate) async fn handle(client: &CoordinatorClient, msg: Value) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str)?;
+    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    Some(handle_request(client, id, method, params).await)
+}
+
+pub(crate) fn parse_error(err: &serde_json::Error) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": { "code": -32700, "message": format!("Parse error: {err}") }
+    })
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+) -> anyhow::Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
@@ -403,8 +401,7 @@ async fn call_tool(client: &CoordinatorClient, name: &str, args: Value) -> anyho
                 replicas: Option<u32>,
             }
             let a: Args = serde_json::from_value(args)?;
-            let (image, port) =
-                session_defaults(a.runtime, a.image.as_deref(), a.port)?;
+            let (image, port) = session_defaults(a.runtime, a.image.as_deref(), a.port)?;
             let target_hosts = parse_host_ids(&a.target_hosts)?;
             let default_name = format!("{:?} session", a.runtime);
             let spec = JobSpec::Session {
@@ -815,9 +812,9 @@ fn parse_job_id(raw: &str) -> anyhow::Result<JobId> {
 }
 
 fn parse_service_id(raw: &str) -> anyhow::Result<ServiceId> {
-    Ok(ServiceId(
-        Uuid::from_str(raw.trim()).with_context(|| format!("invalid service_id UUID {raw:?}"))?,
-    ))
+    Ok(ServiceId(Uuid::from_str(raw.trim()).with_context(
+        || format!("invalid service_id UUID {raw:?}"),
+    )?))
 }
 
 /// A host id, or the hostname of exactly one known host.
@@ -837,14 +834,18 @@ async fn resolve_host(client: &CoordinatorClient, raw: &str) -> anyhow::Result<H
 }
 
 fn parse_task_id(raw: &str) -> anyhow::Result<TaskId> {
-    Ok(TaskId(
-        Uuid::from_str(raw.trim()).with_context(|| format!("invalid task_id UUID {raw:?}"))?,
-    ))
+    Ok(TaskId(Uuid::from_str(raw.trim()).with_context(|| {
+        format!("invalid task_id UUID {raw:?}")
+    })?))
 }
 
 fn parse_host_ids(raw: &[String]) -> anyhow::Result<Vec<HostId>> {
     raw.iter()
-        .map(|s| Ok(HostId(Uuid::from_str(s.trim()).with_context(|| format!("invalid host_id UUID {s:?}"))?)))
+        .map(|s| {
+            Ok(HostId(
+                Uuid::from_str(s.trim()).with_context(|| format!("invalid host_id UUID {s:?}"))?,
+            ))
+        })
         .collect()
 }
 
@@ -1490,10 +1491,12 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 32);
-        assert!(lines[2]["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("omarchy"));
+        assert!(
+            lines[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("omarchy")
+        );
         let sess_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(sess_text.contains("/sessions/"));
         assert_eq!(lines[3]["result"]["isError"], false);

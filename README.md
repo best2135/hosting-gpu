@@ -364,6 +364,45 @@ The coordinator serves the CLI builds that `scripts/build-agent.sh` puts in `age
 
 This exposes MCP tools (`list_hosts`, `run_script`, `run_container`, `start_session`, `run_distributed`, `render_blender`, `render_unreal`, `run_unity`, `get_job`, `get_task_logs`, `download_outputs`, `cancel_job`, `set_host_paused`, `send_message`, `read_messages`, plus the [service tools](#always-on-services) and [sandbox tools](docs/sandboxes.md)), installs [skills/hosting-gpu/SKILL.md](skills/hosting-gpu/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills`, and enables direct CLI access via `hosting-gpu hosts`, `hosting-gpu run-script`, `hosting-gpu session jupyter`, etc.
 
+### Use with OpenBot
+
+[OpenBot](https://github.com/CopilotKit/OpenBot) adds MCP servers only by HTTP address (streamable HTTP). It refuses private and plain-http addresses, except `http://127.0.0.1:<port>` or `http://[::1]:<port>` when its server runs with `OPENBOT_ALLOW_LOOPBACK_MCP=1`. `hosting-gpu mcp --http` serves the same tools as the stdio server at `http://ADDR/mcp`, stateless, with no auth. It binds only the address given (`--http` alone binds `127.0.0.1:7421`).
+
+1. On the machine that runs OpenBot (OpenBot Desktop or a source checkout), start the server:
+
+   ```bash
+   hosting-gpu mcp --http 127.0.0.1:7421
+   ```
+
+2. Start OpenBot with `OPENBOT_ALLOW_LOOPBACK_MCP=1`. In a checkout, `OPENBOT_ALLOW_LOOPBACK_MCP=1 bash scripts/start.sh` passes it on to the server.
+3. In OpenBot, open **Connections → Add custom MCP** and add `http://127.0.0.1:7421/mcp`.
+
+**When OpenBot's server runs in Docker.** OpenBot's API server runs in a container under Docker Compose, `scripts/start.sh` and OpenBot Desktop alike. Inside that container `127.0.0.1` is the container itself, and OpenBot's docs describe no rewrite of loopback MCP addresses to the host. Compose maps `host.docker.internal` to the host gateway, but OpenBot refuses that address for MCP because it is plain http and not loopback. So port 7421 has to answer on the container's own loopback. On Linux, one way is to run the server inside the container's network namespace, from the OpenBot checkout:
+
+```bash
+sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$(docker compose ps -q server)")" -n \
+  hosting-gpu mcp --http 127.0.0.1:7421
+```
+
+To keep it running for a server on the host, use a systemd user unit:
+
+```ini
+# ~/.config/systemd/user/hosting-gpu-mcp.service
+[Unit]
+Description=hosting-gpu MCP over HTTP for OpenBot
+
+[Service]
+ExecStart=%h/.local/bin/hosting-gpu mcp --http 127.0.0.1:7421
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now hosting-gpu-mcp.service
+```
+
 ## Documentation
 
 - [docs/phase-2-jobs-design.md](docs/phase-2-jobs-design.md): job and task design for phase 2, from a read of Flamenco
